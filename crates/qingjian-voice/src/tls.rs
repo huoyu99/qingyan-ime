@@ -37,6 +37,9 @@ fn config() -> Result<Arc<ClientConfig>, VoiceError> {
     CONFIG
         .get_or_init(|| {
             let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // ring 提供者是刻意选择（桌面与安卓同一套）；新版 rustls 因其不支持后量子算法
+            // 把 default_provider 标为 deprecated，云端语音不依赖后量子，继续用。
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
