@@ -374,19 +374,25 @@ impl Router {
                 .set_blocked_words(config.dictionaries.blocked.clone());
             self.engine.set_base_words(config.dictionaries.base);
         }
-        if config.aux_code != reload.applied_aux_code {
-            reload.applied_aux_code = config.aux_code.clone();
-            self.reload_aux_codes();
-        }
-        // 借用 reload 期间不能整借 self，先把要用的拿出来再重构造识别方。
+        // 借用 reload 期间不能整借 self，先把要用的拿出来，结束借用后再重构造识别方/重装辅码。
         let voice_user = if config.voice != reload.applied_voice {
             reload.applied_voice = config.voice.clone();
             Some(reload.dirs.user.clone())
         } else {
             None
         };
+        let aux_changed = if config.aux_code != reload.applied_aux_code {
+            reload.applied_aux_code = config.aux_code.clone();
+            true
+        } else {
+            false
+        };
+        drop(reload);
         if let Some(user) = voice_user {
             self.configure_voice(&config.voice, user.as_ref());
+        }
+        if aux_changed {
+            self.reload_aux_codes();
         }
     }
 

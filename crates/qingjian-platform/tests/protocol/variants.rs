@@ -167,6 +167,7 @@ fn server_messages() -> Vec<ServerMessage> {
             session,
             frame: frame(),
             commit: None,
+            voice_active: false,
         },
         ServerMessage::ModeSync {
             session,
