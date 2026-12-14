@@ -1,0 +1,19 @@
+[package]
+name = "qingjian-voice-offline"
+description = "离线语音识别：实现 Core 的 Transcriber，sherpa-onnx + SenseVoice 本地识别，音频不出机器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+qingjian-core.workspace = true
+# 官方绑定，默认 static feature 静态链接预编译库（win-x64 为 static-MT，
+# 与根 .cargo/config.toml 的 +crt-static 对齐）；写死版本防链接形态被 feature unification 改掉。
+# 只允许 Server 依赖本 crate，绝不能进 TSF DLL。
+sherpa-onnx = "=2.0.4"
+tracing.workspace = true
