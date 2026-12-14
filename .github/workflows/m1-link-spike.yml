@@ -1,0 +1,26 @@
+# 前提：spike 代码放 tools/m1-link-spike/（独立 workspace，不进根 workspace，
+# 避免 wasapi/sherpa 污染 Linux/macOS/Android CI 与根 Cargo.lock）
+name: m1-link-spike
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-link:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 与上游 ci.yml 同钉
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1 与上游同钉
+        with:
+          toolchain: 1.100.0
+      # 云端能直连 GitHub，sherpa-onnx build script 自行下载预编译包，
+      # 不需要本地那份 125MB 离线包，也不用 SHERPA_ONNX_ARCHIVE_DIR
+      - name: Build and run link spike
+        working-directory: tools/m1-link-spike
+        run: cargo run --release
+      - name: Check duplicate windows versions
+        working-directory: tools/m1-link-spike
+        run: cargo tree -d
