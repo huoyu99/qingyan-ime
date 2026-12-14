@@ -27,6 +27,7 @@ fn builder() -> reqwest::ClientBuilder {
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
 fn builder() -> reqwest::ClientBuilder {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)] // ring 是刻意选择；新版 rustls 因不支持后量子标 deprecated
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

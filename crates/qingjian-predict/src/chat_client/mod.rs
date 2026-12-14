@@ -375,6 +375,7 @@ fn http_client(base_url: &str) -> reqwest::Client {
 /// （之后才换成 [`http_client`] 那个），reqwest 在 `rustls-no-provider` 下找不到缺省实现就 panic。装过再装返回 Err，忽略。
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
 fn install_crypto_provider() {
+    #[allow(deprecated)] // ring 是刻意选择；新版 rustls 因不支持后量子标 deprecated
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -391,6 +392,7 @@ fn client_builder() -> reqwest::ClientBuilder {
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
 fn client_builder() -> reqwest::ClientBuilder {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)] // ring 是刻意选择；新版 rustls 因不支持后量子标 deprecated
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
