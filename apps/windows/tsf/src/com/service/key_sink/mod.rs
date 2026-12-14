@@ -14,8 +14,8 @@ use windows::Win32::UI::TextServices::{ITfContext, ITfKeyEventSink_Impl};
 use windows::Win32::UI::WindowsAndMessaging::GetMessageTime;
 use windows::core::{BOOL, GUID, Ref, Result};
 
-use qingjian_platform::KeyCombo;
 use qingjian_platform::protocol::{CaretEdit, KeyEvent, KeyOutcome};
+use qingjian_platform::{KeyCombo, VoiceHotkey};
 
 use super::TextService_Impl;
 use super::next::Next;
@@ -49,6 +49,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(FALSE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
+        // 语音触发键（缺省 Ctrl + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
+        // 私密框不吃（Server 还会再判一次）；带 Alt / Win 的组合 Server 已滤掉不下发。
+        if !self.shared.is_private()
+            && self
+                .voice_hotkey()
+                .is_some_and(|hotkey| hotkey.matches(&event))
+        {
+            return Ok(TRUE);
+        }
         if let Some(eat) = self
             .preflight_digit(&pic, event)
             .or_else(|| self.preflight_syllable_jump(&pic, event))
@@ -74,6 +83,14 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(FALSE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
+        if !self.shared.is_private()
+            && self
+                .voice_hotkey()
+                .is_some_and(|hotkey| hotkey.matches(&event))
+        {
+            self.press_voice_key(&pic);
+            return Ok(TRUE);
+        }
         if let Some(next) = self.pending_preflight.borrow_mut().take() {
             return Ok(self.apply_key_outcome(pic, &event, next).into());
         }
@@ -83,12 +100,17 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
-        Ok(FALSE)
+        // 语音触发键松开（主键或任一修饰键先抬起都算）：吃下，OnKeyUp 报 Server 收尾。
+        Ok(self.voice_release_key(wparam.0 as u32).into())
     }
 
     fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
+        if self.voice_release_key(wparam.0 as u32) {
+            self.release_voice_key();
+            return Ok(TRUE);
+        }
         Ok(FALSE)
     }
 
@@ -225,6 +247,75 @@ impl TextService_Impl {
             self.shared.set_private(true);
         }
         disabled
+    }
+
+    /// Server 下发的语音触发键；语音关 / 没配时为 `None`，DLL 不吃这个组合。
+    fn voice_hotkey(&self) -> Option<VoiceHotkey> {
+        self.input_settings
+            .get()
+            .and_then(|input| input.voice_hotkey)
+    }
+
+    /// 触发键按下：报 Server 开录音，并开轮询等最终文本。自动重复不重报；
+    /// 连不上 Server 就不进语音态，键已吃下这一记（免得空格漏进应用）。
+    fn press_voice_key(&self, pic: &Ref<ITfContext>) {
+        if self.voice_key_down.replace(true) {
+            return;
+        }
+        if let Ok(context) = pic.ok() {
+            // 最终文本经轮询交回时要写进这个文档，先记下上下文。
+            self.shared.set_last_context(Some(context.clone()));
+        }
+        if !self.ensure_connected() {
+            self.voice_key_down.set(false);
+            log("voice key: server not connected, not recording");
+            return;
+        }
+        let sent = self
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .map(|client| client.voice_key(true));
+        match sent {
+            Some(Ok(())) => {
+                self.shared.set_voice_active(true);
+                log("voice key down: recording");
+            }
+            _ => {
+                self.voice_key_down.set(false);
+                log("voice key down: send failed, disconnecting");
+                self.disconnect();
+            }
+        }
+    }
+
+    /// 抬起的这个键算不算松开语音触发键（正按着才算）。
+    fn voice_release_key(&self, vk: u32) -> bool {
+        self.voice_key_down.get()
+            && self
+                .voice_hotkey()
+                .is_some_and(|hotkey| hotkey.is_release_key(vk))
+    }
+
+    /// 触发键松开 / 失焦：报 Server 收尾识别。轮询保持开着，最终文本交回后
+    /// 由轮询那拍关（`Update.voice_active` 变 false）。
+    pub(super) fn release_voice_key(&self) {
+        if !self.voice_key_down.replace(false) {
+            return;
+        }
+        let sent = self
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .map(|client| client.voice_key(false));
+        match sent {
+            Some(Ok(())) => log("voice key up: finishing"),
+            _ => {
+                log("voice key up: send failed, disconnecting");
+                self.shared.set_voice_active(false);
+                self.disconnect();
+            }
+        }
     }
 
     /// `repeat` 是这一记是不是按住不放的自动重复（`lParam` bit 30）。退格用它区分

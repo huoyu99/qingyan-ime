@@ -325,6 +325,7 @@ fn main() -> ExitCode {
         &config.model,
     );
     router.configure_schemes(&config, dispatch::find_bundled_schemes(&root));
+    router.configure_voice(&config.voice, user.as_ref());
     if let Some(path) = config_path() {
         router.watch_config(
             &config,

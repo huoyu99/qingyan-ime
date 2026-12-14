@@ -27,6 +27,7 @@ qingjian-predict.workspace = true
 qingjian-render.workspace = true
 qingjian-translate.workspace = true
 qingjian-update.workspace = true
+qingjian-voice-offline.workspace = true
 dotenvy.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -38,6 +39,7 @@ toml_edit.workspace = true
 workspace = true
 
 [target."cfg(windows)".dependencies]
+wasapi.workspace = true
 windows-registry.workspace = true
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

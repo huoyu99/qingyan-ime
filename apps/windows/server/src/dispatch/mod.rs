@@ -19,6 +19,7 @@ mod session;
 mod status;
 mod trace;
 mod translate;
+mod voice;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ use qingjian_platform::protocol::{
     CaretEdit, ClientMessage, Frame, IndicatorState, InputSettings, ScreenRect, ServerMessage,
     SessionId,
 };
-use qingjian_platform::{LocalModelConfig, LogLevel, SchemeSlot};
+use qingjian_platform::{LocalModelConfig, LogLevel, SchemeSlot, UserDirs};
 use qingjian_render::Mode;
 
 pub use self::candidates::{
@@ -194,6 +195,15 @@ pub struct Router {
 
     /// 正在进行的这段组句的按键账；没在组句为 `None`。
     trace: Option<CompositionTrace>,
+
+    /// 语音会话（录音 + 识别状态机）；识别方由 `configure_voice` 按 `[voice]` 装配。
+    voice: crate::voice::VoiceSession,
+
+    /// 组句中触发语音时先落定的拼音（哪个会话的）：接在语音最终文本前面一起交回。
+    voice_prefix: Option<(SessionId, String)>,
+
+    /// 语音模型目录解析用的用户目录（启动装配时记下，热加载重构造也用它）。
+    voice_user_dirs: Option<UserDirs>,
 }
 
 impl Router {
@@ -248,6 +258,9 @@ impl Router {
             surrounding_before: String::new(),
             rescore: RescoreState::default(),
             key_hint: KeyHintState::default(),
+            voice: crate::voice::VoiceSession::default(),
+            voice_prefix: None,
+            voice_user_dirs: None,
         }
     }
 
@@ -281,6 +294,8 @@ impl Router {
             reverse_above: self.config.reverse_above,
             tsf_log: self.config.log_level == LogLevel::Debug,
             zhuyin: self.config.zhuyin,
+            voice_hotkey: self.config.voice.effective_hotkey(),
+            voice_active: self.voice_active_for(session),
         }
     }
 

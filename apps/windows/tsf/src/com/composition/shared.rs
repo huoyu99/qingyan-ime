@@ -138,6 +138,9 @@ pub(crate) struct Shared {
 
     /// 当前这一段是不是系统界面宿主（Server 自绘窗会被盖住）。
     immersive: Cell<bool>,
+
+    /// 语音识别进行中（触发键按下到最终文本交回）：轮询定时器据此在没组句时也 `Poll`。
+    voice_active: Cell<bool>,
 }
 
 impl Shared {
@@ -169,6 +172,7 @@ impl Shared {
             candidate_anchor: Cell::new(None),
             candidate_style: Cell::new(Style::default()),
             immersive: Cell::new(false),
+            voice_active: Cell::new(false),
         })
     }
 
@@ -365,6 +369,14 @@ impl Shared {
         self.translating.get()
     }
 
+    pub(crate) fn voice_active(&self) -> bool {
+        self.voice_active.get()
+    }
+
+    pub(crate) fn set_voice_active(&self, value: bool) {
+        self.voice_active.set(value);
+    }
+
     pub(crate) fn set_translating(&self, value: bool) {
         if self.translating.replace(value) != value {
             crate::com::service::on_composing_keys_changed();
@@ -507,6 +519,7 @@ impl Shared {
 
     /// 清掉一切本地组句状态，不碰文档。
     pub(crate) fn reset(&self) {
+        self.voice_active.set(false);
         self.set_composition(None);
         self.set_preedit("");
         self.set_last_context(None);

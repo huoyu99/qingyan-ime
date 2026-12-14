@@ -4,7 +4,7 @@ use super::frame::Frame;
 use super::indicator::IndicatorState;
 use super::key::{CaretEdit, KeyOutcome};
 use super::session::SessionId;
-use crate::config::{KeyCombo, SwitchKeys, ThirdInputMethod};
+use crate::config::{KeyCombo, SwitchKeys, ThirdInputMethod, VoiceHotkey};
 
 /// Server 下发给 DLL 的「按键行为」设置。
 ///
@@ -100,6 +100,16 @@ pub struct InputSettings {
     /// 当前是否处于大千注音方案：DLL 据此放行 `Ctrl + , . ; / ' -` 给 Server 输出标点（#397）。
     #[serde(default)]
     pub zhuyin: bool,
+
+    /// 按住说话的语音触发键（`[voice] hotkey`，v12 起）；`None` 为语音关 / 没配 /
+    /// 组合进不了击键 sink，DLL 就不吃这个组合。老 Server 不带时按关处理。
+    #[serde(default)]
+    pub voice_hotkey: Option<VoiceHotkey>,
+
+    /// 这个会话正在语音识别（录音中或等最终结果，v12 起）：DLL 据此在没组句时也
+    /// 定时 `Poll` 取上屏文本。老 Server 不带时按不在识别处理。
+    #[serde(default)]
+    pub voice_active: bool,
 }
 
 fn english_candidates_default() -> bool {
@@ -129,6 +139,8 @@ impl Default for InputSettings {
             reverse_above: false,
             tsf_log: false,
             zhuyin: false,
+            voice_hotkey: None,
+            voice_active: false,
         }
     }
 }
@@ -182,6 +194,22 @@ mod tests {
             serde_json::from_str::<InputSettings>(&serde_json::to_string(&new).unwrap()).unwrap(),
             new
         );
+    }
+
+    #[test]
+    fn old_server_disables_voice_and_new_fields_roundtrip() {
+        let old: InputSettings =
+            serde_json::from_str(r#"{"switch_mode":"shift","english_mode":true}"#).unwrap();
+        assert!(old.voice_hotkey.is_none());
+        assert!(!old.voice_active);
+        let new = InputSettings {
+            voice_hotkey: Some(crate::config::VoiceHotkey::DEFAULT),
+            voice_active: true,
+            ..old
+        };
+        let wire = serde_json::to_string(&new).unwrap();
+        assert!(wire.contains(r#""voice_hotkey":"control+space""#), "{wire}");
+        assert_eq!(serde_json::from_str::<InputSettings>(&wire).unwrap(), new);
     }
 }
 
@@ -244,8 +272,14 @@ pub enum ServerMessage {
         frame: Frame,
 
         /// 鼠标点候选窗口上屏的文本（v8 起），DLL 写进文档；老 DLL 读不到这个字段，Server 不对它们收点击。
+        /// 语音识别的最终文本也走这里（v12 起）。
         #[serde(default)]
         commit: Option<String>,
+
+        /// 这个会话的语音识别还在进行（v12 起）：DLL 据此继续 `Poll`，变 `false`
+        /// 且没有 `commit` 就是这一段结束了（出错 / 没听清），停下轮询。老 Server 不带时按结束处理。
+        #[serde(default)]
+        voice_active: bool,
     },
 
     /// 对一次 [`super::ClientMessage::SyncMode`] 的答复：当前的全局中英模式，

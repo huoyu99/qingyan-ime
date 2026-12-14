@@ -125,7 +125,8 @@ fn poll_once(context: &PollContext) {
     let tick = context.ticks.get().wrapping_add(1);
     context.ticks.set(tick);
     let translating = context.shared.translating();
-    if !context.shared.composing() && !translating {
+    // 语音进行中没组句也要 Poll：最终文本经 Update.commit 交回，voice_active 变 false 就停。
+    if !context.shared.composing() && !translating && !context.shared.voice_active() {
         if tick.is_multiple_of(MODE_SYNC_EVERY) && in_foreground(context) {
             super::service::on_theme_tick();
             sync_mode(context);
@@ -139,11 +140,18 @@ fn poll_once(context: &PollContext) {
         return;
     };
     match client.poll() {
-        Ok((frame, Some(commit))) => {
+        Ok((frame, Some(commit), voice_active)) => {
+            if !voice_active {
+                context.shared.set_voice_active(false);
+            }
             drop(guard);
             commit_clicked(context, &frame, commit);
         }
-        Ok((frame, None)) => {
+        Ok((frame, None, voice_active)) => {
+            if !voice_active {
+                // 这一段语音结束了（出错 / 没听清）：停下为它开的轮询。
+                context.shared.set_voice_active(false);
+            }
             context
                 .shared
                 .candidate_list()
@@ -170,6 +178,7 @@ fn poll_once(context: &PollContext) {
         Err(error) => {
             log(&format!("云联想轮询失败，断开，下一键重连: {error}"));
             *guard = None;
+            context.shared.set_voice_active(false);
             context.shared.end_composing();
         }
     }

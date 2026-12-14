@@ -10,6 +10,8 @@ pub mod speech;
 /// 候选窗口 / 状态条的自绘线程；仅 Windows。
 #[cfg(windows)]
 pub mod ui;
+/// 语音输入：录音线程 + 状态机 + 离线识别装配。
+pub mod voice;
 
 pub use assembly::{AssemblySpec, LanguageModelFiles};
 pub use dispatch::{Router, RouterConfig};

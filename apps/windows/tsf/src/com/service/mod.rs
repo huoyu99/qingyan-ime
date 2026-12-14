@@ -142,6 +142,10 @@ pub struct TextService {
     /// 组句外直通键最近一次已通知 Server 的消息指纹 `(vk, lparam, GetMessageTime)`：
     /// WinForms / `msctf` 可能对同一条 `WM_KEYDOWN` 调两次 `OnTestKeyDown`，去重避免退格被多扣一次。
     last_passthrough_key: Cell<Option<(u32, isize, i32)>>,
+
+    /// 语音触发键正按着（按下已报 Server、还没松开）：自动重复不重报，
+    /// 抬起主键或任一修饰键时报松开并吃掉那记抬起。
+    voice_key_down: Cell<bool>,
 }
 
 thread_local! {
@@ -257,6 +261,7 @@ impl TextService {
             launch_grace_logged: Cell::new(false),
             pending_preflight: RefCell::new(None),
             last_passthrough_key: Cell::new(None),
+            voice_key_down: Cell::new(false),
         }
     }
 }

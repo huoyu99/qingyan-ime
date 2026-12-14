@@ -153,6 +153,19 @@ pub enum ClientMessage {
         command: IndicatorCommand,
     },
 
+    /// 语音触发键按下 / 抬起（v12 起）：DLL 在击键 sink 里认 `[voice] hotkey`，
+    /// 按下发 `down = true`、松开（主键或任一修饰键先抬起）发 `down = false`，不等回话。
+    /// 识别结果随之后的 `Poll` 经 [`super::ServerMessage::Update`] 的 `commit` 交回；
+    /// 私密 / 密码框里 DLL 不发，Server 也会再判一次。老 Server 解不出这条，
+    /// 新 DLL 只与同版 Server 配对（安装包一起换）。
+    VoiceKey {
+        /// 会话标识。
+        session: SessionId,
+
+        /// `true` 按下开始说话，`false` 松开收尾。
+        down: bool,
+    },
+
     /// 关闭会话，释放 Server 侧状态。
     CloseSession {
         /// 会话标识。
@@ -178,6 +191,7 @@ impl ClientMessage {
             | Self::SyncMode { session }
             | Self::ImeSwitched { session }
             | Self::Indicator { session, .. }
+            | Self::VoiceKey { session, .. }
             | Self::CloseSession { session } => session,
         }
     }

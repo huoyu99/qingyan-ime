@@ -8,7 +8,7 @@ use qingjian_dictionary::Dictionary;
 use qingjian_platform::code_schemes;
 use qingjian_platform::code_tables::AuxCodeSources;
 use qingjian_platform::{
-    AuxCodeConfig, DictionariesConfig, UpdateConfig, UserDirs, extra_dictionaries,
+    AuxCodeConfig, DictionariesConfig, UpdateConfig, UserDirs, VoiceConfig, extra_dictionaries,
 };
 use qingjian_predict::PredictConfig;
 use qingjian_translate::DOWNLOADED_DIR;
@@ -122,6 +122,9 @@ pub(crate) struct ConfigReload {
 
     /// 已应用的 `[aux_code]`。
     pub(super) applied_aux_code: AuxCodeConfig,
+
+    /// 已应用的 `[voice]`：变了就重构造识别方（仿 `applied_predict`）。
+    pub(super) applied_voice: VoiceConfig,
 
     /// 已应用的学习语言（`None` 为关）。
     pub(super) applied_language: Option<Language>,

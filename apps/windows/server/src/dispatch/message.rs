@@ -74,6 +74,10 @@ impl Router {
             ClientMessage::Privacy { session, private } => {
                 tracing::debug!(?session, private, "输入框私密状态");
                 self.set_privacy(session, private);
+                // 落进私密框：正在录的这一段立刻作废，录音不留。
+                if private {
+                    self.cancel_voice_for(session);
+                }
                 None
             }
             ClientMessage::Selection {
@@ -138,7 +142,13 @@ impl Router {
                 self.handle_indicator(command);
                 None
             }
+            ClientMessage::VoiceKey { session, down } => {
+                self.note_ime_activity();
+                self.handle_voice_key(session, down);
+                None
+            }
             ClientMessage::CloseSession { session } => {
+                self.cancel_voice_for(session);
                 self.sessions.remove(&session);
                 if self.mode_session == Some(session) {
                     self.mode_session = None;
@@ -294,10 +304,13 @@ impl Router {
         } else {
             Frame::default()
         };
+        // 语音最终文本也挂在 clicked 通道上；tick 里 advance_voice 已先推进一拍。
+        let commit = self.take_clicked(session);
         ServerMessage::Update {
             session,
             frame,
-            commit: self.take_clicked(session),
+            commit,
+            voice_active: self.voice_active_for(session),
         }
     }
 }

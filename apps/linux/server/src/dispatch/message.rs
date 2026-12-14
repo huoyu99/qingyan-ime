@@ -53,6 +53,8 @@ impl Router {
                     session,
                     frame: self.current_frame(),
                     commit: None,
+                    // Linux 壳还没接语音触发（协议字段先行，见 Windows Server 的 voice 模块）。
+                    voice_active: false,
                 })
             }
             ClientMessage::Commit { session } if self.sessions.contains_key(&session) => {

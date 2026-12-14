@@ -145,6 +145,7 @@ impl Router {
             applied_predict: config.predict.clone(),
             applied_dictionaries: config.dictionaries.clone(),
             applied_aux_code: config.aux_code.clone(),
+            applied_voice: config.voice.clone(),
             dictionary_files,
             glossary_files,
             applied_language: assembly::learning_language(config),
@@ -376,6 +377,16 @@ impl Router {
         if config.aux_code != reload.applied_aux_code {
             reload.applied_aux_code = config.aux_code.clone();
             self.reload_aux_codes();
+        }
+        // 借用 reload 期间不能整借 self，先把要用的拿出来再重构造识别方。
+        let voice_user = if config.voice != reload.applied_voice {
+            reload.applied_voice = config.voice.clone();
+            Some(reload.dirs.user.clone())
+        } else {
+            None
+        };
+        if let Some(user) = voice_user {
+            self.configure_voice(&config.voice, user.as_ref());
         }
     }
 

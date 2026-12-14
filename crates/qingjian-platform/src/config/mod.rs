@@ -33,6 +33,7 @@ mod switch_key;
 mod third_input_method;
 mod transfer;
 mod update;
+mod voice;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -86,6 +87,7 @@ pub use switch_key::{SwitchKey, SwitchKeys};
 pub use third_input_method::ThirdInputMethod;
 pub use transfer::{export_settings, import_settings};
 pub use update::{UpdateChannel, UpdateConfig};
+pub use voice::{VoiceConfig, VoiceHotkey, VoiceKey, VoiceProvider};
 
 /// 用户配置文件（TOML）。所有平台同一份格式，缺省值全部在各分节的 `Default` 里。
 ///
@@ -131,6 +133,9 @@ pub struct Config {
 
     /// 检查更新。
     pub update: UpdateConfig,
+
+    /// 语音输入：按住触发键说话、松开上屏，离线优先。
+    pub voice: VoiceConfig,
 
     /// 各形码方案的按键规则（`[code.<id>]`），按方案 id；没写的方案按它自己的 `scheme.toml`。
     pub code: BTreeMap<String, CodeRules>,
@@ -558,6 +563,21 @@ excluded_apps = ["KeePass", "KeePassXC", "1Password", "Bitwarden"]
 check = true
 # 渠道：stable 只看正式版；beta 还会提示测试版（alpha / beta / rc）
 channel = "stable"
+
+[voice]
+# 语音输入：按住触发键说话、松开上屏。关掉后触发键与右键长按都不接管
+enabled = true
+# 识别线：offline 本机离线识别（缺省，音频不出机器；模型由你在设置里确认后下载，不随包分发）/
+# volcengine 火山引擎云端识别（录音上传，用你自己的密钥）。两条线手动切换，不自动回退
+provider = "offline"
+# 在可编辑输入框里长按鼠标右键说话；短按右键照常出上下文菜单。false 时右键完全恢复系统行为
+mouse_trigger = true
+# 按住说话的键盘触发键，空串禁用（只剩右键长按）。只能用 Ctrl / Shift 的组合加空格、字母、数字或句号，
+# 带 Alt / Win 的组合会被系统先截走。缺省 Ctrl + 空格：中文 Windows 可能把它绑成系统的输入法切换，
+# 若按了没反应，在系统设置里解绑或换一个组合（如 "ctrl+shift+space"）
+hotkey = "control+space"
+# 离线模型目录覆盖（里面放 model.int8.onnx 与 tokens.txt）；空为缺省位置（数据目录 downloads/models/sensevoice/）
+model_dir = ""
 "#
 );
 

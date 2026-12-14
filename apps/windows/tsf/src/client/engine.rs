@@ -117,14 +117,29 @@ impl<S: Read + Write> EngineClient<S> {
         }
     }
 
-    /// 组句期间定时拉一次云联想的异步结果，回最新一帧，外加鼠标点候选窗口上屏的文本（没点过为 `None`）。
-    pub fn poll(&mut self) -> Result<(Frame, Option<String>), ClientError> {
+    /// 组句期间定时拉一次云联想的异步结果，回最新一帧，外加鼠标点候选窗口上屏的文本（没点过为 `None`），
+    /// 以及语音识别是否还在进行（还在就继续轮询取最终文本；老 Server 不带按结束处理）。
+    pub fn poll(&mut self) -> Result<(Frame, Option<String>, bool), ClientError> {
         match self.call(&ClientMessage::Poll {
             session: self.session,
         })? {
-            ServerMessage::Update { frame, commit, .. } => Ok((frame, commit)),
+            ServerMessage::Update {
+                frame,
+                commit,
+                voice_active,
+                ..
+            } => Ok((frame, commit, voice_active)),
             _ => Err(ClientError::Unexpected("expected update for poll")),
         }
+    }
+
+    /// 语音触发键按下 / 抬起（`[voice] hotkey`）：Server 开录音 / 收尾识别，
+    /// 最终文本随之后的 `Poll` 交回。不回话。
+    pub fn voice_key(&mut self, down: bool) -> Result<(), ClientError> {
+        self.send(&ClientMessage::VoiceKey {
+            session: self.session,
+            down,
+        })
     }
 
     /// 让 Server 清空缓冲，拿回要原样上屏的文本（没在组句时为 `None`）。

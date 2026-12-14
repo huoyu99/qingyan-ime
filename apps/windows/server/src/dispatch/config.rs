@@ -4,6 +4,7 @@ use qingjian_platform::{
     Appearance, AppsConfig, CandidateRenderer, CommitKeys, Config, FontSize, HighlightKeys,
     KeyCombo, KeyHintMode, LayoutMode, LogLevel, NumpadDigit, PAGE_KEY_OPTIONS, PageKeys,
     PreeditMode, QuickSelectKeys, Scheme, ShortcutConfig, SwitchKeys, ThirdInputMethod,
+    VoiceConfig,
 };
 
 use super::RenderSettings;
@@ -200,6 +201,9 @@ pub struct RouterConfig {
 
     /// 日志级别（`[general] log_level`）：`Debug` 时允许 TSF DLL 写排查日志，缺省 `Info` 不落盘。
     pub log_level: LogLevel,
+
+    /// 语音输入（`[voice]` 整节）：触发键下发给 DLL，识别方按它装配 / 重构造。
+    pub voice: VoiceConfig,
 }
 
 impl RouterConfig {
@@ -316,6 +320,7 @@ impl From<&Config> for RouterConfig {
                 config.general.key_hint_size.clamp(60, 150),
             ),
             log_level: config.general.log_level,
+            voice: config.voice.clone(),
         }
     }
 }

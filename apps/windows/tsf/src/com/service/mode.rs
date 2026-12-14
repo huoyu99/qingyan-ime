@@ -65,6 +65,11 @@ impl TextService_Impl {
     /// 应用 Server 下发的按键行为设置：`OpenSession` 的回包给一次，之后每一拍 `SyncMode` 也都带着。
     /// 值没变就什么都不做，所以设置窗口改完在下一拍（约 320 ms）生效，不用切走再切回输入法。
     pub(super) fn apply_input_settings(&self, input: InputSettings) {
+        // Server 说这个会话在语音中（右键长按等非键盘触发也会走这里）：开轮询取最终文本。
+        // 只开不清：清理由轮询那拍的 `Update.voice_active` 做，免得同步拍抢先关掉。
+        if input.voice_active {
+            self.shared.set_voice_active(true);
+        }
         // DLL 排查日志开关跟随 Server 的 `[general] log_level = "debug"`，缺省关闭不落盘。
         crate::com::log::set_enabled(input.tsf_log);
         // 候选窗画法（字号 / 字重 / 倒排）也只有 Server 知道；系统界面宿主里那扇窗按它重建字体。
@@ -304,6 +309,8 @@ impl TextService_Impl {
     /// 组句中才真有东西要落定（`commit_pending` 自己会判），没在组句时这条是空转。
     pub(super) fn set_focus(&self, foreground: bool) {
         if !foreground {
+            // 按着语音触发键切走：先报松开收尾，别让录音一直开着。
+            self.release_voice_key();
             self.commit_pending();
         }
         self.set_thread_focus(foreground);
