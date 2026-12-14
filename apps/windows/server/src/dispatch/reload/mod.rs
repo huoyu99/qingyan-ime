@@ -387,7 +387,7 @@ impl Router {
         } else {
             false
         };
-        drop(reload);
+        let _ = reload; // 结束借用，下面才能整借 self
         if let Some(user) = voice_user {
             self.configure_voice(&config.voice, user.as_ref());
         }
