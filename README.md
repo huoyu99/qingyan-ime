@@ -1,5 +1,11 @@
 <p align="center"><b>简体中文</b> | <a href="docs/i18n/README.zh-Hant.md">繁體中文</a> | <a href="docs/i18n/README.en.md">English</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.vi.md">Tiếng Việt</a> | <a href="docs/i18n/README.de.md">Deutsch</a></p>
 
+> **轻言输入法（qingyan-ime）**：本仓库是[青简](https://github.com/qingjian-team/qingjian)的 fork，
+> 目标是在青简的整句拼音与主题系统之上，做一款轻量 Windows 输入法：离线语音优先
+> （SenseVoice 本地识别，模型由用户确认后下载），云端语音为可选开关（默认关、用户自备 key），
+> 无账号、无广告、无资讯。当前处于开发阶段，尚未发布安装包；下方青简的下载与文档为上游内容，
+> 不代表轻言的发布渠道。本项目遵循 GPL-3.0-or-later，见 [LICENSE](LICENSE)。
+
 <p align="center">
   <img src="assets/icon/qingjian-mark.svg" alt="青简图标" height="108">
 </p>

@@ -1,0 +1,11 @@
+[package]
+name = "m1-link-spike"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sherpa-onnx = "=2.0.4"
+wasapi = "=0.28.0"
+windows = { version = "=0.62.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+
+[workspace]
