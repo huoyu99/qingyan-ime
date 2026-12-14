@@ -161,19 +161,22 @@ fn decode(
 ) -> Vec<i16> {
     let floats: Vec<f32> = match (sample_type, bits) {
         (SampleType::Float, 32) => bytes
-            .chunks_exact(4)
-            .map(|chunk| f32::from_le_bytes(chunk.try_into().expect("4 字节")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
             .collect(),
         (SampleType::Int, 16) => bytes
-            .chunks_exact(2)
-            .map(|chunk| f32::from(i16::from_le_bytes(chunk.try_into().expect("2 字节"))) / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| f32::from(i16::from_le_bytes(*chunk)) / 32768.0)
             .collect(),
         (SampleType::Int, 32) => bytes
-            .chunks_exact(4)
-            .map(|chunk| {
-                (f64::from(i32::from_le_bytes(chunk.try_into().expect("4 字节"))) / 2147483648.0)
-                    as f32
-            })
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| (f64::from(i32::from_le_bytes(*chunk)) / 2147483648.0) as f32)
             .collect(),
         _ => return Vec::new(),
     };
