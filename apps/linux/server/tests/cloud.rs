@@ -55,6 +55,8 @@ fn setup_with_automatic(
         responses: response_rx,
     }));
     let config = RouterConfig {
+        // 测试按一页 9 个候选写（高亮走到第 9 个）；轻言默认每页 5 个，显式写回 9
+        page_size: 9,
         cloud_slots: 2,
         cloud_enabled: true,
         ..RouterConfig::default()

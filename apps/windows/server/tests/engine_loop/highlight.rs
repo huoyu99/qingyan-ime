@@ -10,6 +10,8 @@ const HOME: u32 = 0x24;
 
 fn leftright() -> Router {
     router_with(RouterConfig {
+        // 这组测试测的是竖排下的方向键分工；轻言默认横排，显式切回竖排
+        layout: qingjian_platform::LayoutMode::Vertical,
         highlight_keys: HighlightKeys::LeftRight,
         ..RouterConfig::default()
     })
