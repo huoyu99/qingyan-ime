@@ -21,7 +21,7 @@ pub fn slot_label(position: usize) -> String {
 }
 
 /// 全新安装的每页候选数。缺省仍是 9：要 10 个的自己去设置里调。
-pub const DEFAULT_PAGE_SIZE: usize = 9;
+pub const DEFAULT_PAGE_SIZE: usize = 5;
 
 /// 翻页键对的可选值，第一项是缺省：第一个键向前、第二个向后。
 /// 缺省不用 `,` `.`：组句中敲逗号句号应该把首选上屏再补一个全角标点（`nihao,zaima` 一气打完），
@@ -29,7 +29,7 @@ pub const DEFAULT_PAGE_SIZE: usize = 9;
 pub const PAGE_KEY_OPTIONS: [&str; 3] = ["[]", ",.", "-="];
 
 /// 内置主题的 id。`system` / `light` / `dark` 是外观的写法，不能当主题 id（旧配置里 `theme` 写的是它们）。
-pub const DEFAULT_THEME: &str = "qingjian";
+pub const DEFAULT_THEME: &str = "system-blue";
 
 /// 缺省翻页键对，与 [`PAGE_KEY_OPTIONS`] 第一项一致。
 pub const DEFAULT_PAGE_KEYS: (char, char) = ('[', ']');
@@ -307,7 +307,7 @@ pub const UI_LANGUAGE_DEFAULT: &str = "zh-Hans";
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            learning_language: "en".to_owned(),
+            learning_language: "off".to_owned(),
             translation_pos: true,
             show_tones: false,
             candidate_diff_highlight: true,
@@ -318,7 +318,7 @@ impl Default for GeneralConfig {
             calendar_shortcuts_first: false,
             u_mode_stroke_hint: true,
             v_mode_clipboard_cb: false,
-            layout: LayoutMode::default(),
+            layout: LayoutMode::Horizontal,
             horizontal_grid: false,
             grid_page_keys: false,
             vertical_reverse_above: false,

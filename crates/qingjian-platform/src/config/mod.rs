@@ -262,16 +262,16 @@ pub const TEMPLATE: &str = concat!(
 
 [general]
 # 学习语言（en 英语 / ja 日语 / es 西班牙语 / de 德语 / off 不显示译文）：候选旁显示哪种语言的译文，要有对应的释义表才生效
-learning_language = "en"
+learning_language = "off"
 # 每页候选数（1–10，缺省 9）：调到 10 时第 10 个用数字键 0 选
-page_size = 9
+page_size = 5
 # 翻页键对：前一个上一页、后一个下一页。可选 "[]"、",." 或 "-="
 # 选 ",." 时组句中逗号句号用于翻页而不是上屏加标点；选 "-=" 时中文组句中的 - 用于翻页，不再进入英文直输段
 page_keys = "[]"
 # 候选窗口外观：system 跟随系统 / light 浅色 / dark 深色
 appearance = "system"
 # 候选窗口主题（主题 id）：qingjian 青简绿 / system-blue 系统蓝 / wechat 微信绿 / sujian 素笺 / sakura 樱花 / dafeiyu 大肥鱼 / miku 初音未来 / bocchi 波奇酱。只对青简渲染器生效
-theme = "qingjian"
+theme = "system-blue"
 # 候选窗口排布：vertical 竖排 / horizontal 横排（横排只给高亮候选显示译文）
 # `u` 模式候选旁那行小字（笔顺 / 读音）显不显示。缺省显示：笔画打错位时那里给标准笔顺，
 # 照着就能看出哪一笔敲错了；关掉后候选更干净，也就没有这句提示
@@ -279,7 +279,7 @@ u_mode_stroke_hint = true
 # v 模式的参数打 `cb` 时换成剪贴板内容（`vstat;cb`、`vtrans;sort;cb` 都认），只有自己打了 `cb` 才读。
 # 缺省关：关着时 `cb` 只是普通参数。目前只有 Windows 接了系统剪贴板
 v_mode_clipboard_cb = false
-layout = "vertical"
+layout = "horizontal"
 # 横排时 ↑ / ↓ 把单行展开成 6 行矩阵并换行（一行一页候选），← / → 改为在候选之间移动（拼音光标用 ⌥←/→、⌘←/→），
 # Esc 第一下先收回单行。缺省 false：横排下 ↑ / ↓ 逐个移动高亮、← / → 移动拼音光标，与以前一样。只有 macOS 用
 horizontal_grid = false

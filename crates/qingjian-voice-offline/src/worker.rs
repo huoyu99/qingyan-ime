@@ -26,10 +26,20 @@ const TICK: Duration = Duration::from_millis(50);
 
 pub enum Command {
     /// 开始新的一段；上一段没收尾的直接作废（与 trait 约定一致）。
-    Start { session: u64, sample_rate: u32 },
-    Audio { session: u64, samples: Vec<i16> },
-    Finish { session: u64 },
-    Cancel { session: u64 },
+    Start {
+        session: u64,
+        sample_rate: u32,
+    },
+    Audio {
+        session: u64,
+        samples: Vec<i16>,
+    },
+    Finish {
+        session: u64,
+    },
+    Cancel {
+        session: u64,
+    },
     /// 提前加载识别器（壳在语音入口亮起时调，免得按下才等冷加载）。
     Preload,
     /// 立刻释放识别器（设置里关掉离线语音时调）。
@@ -52,11 +62,7 @@ struct Session {
     last_partial_text: String,
 }
 
-pub fn run(
-    config: OfflineVoiceConfig,
-    commands: Receiver<Command>,
-    events: Sender<SessionEvent>,
-) {
+pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Sender<SessionEvent>) {
     let mut recognizer: Option<OfflineRecognizer> = None;
     let mut session: Option<Session> = None;
     let mut last_used = Instant::now();
@@ -109,9 +115,9 @@ pub fn run(
                         Some(recognizer) => decode_final(recognizer, &current),
                         // Start 时加载成功才会建 session，走到这里识别器必在；
                         // 真不在就按加载失败收尾，不 panic。
-                        None => TranscriptEvent::Error(
-                            OfflineVoiceError::ModelLoadFailed.describe(),
-                        ),
+                        None => {
+                            TranscriptEvent::Error(OfflineVoiceError::ModelLoadFailed.describe())
+                        }
                     };
                     let _ = events.send(SessionEvent { session: id, event });
                 }
@@ -212,8 +218,7 @@ fn ensure_recognizer(
 
     let started = Instant::now();
     *recognizer = Some(
-        OfflineRecognizer::create(&recognizer_config)
-            .ok_or(OfflineVoiceError::ModelLoadFailed)?,
+        OfflineRecognizer::create(&recognizer_config).ok_or(OfflineVoiceError::ModelLoadFailed)?,
     );
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,

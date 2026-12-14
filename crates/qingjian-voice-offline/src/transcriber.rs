@@ -144,9 +144,10 @@ impl Transcriber for OfflineTranscriber {
                 // 线程没交结果就走了（不该发生）：当出错收尾，壳好关面板。
                 Err(TryRecvError::Disconnected) => {
                     self.commands = None;
-                    return self.current.take().map(|_| {
-                        TranscriptEvent::Error(OfflineVoiceError::Closed.describe())
-                    });
+                    return self
+                        .current
+                        .take()
+                        .map(|_| TranscriptEvent::Error(OfflineVoiceError::Closed.describe()));
                 }
             }
         }
