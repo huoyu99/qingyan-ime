@@ -64,6 +64,10 @@ fn client_messages() -> Vec<ClientMessage> {
             app: None,
             protocol: 0,
         },
+        ClientMessage::VoiceKey {
+            session,
+            down: true,
+        },
         ClientMessage::Key {
             session,
             event: key_event(),
