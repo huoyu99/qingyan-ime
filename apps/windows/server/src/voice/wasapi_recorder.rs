@@ -65,7 +65,7 @@ fn capture_loop(events: &Sender<RecordEvent>, stop: &AtomicBool) -> Result<(), S
         .map_err(|error| format!("读不到麦克风周期：{error}"))?;
 
     // 先试自动转换拿 16 kHz 单声道 f32；拒绝就退回 mix format 自己转。
-    let desired = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE, 1, None);
+    let desired = WaveFormat::new(32, 32, &SampleType::Float, SAMPLE_RATE as usize, 1, None);
     let autoconvert = StreamMode::PollingShared {
         autoconvert: true,
         buffer_duration_hns: default_period,
