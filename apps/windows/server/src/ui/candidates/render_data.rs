@@ -20,6 +20,9 @@ pub(crate) struct RenderData {
     /// 光标在拼音行里的字符位置。
     pub(super) cursor: usize,
 
+    /// 拼音行不画光标（语音提示浮窗）。
+    pub(super) hide_cursor: bool,
+
     /// 候选行。
     pub(super) rows: Vec<Row>,
 
@@ -72,6 +75,7 @@ impl RenderData {
             theme,
             preedit: Vec::new(),
             cursor: 0,
+            hide_cursor: false,
             rows: Vec::new(),
             highlight: usize::MAX,
             footer: None,
@@ -102,6 +106,7 @@ impl RenderData {
             .window_preedit
             .as_ref()
             .map_or(frame.cursor, |window| window.1);
+        self.hide_cursor = frame.hide_cursor;
         self.columns = frame.columns;
         self.column_ems = frame.column_ems.clone();
         let grid = frame.columns > 0;
@@ -156,6 +161,7 @@ impl RenderData {
                 })
                 .collect(),
             cursor: self.cursor,
+            hide_caret: self.hide_cursor,
         });
         qingjian_render::Frame {
             preedit,

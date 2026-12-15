@@ -194,41 +194,44 @@ impl Builder<'_> {
             };
             children.push(self.scene.node(Style::default(), visual, &[])?);
         }
-        let caret_width = caret.width * self.scale;
-        let spacer = Style {
-            size: bamboo_slip::taffy::Size {
-                width: Dimension::length(caret_width),
-                height: Dimension::length(0.0),
-            },
-            ..Style::default()
-        };
-        children.push(self.scene.node(spacer, Visual::Group, &[])?);
         let text = preedit.text();
-        let caret_x = if preedit.cursor == 0 {
-            0.0
-        } else if preedit.cursor >= text.chars().count() {
-            self.text.measure(&text, &typed_style).width
-        } else {
-            self.text
-                .measure(&preedit.before_cursor(), &typed_style)
-                .width
-        };
-        let caret_style = Style {
-            position: bamboo_slip::taffy::Position::Absolute,
-            inset: bamboo_slip::taffy::Rect {
-                left: bamboo_slip::taffy::LengthPercentageAuto::length(caret_x),
-                right: bamboo_slip::taffy::LengthPercentageAuto::auto(),
-                top: bamboo_slip::taffy::LengthPercentageAuto::length(0.0),
-                bottom: bamboo_slip::taffy::LengthPercentageAuto::auto(),
-            },
-            size: bamboo_slip::taffy::Size {
-                width: Dimension::length(caret_width),
-                height: Dimension::length(typed_style.line_height),
-            },
-            ..Style::default()
-        };
-        let visual = Visual::solid(self.color(&caret.color, ctx), 0.0);
-        children.push(self.scene.node(caret_style, visual, &[])?);
+        // 语音提示浮窗借拼音行显示文字、不是组句：光标与它的占位都不画。
+        if !preedit.hide_caret {
+            let caret_width = caret.width * self.scale;
+            let spacer = Style {
+                size: bamboo_slip::taffy::Size {
+                    width: Dimension::length(caret_width),
+                    height: Dimension::length(0.0),
+                },
+                ..Style::default()
+            };
+            children.push(self.scene.node(spacer, Visual::Group, &[])?);
+            let caret_x = if preedit.cursor == 0 {
+                0.0
+            } else if preedit.cursor >= text.chars().count() {
+                self.text.measure(&text, &typed_style).width
+            } else {
+                self.text
+                    .measure(&preedit.before_cursor(), &typed_style)
+                    .width
+            };
+            let caret_style = Style {
+                position: bamboo_slip::taffy::Position::Absolute,
+                inset: bamboo_slip::taffy::Rect {
+                    left: bamboo_slip::taffy::LengthPercentageAuto::length(caret_x),
+                    right: bamboo_slip::taffy::LengthPercentageAuto::auto(),
+                    top: bamboo_slip::taffy::LengthPercentageAuto::length(0.0),
+                    bottom: bamboo_slip::taffy::LengthPercentageAuto::auto(),
+                },
+                size: bamboo_slip::taffy::Size {
+                    width: Dimension::length(caret_width),
+                    height: Dimension::length(typed_style.line_height),
+                },
+                ..Style::default()
+            };
+            let visual = Visual::solid(self.color(&caret.color, ctx), 0.0);
+            children.push(self.scene.node(caret_style, visual, &[])?);
+        }
         // 各段字号相同，按敲的那段的样式一遍整形量出全部字符边界
         let edges = self.text.char_edges(&text, &typed_style);
         let row = self.scene.node(

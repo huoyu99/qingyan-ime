@@ -37,6 +37,7 @@ fn preedit(preedit: &Preedit) -> qingjian_render::Preedit {
             })
             .collect(),
         cursor: preedit.cursor,
+        hide_caret: false,
     }
 }
 

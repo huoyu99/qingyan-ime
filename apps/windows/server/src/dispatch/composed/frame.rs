@@ -135,6 +135,7 @@ impl Router {
                 symbol_panel: false,
                 panel_text_box: false,
                 syllable_jump_mask: 0,
+                hide_cursor: false,
                 differs: Vec::new(),
             },
             Some(Composed::Raw { text, cursor }) => Frame {
@@ -164,6 +165,7 @@ impl Router {
                 symbol_panel: false,
                 panel_text_box: false,
                 syllable_jump_mask: 0,
+                hide_cursor: false,
                 differs: Vec::new(),
             },
             Some(Composed::Candidates {
@@ -268,6 +270,7 @@ impl Router {
                     symbol_panel: false,
                     panel_text_box: false,
                     syllable_jump_mask: 0,
+                    hide_cursor: false,
                     differs,
                 }
             }

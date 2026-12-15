@@ -112,7 +112,7 @@ impl VoiceHotkey {
         format!("{}+{key}", self.modifiers.key())
     }
 
-    /// 给人看的写法：`⌃Space`。
+    /// 给人看的写法：`⌃⇧Space`。
     pub fn label(&self) -> String {
         let key = match self.key {
             VoiceKey::Space => "Space".to_owned(),

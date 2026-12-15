@@ -48,6 +48,10 @@ impl Router {
     fn refresh_voice_prompt(&mut self) {
         let text = self.voice.prompt_text();
         if text == self.voice_prompt_shown {
+            if text.is_none() {
+                // 没开始成（私密 / 模型缺失）：按下时记的锚点别留给下一段。
+                self.voice_prompt_rect = None;
+            }
             return;
         }
         match text {
@@ -60,23 +64,25 @@ impl Router {
                         text: text.clone(),
                         kind: PreeditKind::Typed,
                     }],
-                    cursor: text.chars().count(),
+                    // 提示文字不是组句：不画光标（真机见文字后白色竖条）。
+                    hide_cursor: true,
                     layout: LayoutMode::Horizontal,
                     appearance: Appearance::Dark,
                     ..Frame::default()
                 };
                 let mode = self.input_mode();
                 self.candidates.show(frame, mode, rect, None);
+                // 浮窗占了候选窗：清掉候选的已显示记录，免得 reconcile 以为
+                // 候选还画着（unchanged 不重画）或收尾时误判不收浮窗。
+                self.last_shown = None;
                 self.voice_prompt_shown = Some(text);
             }
             None => {
                 self.voice_prompt_shown = None;
                 self.voice_prompt_rect = None;
-                // 只收自己摆的那扇：组句候选在显示时别误收（语音中组句已落定，
-                // 一般不会撞；撞了下一帧 reconcile 会重画候选）。
-                if self.last_shown.is_none() {
-                    self.candidates.hide();
-                }
+                // 浮窗显示期间候选窗归浮窗（reconcile 让路、last_shown 已清），
+                // 收尾无条件收；之后组句的 reconcile 会按新帧重画候选。
+                self.candidates.hide();
             }
         }
     }

@@ -492,4 +492,15 @@ mod tests {
         voice.cancel();
         assert_eq!(voice.prompt_text(), None);
     }
+
+    #[test]
+    fn prompt_text_finishing_without_partial_shows_recognizing() {
+        let (mut voice, session) =
+            session_with(available_transcriber(vec![]), FakeRecorder::default());
+        assert!(voice.key_down(session));
+        voice.key_up(session);
+        assert_eq!(voice.prompt_text().as_deref(), Some("识别中…"));
+        voice.cancel();
+        assert_eq!(voice.prompt_text(), None);
+    }
 }

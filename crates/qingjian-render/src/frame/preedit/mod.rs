@@ -13,6 +13,9 @@ pub struct Preedit {
 
     /// 光标在拼接文本里的字符位置。
     pub cursor: usize,
+
+    /// 不画光标（语音提示浮窗借拼音行显示文字时）。
+    pub hide_caret: bool,
 }
 
 impl Preedit {
@@ -24,6 +27,7 @@ impl Preedit {
                 style: PreeditStyle::Typed,
             }],
             cursor,
+            hide_caret: false,
         }
     }
 

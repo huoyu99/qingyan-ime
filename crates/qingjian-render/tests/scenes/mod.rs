@@ -126,6 +126,7 @@ pub fn corrected_japanese() -> Frame {
                 },
             ],
             cursor: 5,
+            hide_caret: false,
         }),
         rows: vec![
             annotated(
@@ -223,6 +224,7 @@ pub fn aux_code() -> Frame {
                 },
             ],
             cursor: 9,
+            hide_caret: false,
         }),
         rows,
         highlighted: Some(0),

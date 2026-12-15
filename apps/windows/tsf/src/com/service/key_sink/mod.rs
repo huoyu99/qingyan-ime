@@ -271,9 +271,14 @@ impl TextService_Impl {
             log("voice key: server not connected, not recording");
             return;
         }
-        // 提示浮窗锚点：组句时量到的候选锚点最准；没组句时沿用上次锚点，
-        // 都没有就不带，Server 退回它记的候选矩形 / 不摆浮窗。
-        let rect = self.shared.anchor();
+        // 提示浮窗锚点：组句时量到的候选锚点最准；没组句时 anchor 已被清、
+        // Server 的 last_rect 也随候选窗收起而清，都靠不住，退到鼠标位置，
+        // 保证浮窗总有地方摆（贴光标的精确锚点下一批在编辑会话里量）。
+        let rect = Some(
+            self.shared
+                .anchor()
+                .unwrap_or_else(crate::com::edit::mouse_screen_rect),
+        );
         let sent = self
             .engine
             .borrow_mut()

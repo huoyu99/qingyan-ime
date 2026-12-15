@@ -93,6 +93,7 @@ fn preedit(frame: &Frame) -> Preedit {
     Preedit {
         segments,
         cursor: frame.preedit_cursor,
+        hide_caret: false,
     }
 }
 

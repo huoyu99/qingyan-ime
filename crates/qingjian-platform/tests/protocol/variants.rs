@@ -24,6 +24,7 @@ fn frame() -> Frame {
             text: "ni'hao".to_owned(),
             kind: PreeditKind::Typed,
         }],
+        hide_cursor: true,
         ..Frame::default()
     }
 }
@@ -67,7 +68,7 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::VoiceKey {
             session,
             down: true,
-            rect: Some(qingjian_platform::protocol::ScreenRect {
+            rect: Some(ScreenRect {
                 left: 10,
                 top: 20,
                 right: 12,
@@ -263,6 +264,25 @@ fn an_old_dll_without_the_protocol_field_still_opens_a_session() {
             protocol: 0,
         }),
         "老 DLL 的 OpenSession 应按 protocol=0 读入"
+    );
+}
+
+#[test]
+fn an_old_dll_voice_key_without_rect_still_parses() {
+    // `VoiceKey.rect` 带 `#[serde(default)]`，老 DLL 发的 JSON 里没有这个字段
+    // （往返表里 rect: None 序列化成 "rect":null，验不到缺字段，这条补上）。
+    let body = br#"{"VoiceKey":{"session":9,"down":true}}"#;
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(body);
+    let mut cursor = Cursor::new(bytes);
+    let got: Option<ClientMessage> = read_message(&mut cursor).expect("少 rect 也该读得出来");
+    assert_eq!(
+        got,
+        Some(ClientMessage::VoiceKey {
+            session: SessionId(9),
+            down: true,
+            rect: None,
+        })
     );
 }
 

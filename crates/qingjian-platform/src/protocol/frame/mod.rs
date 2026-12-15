@@ -27,6 +27,12 @@ pub struct Frame {
     /// 光标在拼音行里的位置，按 `preedit` 拼接后的字符（`char`）数算。
     pub cursor: usize,
 
+    /// 拼音行不画光标（语音提示浮窗借 preedit 行显示文字、不是组句，没有光标）。
+    /// 由 Server 自绘候选窗消费；DLL 不读。纯加 `#[serde(default)]` 字段不 bump
+    /// 协议版本（同 `aux_code_show` 先例），老 DLL 解帧忽略未知字段。
+    #[serde(default)]
+    pub hide_cursor: bool,
+
     /// 候选窗口顶部拼音行的分段与光标，与 `preedit` / `cursor` 不同时才有（带调拼音，见 `Query::window_segments`）；
     /// 应用里的行内拼音仍按 `preedit`。由 Server 自绘候选窗与 Linux 面板消费，DLL 不读。
     #[serde(default)]

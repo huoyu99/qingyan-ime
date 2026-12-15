@@ -15,6 +15,11 @@ impl Router {
     /// 空帧收窗口；非空且已知光标矩形就重绘；还没收到矩形（组句刚起）先不显示，免得在旧位置闪一下。
     /// 符号面板开着时画面板，候选窗收起。
     pub(super) fn reconcile_candidates(&mut self, frame: &Frame) {
+        // 语音提示浮窗占着候选窗：Poll 每拍都来 reconcile 空帧，
+        // 不让路就会把浮窗收掉且 refresh 以为还显示着不再重摆。
+        if self.voice_prompt_shown.is_some() {
+            return;
+        }
         if let Some(panel) = self.panel_frame() {
             self.reconcile_panel(panel);
             return;
@@ -62,6 +67,9 @@ impl Router {
     pub(super) fn hide_candidate_window(&mut self) {
         self.last_rect = None;
         self.last_shown = None;
+        // 窗口被别处收了（如 HideCandidates）：浮窗记录一并清，
+        // 还在语音中的话下一拍 refresh 会重摆。
+        self.voice_prompt_shown = None;
         self.candidates.hide();
         self.hide_panel_window();
     }

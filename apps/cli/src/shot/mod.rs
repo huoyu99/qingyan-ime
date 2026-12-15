@@ -134,6 +134,7 @@ fn frame(engine: &mut Engine, options: &Options) -> (Frame, String, usize) {
                     style: PreeditStyle::Typed,
                 }],
                 cursor: raw_cursor,
+                hide_caret: false,
             }),
             ..Frame::default()
         };
@@ -160,6 +161,7 @@ fn frame(engine: &mut Engine, options: &Options) -> (Frame, String, usize) {
     let preedit = (!segments.is_empty()).then(|| Preedit {
         segments,
         cursor: query.segments_cursor(),
+        hide_caret: false,
     });
     let total = query.candidates.items.len();
     let page_size = options.page_size.max(1);
