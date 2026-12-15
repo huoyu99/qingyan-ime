@@ -3,7 +3,7 @@
 //! 纯逻辑部分（状态转移、事件处理）不碰 WASAPI 与真模型：识别方是
 //! [`Transcriber`]、录音是 [`Recorder`]，测试里都用假实现。Router 在工人线程上
 //! 持有它，`tick` / `Poll` 时调 [`VoiceSession::advance`] 推进：把录音通道里的
-//! 采样喂给识别方、取识别事件。`Partial` 只存状态记日志（状态浮窗下一批），
+//! 采样喂给识别方、取识别事件。`Partial` 存进状态供提示浮窗实时显示，
 //! `Final` 交回上屏，`Error` 记状态不交文本。
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -47,7 +47,7 @@ pub struct VoiceSession {
     recorder_stopped: bool,
     /// 已调过识别方的 `finish`，别重复调。
     finish_sent: bool,
-    /// 最近一次 `Partial` 文本（状态浮窗下一批用，先存着）。
+    /// 最近一次 `Partial` 文本（提示浮窗说话中实时显示）。
     partial: String,
     /// 录音中先到的最终事件（识别方提前收尾）：先存着，松开后才交付，
     /// 免得用户还按着触发键文本就上屏、松开那记又无处安放。
@@ -100,6 +100,20 @@ impl VoiceSession {
     /// 任一会话正在语音中（工人循环据此加密 `tick`，采样与结果别等太久）。
     pub fn is_active(&self) -> bool {
         self.phase != Phase::Idle
+    }
+
+    /// 提示浮窗现在该显示的文字；不在语音中为 `None`（Router 据此收浮窗）。
+    /// 按住说话：有 Partial 显示 Partial（🎙 前缀），还没有显示「请开始说话」；
+    /// 松开等结果：Partial 非空仍显示它，否则「识别中…」。
+    pub fn prompt_text(&self) -> Option<String> {
+        match self.phase {
+            Phase::Idle => None,
+            Phase::Recording { .. } if self.partial.is_empty() => Some("🎙 请开始说话".to_owned()),
+            Phase::Finishing { .. } if self.partial.is_empty() => Some("识别中…".to_owned()),
+            Phase::Recording { .. } | Phase::Finishing { .. } => {
+                Some(format!("🎙 {}", self.partial))
+            }
+        }
     }
 
     /// 最近一次给用户看的状态；没有为 `None`。
@@ -460,5 +474,22 @@ mod tests {
         assert_eq!(voice.advance(), None);
         assert!(voice.is_active_for(session));
         voice.cancel();
+    }
+
+    #[test]
+    fn prompt_text_follows_phase_and_partial() {
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Partial("今天".to_owned())]),
+            FakeRecorder::default(),
+        );
+        assert_eq!(voice.prompt_text(), None);
+        assert!(voice.key_down(session));
+        assert_eq!(voice.prompt_text().as_deref(), Some("🎙 请开始说话"));
+        assert_eq!(voice.advance(), None);
+        assert_eq!(voice.prompt_text().as_deref(), Some("🎙 今天"));
+        voice.key_up(session);
+        assert_eq!(voice.prompt_text().as_deref(), Some("🎙 今天"));
+        voice.cancel();
+        assert_eq!(voice.prompt_text(), None);
     }
 }

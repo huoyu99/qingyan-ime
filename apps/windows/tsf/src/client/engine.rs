@@ -135,10 +135,11 @@ impl<S: Read + Write> EngineClient<S> {
 
     /// 语音触发键按下 / 抬起（`[voice] hotkey`）：Server 开录音 / 收尾识别，
     /// 最终文本随之后的 `Poll` 交回。不回话。
-    pub fn voice_key(&mut self, down: bool) -> Result<(), ClientError> {
+    pub fn voice_key(&mut self, down: bool, rect: Option<ScreenRect>) -> Result<(), ClientError> {
         self.send(&ClientMessage::VoiceKey {
             session: self.session,
             down,
+            rect,
         })
     }
 

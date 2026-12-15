@@ -4,9 +4,13 @@
 //! 私密会话不触发，组句中触发先把拼音原样落定（接在语音文本前面一起交回），
 //! 最终文本经 `Engine::commit_voice` 记历史后挂到 `clicked` 同一条待上屏通道，
 //! DLL 下一拍 `Poll` 取走。模型缺失等不可用原因记进状态（设置页下一批读）。
+//!
+//! 提示浮窗复用候选窗口通道：合成一帧只有 preedit 行的深色横排 [`Frame`]
+//! （「🎙 请开始说话」/ Partial /「识别中…」）经 `CandidateSink::show` 摆到
+//! 触发时光标矩形下方，不新开窗口类型；上屏 / 出错 / 作废后收起。
 
-use qingjian_platform::protocol::SessionId;
-use qingjian_platform::{UserDirs, VoiceConfig};
+use qingjian_platform::protocol::{Frame, PreeditKind, PreeditSegment, ScreenRect, SessionId};
+use qingjian_platform::{Appearance, LayoutMode, UserDirs, VoiceConfig};
 
 use super::Router;
 use crate::voice::{VoiceOutcome, build_transcriber, unavailable_reason};
@@ -16,15 +20,64 @@ impl Router {
     /// 仿 `attach_cloud`）。正在进行的一段先作废。
     pub fn configure_voice(&mut self, config: &VoiceConfig, user: Option<&UserDirs>) {
         self.voice.set_transcriber(build_transcriber(config, user));
+        self.refresh_voice_prompt();
         self.voice_user_dirs = user.cloned();
     }
 
     /// DLL 报来触发键按下 / 抬起（协议 `VoiceKey`）。
-    pub(super) fn handle_voice_key(&mut self, session: SessionId, down: bool) {
+    pub(super) fn handle_voice_key(
+        &mut self,
+        session: SessionId,
+        down: bool,
+        rect: Option<ScreenRect>,
+    ) {
         if down {
+            if rect.is_some() {
+                self.voice_prompt_rect = rect;
+            }
             self.voice_key_down(session);
         } else {
             self.voice.key_up(session);
+        }
+        self.refresh_voice_prompt();
+    }
+
+    /// 把提示浮窗同步到状态机当前该显示的文字（按下 / 松开 / 每拍推进后调）：
+    /// 文字没变不重画；不在语音中收起。没有锚点（老 DLL 没报 rect 且没组句过）
+    /// 就不摆，语音本身不受影响。
+    fn refresh_voice_prompt(&mut self) {
+        let text = self.voice.prompt_text();
+        if text == self.voice_prompt_shown {
+            return;
+        }
+        match text {
+            Some(text) => {
+                let Some(rect) = self.voice_prompt_rect.or(self.last_rect) else {
+                    return;
+                };
+                let frame = Frame {
+                    preedit: vec![PreeditSegment {
+                        text: text.clone(),
+                        kind: PreeditKind::Typed,
+                    }],
+                    cursor: text.chars().count(),
+                    layout: LayoutMode::Horizontal,
+                    appearance: Appearance::Dark,
+                    ..Frame::default()
+                };
+                let mode = self.input_mode();
+                self.candidates.show(frame, mode, rect, None);
+                self.voice_prompt_shown = Some(text);
+            }
+            None => {
+                self.voice_prompt_shown = None;
+                self.voice_prompt_rect = None;
+                // 只收自己摆的那扇：组句候选在显示时别误收（语音中组句已落定，
+                // 一般不会撞；撞了下一帧 reconcile 会重画候选）。
+                if self.last_shown.is_none() {
+                    self.candidates.hide();
+                }
+            }
         }
     }
 
@@ -71,8 +124,12 @@ impl Router {
     /// 最终文本上屏，失败只记状态；组句落定的前缀无论成败都交回。
     pub(super) fn advance_voice(&mut self) {
         let Some(outcome) = self.voice.advance() else {
+            // 还在说话 / 等结果：Partial 变了就刷新浮窗。
+            self.refresh_voice_prompt();
             return;
         };
+        // 这一段结束了（上屏或出错）：先收提示浮窗。
+        self.refresh_voice_prompt();
         match outcome {
             VoiceOutcome::Final { session, text } => {
                 let prefix = self.take_voice_prefix(session);
@@ -96,6 +153,7 @@ impl Router {
     /// 作废这个会话的语音（私密变真、会话关闭时调）。
     pub(super) fn cancel_voice_for(&mut self, session: SessionId) {
         self.voice.cancel_for(session);
+        self.refresh_voice_prompt();
         if self
             .voice_prefix
             .as_ref()

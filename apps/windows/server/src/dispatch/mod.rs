@@ -204,6 +204,12 @@ pub struct Router {
 
     /// 语音模型目录解析用的用户目录（启动装配时记下，热加载重构造也用它）。
     voice_user_dirs: Option<UserDirs>,
+
+    /// 语音提示浮窗的锚点（触发按下时 DLL 报的光标矩形）；没报退回 `last_rect`。
+    voice_prompt_rect: Option<ScreenRect>,
+
+    /// 提示浮窗当前显示的文字；没变就不重画，`None` 没在显示。
+    voice_prompt_shown: Option<String>,
 }
 
 impl Router {
@@ -261,6 +267,8 @@ impl Router {
             voice: crate::voice::VoiceSession::default(),
             voice_prefix: None,
             voice_user_dirs: None,
+            voice_prompt_rect: None,
+            voice_prompt_shown: None,
         }
     }
 

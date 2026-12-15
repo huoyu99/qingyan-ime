@@ -164,6 +164,13 @@ pub enum ClientMessage {
 
         /// `true` 按下开始说话，`false` 松开收尾。
         down: bool,
+
+        /// 按下时光标 / 组句范围的屏幕矩形，Server 把语音提示浮窗摆在它下方；
+        /// 抬起时不带。纯加 `#[serde(default)]` 字段不 bump 协议版本
+        /// （同 [`super::Frame::notice`] 先例：老 DLL 不带读成 `None`，
+        /// Server 退回上次候选矩形 / 不摆浮窗，语音本身照常）。
+        #[serde(default)]
+        rect: Option<ScreenRect>,
     },
 
     /// 关闭会话，释放 Server 侧状态。

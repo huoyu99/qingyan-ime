@@ -49,7 +49,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(FALSE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
-        // 语音触发键（缺省 Ctrl + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
+        // 语音触发键（缺省 Ctrl + Shift + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
         // 私密框不吃（Server 还会再判一次）；带 Alt / Win 的组合 Server 已滤掉不下发。
         if !self.shared.is_private()
             && self
@@ -271,11 +271,14 @@ impl TextService_Impl {
             log("voice key: server not connected, not recording");
             return;
         }
+        // 提示浮窗锚点：组句时量到的候选锚点最准；没组句时沿用上次锚点，
+        // 都没有就不带，Server 退回它记的候选矩形 / 不摆浮窗。
+        let rect = self.shared.anchor();
         let sent = self
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.voice_key(true));
+            .map(|client| client.voice_key(true, rect));
         match sent {
             Some(Ok(())) => {
                 self.shared.set_voice_active(true);
@@ -307,7 +310,7 @@ impl TextService_Impl {
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.voice_key(false));
+            .map(|client| client.voice_key(false, None));
         match sent {
             Some(Ok(())) => log("voice key up: finishing"),
             _ => {

@@ -142,9 +142,13 @@ impl Router {
                 self.handle_indicator(command);
                 None
             }
-            ClientMessage::VoiceKey { session, down } => {
+            ClientMessage::VoiceKey {
+                session,
+                down,
+                rect,
+            } => {
                 self.note_ime_activity();
-                self.handle_voice_key(session, down);
+                self.handle_voice_key(session, down, rect);
                 None
             }
             ClientMessage::CloseSession { session } => {

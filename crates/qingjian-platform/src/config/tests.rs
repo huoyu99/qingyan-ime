@@ -8,6 +8,17 @@ fn template_parses_to_defaults() {
     assert_eq!(config, Config::default());
 }
 
+/// 旧配置没有 `[voice]` 段（语音功能上线前写的 config.toml）：整段按缺省全开，
+/// 触发键下发不受影响。2026-12-15 真机一度以为缺段导致触发不生效，实际是当时
+/// 缺省 Ctrl + 空格被系统输入法切换截走；这条测试把「缺段 = 缺省」锁死防回归。
+#[test]
+fn config_without_voice_section_uses_voice_defaults() {
+    let config: Config = toml::from_str("[general]\nlayout = \"vertical\"\n").unwrap();
+    assert_eq!(config.voice, VoiceConfig::default());
+    assert!(config.voice.enabled);
+    assert_eq!(config.voice.effective_hotkey(), Some(VoiceHotkey::DEFAULT));
+}
+
 #[test]
 fn partial_file_keeps_other_defaults() {
     let config: Config = toml::from_str("[predict]\nenabled = true\nlookback = 10\n").unwrap();
@@ -89,7 +100,7 @@ fn general_and_shortcut_sections_parse() {
     assert_eq!(config.general.theme_id(), DEFAULT_THEME);
     assert_eq!(config.general.layout, LayoutMode::Horizontal);
     assert_eq!(config.general.preedit, PreeditMode::Window);
-    assert_eq!(config.general.learning_language, "off");
+    assert_eq!(config.general.learning_language, "en");
     assert!(config.general.english_candidates);
     assert_eq!(config.general.emoji, EmojiCount::new(3));
     assert_eq!(config.general.kaomoji, EmojiCount::new(1));
@@ -157,7 +168,7 @@ fn writing_appearance_migrates_legacy_theme_line() {
     .unwrap();
     Config::set_value(&path, "general", "appearance", "light").unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains(&format!("{THEME_COMMENT}theme = \"system-blue\"\nlayout")));
+    assert!(text.contains(&format!("{THEME_COMMENT}theme = \"qingjian\"\nlayout")));
     assert!(text.contains(&format!("{APPEARANCE_COMMENT}appearance = \"light\"")));
     assert_eq!(text.matches("候选窗口外观").count(), 1);
     let general = Config::load(&path).unwrap().general;

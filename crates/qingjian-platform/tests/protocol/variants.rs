@@ -67,6 +67,18 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::VoiceKey {
             session,
             down: true,
+            rect: Some(qingjian_platform::protocol::ScreenRect {
+                left: 10,
+                top: 20,
+                right: 12,
+                bottom: 38,
+            }),
+        },
+        // 老 DLL 不带 rect，字段有 `#[serde(default)]`
+        ClientMessage::VoiceKey {
+            session,
+            down: false,
+            rect: None,
         },
         ClientMessage::Key {
             session,

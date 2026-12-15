@@ -37,7 +37,7 @@ impl VoiceProvider {
 
 /// 语音触发键：修饰键 + 空格 / 字母 / 数字 / 句号，按住说话、松开上屏。
 ///
-/// 与 [`super::KeyCombo`] 分开是因为它认空格键（缺省 Ctrl + 空格），而 `KeyCombo`
+/// 与 [`super::KeyCombo`] 分开是因为它认空格键（缺省 Ctrl + Shift + 空格），而 `KeyCombo`
 /// 只认单字符键。Windows 上带 Alt / Win 的组合进不了 TSF 击键 sink（系统菜单 /
 /// 系统快捷键先截走），Server 下发前会把这类组合滤掉（见 Windows Server 的
 /// `RouterConfig`），实际能用的只有 Ctrl / Shift 的组合。
@@ -62,11 +62,11 @@ pub enum VoiceKey {
 }
 
 impl VoiceHotkey {
-    /// 缺省触发键：Ctrl + 空格。中文 Windows 把它绑成系统的「输入法 / 非输入法切换」，
-    /// 系统可能先截走（见配置模板 `[shortcut]` 的注释）；真机上若进不了击键 sink，
-    /// 改 `[voice] hotkey` 换一个组合即可，右键长按是另一条触发路（下一批）。
+    /// 缺省触发键：Ctrl + Shift + 空格。原缺省 Ctrl + 空格真机证实被中文 Windows
+    /// 的系统「输入法 / 非输入法切换」截走、进不了击键 sink（2026-12-15），故改此组合；
+    /// 用户仍可改 `[voice] hotkey`，右键长按是另一条触发路（下一批）。
     pub const DEFAULT: Self = Self {
-        modifiers: Modifiers::CONTROL,
+        modifiers: Modifiers::SHIFT_CONTROL,
         key: VoiceKey::Space,
     };
 
@@ -215,7 +215,7 @@ pub struct VoiceConfig {
     /// Server 不装鼠标钩子。短按右键始终保留上下文菜单。
     pub mouse_trigger: bool,
 
-    /// 按住说话的键盘触发键，缺省 Ctrl + 空格；空串禁用，只剩右键长按。
+    /// 按住说话的键盘触发键，缺省 Ctrl + Shift + 空格；空串禁用，只剩右键长按。
     #[serde(with = "optional_hotkey")]
     pub hotkey: Option<VoiceHotkey>,
 
@@ -252,7 +252,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_offline_ctrl_space() {
+    fn defaults_are_offline_ctrl_shift_space() {
         let config = VoiceConfig::default();
         assert!(config.enabled);
         assert_eq!(config.provider, VoiceProvider::Offline);
@@ -278,7 +278,7 @@ mod tests {
             );
         }
         assert_eq!(VoiceHotkey::DEFAULT.virtual_key(), 0x20);
-        assert_eq!(VoiceHotkey::DEFAULT.label(), "⌃Space");
+        assert_eq!(VoiceHotkey::DEFAULT.label(), "⌃⇧Space");
         assert!("space".parse::<VoiceHotkey>().is_err());
         assert!("ctrl+enter".parse::<VoiceHotkey>().is_err());
         assert!("ctrl+-".parse::<VoiceHotkey>().is_err());
@@ -291,7 +291,7 @@ mod tests {
         assert!(hotkey.is_release_key(0x20)); // 空格
         assert!(hotkey.is_release_key(0x11)); // Ctrl
         assert!(hotkey.is_release_key(0xA3)); // 右 Ctrl
-        assert!(!hotkey.is_release_key(0x10)); // Shift 不在组合里
+        assert!(hotkey.is_release_key(0x10)); // Shift 在缺省组合里
         assert!(!hotkey.is_release_key(b'A' as u32));
     }
 
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(config.model_dir, "D:/models/sensevoice");
 
         let text = toml::to_string(&VoiceConfig::default()).unwrap();
-        assert!(text.contains("hotkey = \"control+space\""), "{text}");
+        assert!(text.contains("hotkey = \"control+shift+space\""), "{text}");
         assert_eq!(
             toml::from_str::<VoiceConfig>(&text).unwrap(),
             VoiceConfig::default()

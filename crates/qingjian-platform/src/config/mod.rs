@@ -573,9 +573,9 @@ provider = "offline"
 # 在可编辑输入框里长按鼠标右键说话；短按右键照常出上下文菜单。false 时右键完全恢复系统行为
 mouse_trigger = true
 # 按住说话的键盘触发键，空串禁用（只剩右键长按）。只能用 Ctrl / Shift 的组合加空格、字母、数字或句号，
-# 带 Alt / Win 的组合会被系统先截走。缺省 Ctrl + 空格：中文 Windows 可能把它绑成系统的输入法切换，
-# 若按了没反应，在系统设置里解绑或换一个组合（如 "ctrl+shift+space"）
-hotkey = "control+space"
+# 带 Alt / Win 的组合会被系统先截走。缺省 Ctrl + Shift + 空格（Ctrl + 空格会被中文 Windows 的
+# 系统输入法切换截走，不要用）
+hotkey = "control+shift+space"
 # 离线模型目录覆盖（里面放 model.int8.onnx 与 tokens.txt）；空为缺省位置（数据目录 downloads/models/sensevoice/）
 model_dir = ""
 "#
