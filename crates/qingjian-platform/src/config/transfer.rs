@@ -10,6 +10,7 @@ use crate::i18n::tr_args;
 /// 只属于这台电脑、导出时去掉、导入时保留本机原值的项（分节，键）；`custom_phrases` 是整张表。
 const LOCAL: &[(&str, &str)] = &[
     ("predict", "api_key"),
+    ("voice", "cloud_api_key"),
     ("status_bar", "x"),
     ("status_bar", "y"),
 ];
@@ -76,25 +77,27 @@ fn parse(source: &str) -> Result<DocumentMut, String> {
 mod tests {
     use super::{export_settings, import_settings};
 
-    const HERE: &str = "# 我的注释\n[general]\npage_size = 5\n\n[predict]\napi_key = \"sk-here\"\n\n[status_bar]\nx = 10\ny = 20\n\n[[custom_phrases]]\ncode = \"dz\"\ntext = \"地址\"\n";
+    const HERE: &str = "# 我的注释\n[general]\npage_size = 5\n\n[predict]\napi_key = \"sk-here\"\n\n[voice]\ncloud_api_key = \"sk-voice-here\"\n\n[status_bar]\nx = 10\ny = 20\n\n[[custom_phrases]]\ncode = \"dz\"\ntext = \"地址\"\n";
 
     #[test]
     fn export_drops_phrases_secrets_and_screen_positions() {
         let exported = export_settings(HERE).unwrap();
         assert!(exported.contains("# 我的注释"));
         assert!(exported.contains("page_size = 5"));
-        for gone in ["sk-here", "x = 10", "custom_phrases", "地址"] {
+        for gone in ["sk-here", "sk-voice-here", "x = 10", "custom_phrases", "地址"] {
             assert!(!exported.contains(gone), "{gone}");
         }
     }
 
     #[test]
     fn import_keeps_local_phrases_secrets_and_positions() {
-        let other = "[general]\npage_size = 7\n\n[predict]\napi_key = \"sk-other\"\n\n[[custom_phrases]]\ncode = \"ee\"\ntext = \"：\"\n";
+        let other = "[general]\npage_size = 7\n\n[predict]\napi_key = \"sk-other\"\n\n[voice]\ncloud_api_key = \"sk-voice-other\"\n\n[[custom_phrases]]\ncode = \"ee\"\ntext = \"：\"\n";
         let merged = import_settings(HERE, other).unwrap();
         let config: crate::Config = toml::from_str(&merged).unwrap();
         assert_eq!(config.general.page_size(), 7);
         assert_eq!(config.predict.api_key.as_deref(), Some("sk-here"));
+        assert!(merged.contains("sk-voice-here"));
+        assert!(!merged.contains("sk-voice-other"));
         assert_eq!(
             (config.status_bar.x, config.status_bar.y),
             (Some(10), Some(20))

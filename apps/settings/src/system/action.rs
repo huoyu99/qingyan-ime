@@ -202,12 +202,14 @@ fn export_logs(config: &Path) -> Result<PathBuf, String> {
     Ok(zip)
 }
 
-/// `api_key = "…"` 这样的行抹掉值；`api_key_env` 写的是变量名，不抹。
+/// `api_key` / `cloud_api_key` 这样的行抹掉值；`api_key_env` 写的是变量名，不抹。
 fn redact_secrets(text: &str) -> String {
     text.lines()
         .map(|line| {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("api_key") && !trimmed.starts_with("api_key_env") {
+            if trimmed.starts_with("cloud_api_key") {
+                "cloud_api_key = \"<已抹掉>\"".to_owned()
+            } else if trimmed.starts_with("api_key") && !trimmed.starts_with("api_key_env") {
                 "api_key = \"<已抹掉>\"".to_owned()
             } else {
                 line.to_owned()

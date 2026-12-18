@@ -117,12 +117,14 @@ impl Host {
     }
 }
 
-/// 配置原文里的密钥行抹掉值（`api_key = "…"`；`api_key_env` 是变量名，不抹）。
+/// 配置原文里的密钥行抹掉值（`api_key` / `cloud_api_key`；`api_key_env` 是变量名，不抹）。
 pub(super) fn redact_secrets(text: &str) -> String {
     text.lines()
         .map(|line| {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("api_key") && !trimmed.starts_with("api_key_env") {
+            if trimmed.starts_with("cloud_api_key") {
+                "cloud_api_key = \"<已隐去>\"".to_owned()
+            } else if trimmed.starts_with("api_key") && !trimmed.starts_with("api_key_env") {
                 "api_key = \"<已隐去>\"".to_owned()
             } else {
                 line.to_owned()
@@ -150,9 +152,10 @@ mod tests {
     #[test]
     fn redaction_hides_key_values_only() {
         let text =
-            "[predict]\napi_key = \"sk-secret\"\napi_key_env = \"QINGJIAN_API_KEY\"\nmodel = \"x\"";
+            "[predict]\napi_key = \"sk-secret\"\n[voice]\ncloud_api_key = \"sk-voice-secret\"\napi_key_env = \"QINGJIAN_API_KEY\"\nmodel = \"x\"";
         let redacted = super::redact_secrets(text);
         assert!(!redacted.contains("sk-secret"));
+        assert!(!redacted.contains("sk-voice-secret"));
         assert!(redacted.contains("api_key_env = \"QINGJIAN_API_KEY\""));
         assert!(redacted.contains("model = \"x\""));
     }

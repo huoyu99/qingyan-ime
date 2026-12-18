@@ -625,6 +625,19 @@ impl Config {
         if let Some(key) = config.predict.resolve_api_key() {
             crate::logs::secrets::register(&key);
         }
+        // 语音云端密钥还没进 VoiceConfig 字段（M2 接云端时加），只躺在
+        // [voice] 原文里：同样登记掩码，免得将来日志带出明文。
+        if source.contains("cloud_api_key")
+            && let Ok(document) = source.parse::<DocumentMut>()
+            && let Some(key) = document
+                .get("voice")
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|table| table.get("cloud_api_key"))
+                .and_then(toml_edit::Item::as_str)
+            && !key.is_empty()
+        {
+            crate::logs::secrets::register(key);
+        }
         // 界面语言同理：输入法进程里的候选菜单、提示与设置程序都按这一项
         bamboo_slip_i18n::set_locale(config.general.ui_locale());
         Ok(config)
