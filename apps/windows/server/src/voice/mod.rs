@@ -2,7 +2,7 @@
 //!
 //! 触发路：TSF DLL 在击键 sink 里认 `[voice] hotkey`（缺省 Ctrl + Shift + 空格），按下 /
 //! 抬起经协议 `VoiceKey` 报来；右键长按由 Server 自己的低级鼠标钩子
-//! （[`mouse_hook`]）认，事件经通道报给 Router。Router 持有 `VoiceSession`，
+//! （`mouse_hook`）认，事件经通道报给 Router。Router 持有 `VoiceSession`，
 //! 最终文本经 `Update.commit` 交回 DLL 上屏。识别只跑在 Server 进程，绝不进 DLL。
 //! 离线模型由用户确认后下载到模型目录（设置页下一批），本模块只读不下载。
 
