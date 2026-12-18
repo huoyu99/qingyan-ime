@@ -253,6 +253,9 @@ fn mode_is_shared_by_every_app() {
     let recorder = RecordingStatus::default();
     router.set_status_sink(Box::new(recorder.clone()));
     let other_app = SessionId(2);
+    // 别的应用的 DLL 先开会话再取模式（SyncMode 的 editable 门控认已开会话）。
+    open_session(&mut router, other_app, None);
+    open_session(&mut router, SessionId(3), None);
 
     // 一个应用里切到英文：别的应用、之后新开的应用来取都是英文。
     router.handle(ClientMessage::ModeChanged {
@@ -325,6 +328,7 @@ fn foreground_inactive_hides_status_unless_new_activity_arrived() {
     assert_eq!(recorder.seq.load(Ordering::Acquire), seq_after_mode);
 
     // 切到应用 B（也有青简）并收到 SyncMode：活跃序号推进，旧快照的 ForegroundInactive 不应误收
+    open_session(&mut router, SessionId(2), None);
     assert_eq!(synced_mode(&mut router, SessionId(2)), Some(false));
     let seq_after_sync = recorder.seq.load(Ordering::Acquire);
     assert!(seq_after_sync > seq_after_mode);
@@ -340,6 +344,7 @@ fn foreground_inactive_hides_status_unless_new_activity_arrived() {
     assert_eq!(recorder.inner.calls(), vec![Some("中".to_owned()), None]);
 
     // 之后再次切回青简窗口，SyncMode 立即恢复显示
+    open_session(&mut router, SessionId(3), None);
     assert_eq!(synced_mode(&mut router, SessionId(3)), Some(false));
     assert_eq!(
         recorder.inner.calls(),
