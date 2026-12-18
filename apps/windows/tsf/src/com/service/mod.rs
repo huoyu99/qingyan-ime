@@ -150,6 +150,9 @@ pub struct TextService {
     /// 按下那一刻的语音触发键快照：松开判定只认它。录音中配置热加载
     /// 改了触发键，拿新键判松开会认不出旧键的抬起、录音收不了尾。
     voice_hotkey_snapshot: Cell<Option<VoiceHotkey>>,
+    /// 修饰键先松开后，主键还按着：抑制主键的自动重复与抬起，
+    /// 直到主键物理抬起，免得重复漏进应用（空格切输入法 / 字母串）。
+    voice_suppress_vk: Cell<Option<u32>>,
 }
 
 thread_local! {
@@ -285,6 +288,7 @@ impl TextService {
             last_passthrough_key: Cell::new(None),
             voice_key_down: Cell::new(false),
             voice_hotkey_snapshot: Cell::new(None),
+            voice_suppress_vk: Cell::new(None),
         }
     }
 }

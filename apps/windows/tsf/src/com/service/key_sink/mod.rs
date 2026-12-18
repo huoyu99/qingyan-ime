@@ -48,6 +48,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if self.keyboard_disabled(&pic) {
             return Ok(FALSE);
         }
+        if self.voice_suppress_vk.get() == Some(vk) {
+            return Ok(TRUE);
+        }
         let event = self.key_event(vk, is_repeat(lparam));
         // 语音触发键（缺省 Ctrl + Shift + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
         // 私密框不吃（Server 还会再判一次）；带 Alt / Win 的组合 Server 已滤掉不下发。
@@ -83,6 +86,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if self.keyboard_disabled(&pic) {
             return Ok(FALSE);
         }
+        if self.voice_suppress_vk.get() == Some(vk) {
+            return Ok(TRUE);
+        }
         let event = self.key_event(vk, is_repeat(lparam));
         if !self.shared.is_private()
             && self.editable_focus()
@@ -100,6 +106,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
+        if self.voice_suppress_vk.get() == Some(wparam.0 as u32) {
+            return Ok(TRUE);
+        }
         // 语音触发键松开（主键或任一修饰键先抬起都算）：吃下，OnKeyUp 报 Server 收尾。
         Ok(self.voice_release_key(wparam.0 as u32).into())
     }
@@ -107,7 +116,17 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
     fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
+        if self.voice_suppress_vk.get() == Some(wparam.0 as u32) {
+            self.voice_suppress_vk.set(None);
+            return Ok(TRUE);
+        }
         if self.voice_release_key(wparam.0 as u32) {
+            // 修饰键先抬起、主键还按着：抑制主键重复直到它抬起。
+            if let Some(hotkey) = self.voice_hotkey_snapshot.get()
+                && hotkey.virtual_key() != wparam.0 as u32
+            {
+                self.voice_suppress_vk.set(Some(hotkey.virtual_key()));
+            }
             self.release_voice_key();
             return Ok(TRUE);
         }
