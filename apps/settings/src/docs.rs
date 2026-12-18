@@ -514,6 +514,8 @@ mod tests {
         // 选一种双拼：「输入框显示按键」「候选窗显示按键」只在双拼时建出来
         let shuangpin = qingjian_platform::Scheme::ALL[1];
         qingjian_platform::Config::set_value(&path, "general", "scheme", shuangpin.key()).unwrap();
+        // 轻言默认不显示译文，生词本页只剩一句提示；选一门学习语言把整页建出来
+        qingjian_platform::Config::set_value(&path, "general", "learning_language", "en").unwrap();
         let settings = crate::settings::Settings::load(path);
         let index = crate::view::index(&settings);
         let _ = std::fs::remove_dir_all(&dir);
