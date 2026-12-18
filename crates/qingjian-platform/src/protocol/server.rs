@@ -219,7 +219,10 @@ mod tests {
             ..old
         };
         let wire = serde_json::to_string(&new).unwrap();
-        assert!(wire.contains(r#""voice_hotkey":"control+shift+space""#), "{wire}");
+        assert!(
+            wire.contains(r#""voice_hotkey":"control+shift+space""#),
+            "{wire}"
+        );
         assert_eq!(serde_json::from_str::<InputSettings>(&wire).unwrap(), new);
     }
 }

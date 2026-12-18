@@ -1,0 +1,8 @@
+; COM 入口只供 regsvr32 / COM 运行时按名查找，不进导入库，故标 PRIVATE。
+; 不标的话 MSVC 链接器报 LNK4104（导出符号应为 PRIVATE）。
+LIBRARY qingjian_tsf
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
