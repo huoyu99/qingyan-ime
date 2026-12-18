@@ -1,7 +1,7 @@
 //! winit 的输入 → 交互层的事件。
 
 use winit::event::MouseScrollDelta;
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode as PhysicalCode, ModifiersState, NamedKey, PhysicalKey};
 
 use crate::ui::{KeyCode, Modifiers};
 
@@ -9,7 +9,29 @@ use crate::ui::{KeyCode, Modifiers};
 const LINE: f32 = 40.0;
 
 /// 字符键按不带修饰键时的字算（⌥1 是 1 不是 ¡，⇧/ 是 / 不是 ?），快捷键才认得出来；打出来的字另走文字输入。
-pub(super) fn key_code(key: &Key) -> Option<KeyCode> {
+pub(super) fn key_code(key: &Key, physical: PhysicalKey) -> Option<KeyCode> {
+    // 小键盘数字：带 Ctrl 时逻辑键报导航键（End 等），录快捷键认不出；
+    // 物理键是 NumpadN，按数字处理。
+    let numpad = match physical {
+        PhysicalKey::Code(code) => match code {
+            PhysicalCode::Numpad0 => Some('0'),
+            PhysicalCode::Numpad1 => Some('1'),
+            PhysicalCode::Numpad2 => Some('2'),
+            PhysicalCode::Numpad3 => Some('3'),
+            PhysicalCode::Numpad4 => Some('4'),
+            PhysicalCode::Numpad5 => Some('5'),
+            PhysicalCode::Numpad6 => Some('6'),
+            PhysicalCode::Numpad7 => Some('7'),
+            PhysicalCode::Numpad8 => Some('8'),
+            PhysicalCode::Numpad9 => Some('9'),
+            PhysicalCode::NumpadDecimal => Some('.'),
+            _ => None,
+        },
+        PhysicalKey::Unidentified(_) => None,
+    };
+    if let Some(digit) = numpad {
+        return Some(KeyCode::Character(digit.to_string()));
+    }
     Some(match key {
         Key::Named(NamedKey::Tab) => KeyCode::Tab,
         Key::Named(NamedKey::Enter) => KeyCode::Enter,

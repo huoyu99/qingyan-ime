@@ -79,16 +79,48 @@ impl VoiceHotkey {
         }
     }
 
+    /// 小键盘数字的虚拟键（VK_NUMPAD0 起）：显示写 numN，小键盘
+    /// 按下也要能触发，不能只有主键盘数字行认。
+    fn numpad_key(self) -> Option<u32> {
+        match self.key {
+            VoiceKey::Char(key) if key.is_ascii_digit() => Some(0x60 + u32::from(key as u8 - b'0')),
+            _ => None,
+        }
+    }
+
+    /// 按住 Ctrl 时小键盘数字在 Windows 上报的是导航键
+    /// （Ctrl+小键盘1 = End、2 = Down、7 = Home……），也要认。
+    fn numpad_ctrl_key(self) -> Option<u32> {
+        match self.key {
+            VoiceKey::Char('0') => Some(0x2D), // Insert
+            VoiceKey::Char('1') => Some(0x23), // End
+            VoiceKey::Char('2') => Some(0x28), // Down
+            VoiceKey::Char('3') => Some(0x22), // PageDown
+            VoiceKey::Char('4') => Some(0x25), // Left
+            VoiceKey::Char('5') => Some(0x0C), // Clear
+            VoiceKey::Char('6') => Some(0x27), // Right
+            VoiceKey::Char('7') => Some(0x24), // Home
+            VoiceKey::Char('8') => Some(0x26), // Up
+            VoiceKey::Char('9') => Some(0x21), // PageUp
+            _ => None,
+        }
+    }
+
     /// 按键是否命中这个组合：虚拟键 + 物理修饰键（不含 Caps / 中英模式两个状态位）。
     pub fn matches(self, event: &KeyEvent) -> bool {
-        event.virtual_key == self.virtual_key()
+        (event.virtual_key == self.virtual_key()
+            || self.numpad_key() == Some(event.virtual_key)
+            || (self.modifiers.control && self.numpad_ctrl_key() == Some(event.virtual_key)))
             && event.modifiers.chord() == KeyModifiers::from(self.modifiers)
     }
 
     /// 抬起这个虚拟键算不算松开触发键：主键抬起算，任一修饰键抬起也算
     /// （先松 Ctrl 再松空格一样是说完了）。左右修饰键都认。
     pub fn is_release_key(self, virtual_key: u32) -> bool {
-        if virtual_key == self.virtual_key() {
+        if virtual_key == self.virtual_key()
+            || self.numpad_key() == Some(virtual_key)
+            || (self.modifiers.control && self.numpad_ctrl_key() == Some(virtual_key))
+        {
             return true;
         }
         // VK_SHIFT / VK_CONTROL / VK_MENU / VK_LWIN 与各自的左右变体。

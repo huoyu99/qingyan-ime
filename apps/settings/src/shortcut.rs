@@ -183,6 +183,22 @@ impl Shortcut {
         {
             return !crate::system::hotkey::combo_available(combo);
         }
+        // 语音触发键同样试探：被别的程序注册成全局快捷键的组合，
+        // 按下先被对方拿走，TSF sink 收不到。空格用 ' ' 占位算虚拟键。
+        #[cfg(windows)]
+        if self == Self::Voice
+            && let Ok(hotkey) = value.parse::<VoiceHotkey>()
+            && Some(hotkey) != config.voice.hotkey
+        {
+            let combo = KeyCombo {
+                modifiers: hotkey.modifiers,
+                key: match hotkey.key {
+                    VoiceKey::Space => ' ',
+                    VoiceKey::Char(ch) => ch,
+                },
+            };
+            return !crate::system::hotkey::combo_available(combo);
+        }
         #[cfg(not(windows))]
         let _ = (value, config);
         false
@@ -485,6 +501,10 @@ impl Shortcut {
                 if modifiers.option || modifiers.command {
                     return Err(tr("voice.hotkey_alt_win").to_owned());
                 }
+                // Ctrl+空格被 Windows 输入法切换拦截，录了也触发不了
+                if modifiers.control && !modifiers.shift && matches!(press.key, KeyCode::Space) {
+                    return Err(tr("voice.hotkey_bad").to_owned());
+                }
                 let key = match &press.key {
                     KeyCode::Space => VoiceKey::Space,
                     KeyCode::Character(text) => single(text)
@@ -494,6 +514,32 @@ impl Shortcut {
                         .ok_or(tr("voice.hotkey_bad"))?,
                     _ => return Err(tr("voice.hotkey_bad").to_owned()),
                 };
+                // 通用编辑组合（保存/全选/复制/粘贴/剪切/撤销）：应用内部
+                // 快捷键占用探针查不到，录了会在输入框里把它们遮住，不收
+                if modifiers.control
+                    && !modifiers.shift
+                    && matches!(key, VoiceKey::Char('a' | 'c' | 'v' | 'x' | 'z' | 's'))
+                {
+                    return Err(tr("voice.hotkey_bad").to_owned());
+                }
+                // 与其他功能快捷键撞了：语音判定在前会把对方遮住，不收
+                if let VoiceKey::Char(ch) = key {
+                    let combo = KeyCombo { modifiers, key: ch };
+                    if let Some(other) = [
+                        Self::Clipboard,
+                        Self::TranslateSelection,
+                        Self::Predict,
+                        Self::Pronounce,
+                        Self::TranslatePanel,
+                        Self::SingleChars,
+                        Self::NextWord,
+                    ]
+                    .into_iter()
+                    .find(|other| other.combo(config) == Some(combo))
+                    {
+                        return Err(tr_args("shortcut.clash", &[("other", &other.title())]));
+                    }
+                }
                 Ok(VoiceHotkey { modifiers, key }.key_string())
             }
             Self::Translation | Self::TranslationSecond => {
