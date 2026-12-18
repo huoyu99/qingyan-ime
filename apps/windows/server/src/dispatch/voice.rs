@@ -59,16 +59,16 @@ impl Router {
     /// 仿 `attach_cloud`）。正在进行的一段先作废。右键长按钩子同在这里启停：
     /// 总开关或 `mouse_trigger` 关着就不装（已装的卸载，右键完全恢复原样）。
     pub fn configure_voice(&mut self, config: &VoiceConfig, user: Option<&UserDirs>) {
-        // 配置与用户目录都没变：早退，不重构造识别方、不卸装钩子、
-        // 不作废正在进行的一段（热加载每秒看配置，无关字段变化
-        // 不该把录音掐掉）。首次装配 voice_configured 为假，不早退。
-        if self.voice_configured
-            && self.config.voice == *config
+        // 与上次真正装配的配置及用户目录都没变：早退，不重构造
+        // 识别方、不卸装钩子、不作废正在进行的一段（热加载每秒看
+        // 配置，无关字段变化不该把录音掐掉）。首次装配 applied_voice
+        // 为 None，不早退。
+        if self.applied_voice.as_ref() == Some(config)
             && self.voice_user_dirs.as_ref() == user
         {
             return;
         }
-        self.voice_configured = true;
+        self.applied_voice = Some(config.clone());
         self.config.voice = config.clone();
         self.mouse_hook
             .set_enabled(config.enabled && config.mouse_trigger);

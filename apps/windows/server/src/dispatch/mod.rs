@@ -32,7 +32,7 @@ use qingjian_platform::protocol::{
     CaretEdit, ClientMessage, Frame, IndicatorState, InputSettings, ScreenRect, ServerMessage,
     SessionId,
 };
-use qingjian_platform::{LocalModelConfig, LogLevel, SchemeSlot, UserDirs};
+use qingjian_platform::{LocalModelConfig, LogLevel, SchemeSlot, UserDirs, VoiceConfig};
 use qingjian_render::Mode;
 
 pub use self::candidates::{
@@ -239,9 +239,11 @@ pub struct Router {
     /// 期间松开就清掉（见 `dispatch::voice`）。
     voice_retrigger: Option<(SessionId, voice::VoiceTrigger, Option<ScreenRect>)>,
 
-    /// `configure_voice` 已装配过：配置与用户目录都没变时早退，
-    /// 不重构造识别方、不作废正在进行的一段。
-    voice_configured: bool,
+    /// `configure_voice` 上次真正装配的 `[voice]`；与新配置及用户目录
+    /// 都没变时早退，不重构造识别方、不作废正在进行的一段。不能拿
+    /// `config.voice` 比：热加载先把新配置整份换进 `config` 再调
+    /// `configure_voice`，那样永远相等、热更新恒早退。
+    applied_voice: Option<VoiceConfig>,
 }
 
 impl Router {
@@ -308,7 +310,7 @@ impl Router {
             mouse_hook: crate::voice::MouseHook::new(),
             voice_trigger: None,
             voice_retrigger: None,
-            voice_configured: false,
+            applied_voice: None,
         }
     }
 
