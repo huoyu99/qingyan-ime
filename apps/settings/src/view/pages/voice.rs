@@ -1,7 +1,7 @@
 //! 「语音」页：触发（总开关、鼠标右键长按、键盘触发键），离线模型（状态、下载），
 //! 云端（火山引擎开关与密钥，M2 接入）。配置都在 `[voice]` 一节。
 //!
-//! 双触发连带：总开关关着时鼠标与热键两行一起禁用；改热键不影响鼠标行、
+//! 双触发连带：总开关关着时触发行仍可编辑配置（先配好再开），云端行禁用；改热键不影响鼠标行、
 //! 改鼠标开关不影响热键行，两条触发路各自独立。
 
 use bamboo_slip::taffy::{FlexDirection, NodeId, Style};
@@ -31,13 +31,12 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     let off = !config.enabled;
     let mut out = Vec::new();
 
-    // 触发：总开关永远可拨，鼠标与热键随总开关一起禁用。
+    // 触发：总开关关着也允许改鼠标/热键配置，否则用户看不到为何点不动（2026-12-18 真机）。
     // 热键点一下按键盘录入（Esc 取消、Delete 清空禁用），不再手写文本
     let hotkey_current = Shortcut::Voice.current(&page.settings.config);
     let recorder = KeyRecorder::new(&hotkey_current)
         .prompt(Shortcut::Voice.prompt())
         .width(FIELD_WIDTH)
-        .disabled(off)
         .recording(page.settings.recording == Some(Shortcut::Voice))
         .build(
             ui,
@@ -48,7 +47,7 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
             Message::StopRecording,
         )?;
     let clear = Button::new(tr("voice.hotkey_clear"))
-        .disabled(off || config.hotkey.is_none())
+        .disabled(config.hotkey.is_none())
         .build(
             ui,
             theme,
@@ -78,7 +77,7 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
             Some(tr("voice.mouse_trigger_info")),
             ("voice", "mouse_trigger"),
             config.mouse_trigger,
-            off,
+            false,
         )?,
         with_notice(ui, page, hotkey_row, Shortcut::Voice.title())?,
     ];
@@ -110,12 +109,14 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     let api_key_row = field_row(
         ui,
         page,
-        FieldId::VoiceApiKey,
-        tr("voice.api_key"),
-        Some(tr("voice.api_key_info")),
-        tr("voice.api_key_unset"),
-        true,
-        off || !cloud_on,
+        FieldRowSpec {
+            id: FieldId::VoiceApiKey,
+            title: tr("voice.api_key"),
+            info: Some(tr("voice.api_key_info")),
+            placeholder: tr("voice.api_key_unset"),
+            secret: true,
+            disabled: off || !cloud_on,
+        },
     )?;
     let rows = vec![
         SettingRow::new(tr("voice.cloud"))
@@ -130,16 +131,28 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
 }
 
 /// 一行输入框（同云服务页的 `field`，多了禁用与密钥两个开关）。
-fn field_row<'a>(
-    ui: &mut Ui<Message>,
-    page: &Page,
+struct FieldRowSpec<'a> {
     id: FieldId,
     title: &'a str,
     info: Option<&'a str>,
-    placeholder: &str,
+    placeholder: &'a str,
     secret: bool,
     disabled: bool,
+}
+
+fn field_row<'a>(
+    ui: &mut Ui<Message>,
+    page: &Page,
+    spec: FieldRowSpec<'a>,
 ) -> Result<SettingRow<'a>, RenderError> {
+    let FieldRowSpec {
+        id,
+        title,
+        info,
+        placeholder,
+        secret,
+        disabled,
+    } = spec;
     let Some(edit) = page.settings.fields.get(&id) else {
         return Ok(SettingRow::new(title));
     };
