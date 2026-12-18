@@ -245,6 +245,15 @@ impl TextService_Impl {
                 self.shared.end_composing();
             }
             self.shared.set_private(true);
+            // 私密必须报到 Server：只置本地状态的话，探针同值去重会把
+            // 取消信号吞掉，录音在密码框里继续（客户端按已报值去重，
+            // 密码框里逐键调用不刷消息；发送失败下一键重试）。
+            if let Ok(mut guard) = self.engine.try_borrow_mut()
+                && let Some(client) = guard.as_mut()
+                && let Err(error) = client.set_private(true)
+            {
+                log(&format!("报私密状态失败: {error}"));
+            }
         }
         disabled
     }

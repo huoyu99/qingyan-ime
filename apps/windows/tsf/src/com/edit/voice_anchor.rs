@@ -67,12 +67,16 @@ fn note_privacy_probe(context: &ITfContext, result: Option<bool>) {
 
 /// 把探针查到的私密状态落到共享状态并报 Server（变了才真发，客户端去重）。
 /// 录音中查出私密，Server 收到 `Privacy` 立刻作废这一段、结果丢弃。
+/// 不能按共享状态去重：别处（禁键盘判定）会先把共享状态置真却没报
+/// Server，这里再按同值早退，取消信号就永远发不出去、录音继续。
+/// 去重只认客户端记的「已报给 Server 的值」，发送失败也不更新，
+/// 下一拍探针同值重试。
 fn apply_privacy(shared: &Shared, engine: &SharedClient, private: bool) {
-    if shared.is_private() == private {
-        return;
-    }
+    let changed = shared.is_private() != private;
     shared.set_private(private);
-    log(&format!("privacy probe: private={private}, reporting"));
+    if changed {
+        log(&format!("privacy probe: private={private}, reporting"));
+    }
     if let Ok(mut guard) = engine.try_borrow_mut()
         && let Some(client) = guard.as_mut()
         && let Err(error) = client.set_private(private)
