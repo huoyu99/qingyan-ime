@@ -20,20 +20,29 @@ pub enum FieldId {
 
     /// 词库页「加一条屏蔽词」的输入框：回车加进去、顺手清空，不直接对应某个配置键。
     BlockedWord,
+
+    /// 语音页「键盘触发键」（`[voice] hotkey`）：`control+shift+space` 写法，空串禁用键盘触发。
+    VoiceHotkey,
+
+    /// 语音页云端密钥（`[voice] cloud_api_key`）：和云服务页的密钥一样不回显。
+    VoiceApiKey,
 }
 
 impl FieldId {
     /// 存进配置的那几个（短语的几个随卡片一起存）。
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::BaseUrl,
         Self::Model,
         Self::ApiKey,
         Self::HalfWidthSymbols,
         Self::FuzzyCustom,
         Self::BlockedWord,
+        Self::VoiceHotkey,
+        Self::VoiceApiKey,
     ];
 
-    /// 配置文件里的键（[`Self::HalfWidthSymbols`] 在 `[general]`，[`Self::FuzzyCustom`] 在 `[fuzzy]`，其余在 `[predict]`）。
+    /// 配置文件里的键（[`Self::HalfWidthSymbols`] 在 `[general]`，[`Self::FuzzyCustom`] 在 `[fuzzy]`，
+    /// 语音的两个在 `[voice]`，其余在 `[predict]`）。
     pub fn key(self) -> &'static str {
         match self {
             Self::BaseUrl => "base_url",
@@ -47,6 +56,8 @@ impl FieldId {
             Self::VocabularySearch => "vocabulary-search",
             // 屏蔽词输入框不直接对应某个键（提交时整张表一起写）
             Self::BlockedWord => "blocked",
+            Self::VoiceHotkey => "hotkey",
+            Self::VoiceApiKey => "cloud_api_key",
         }
     }
 }

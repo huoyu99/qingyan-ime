@@ -14,6 +14,7 @@ pub enum Glyph {
     Phrases,
     Dictionary,
     Cloud,
+    Mic,
     Stats,
     Vocabulary,
     Advanced,
@@ -134,6 +135,19 @@ impl Icon for Glyph {
                     ],
                 );
                 pen.line(&[(11.75, 12.75), (4.5, 12.75)]);
+            }
+            // 麦克风：胶囊话筒 + U 形托架 + 底座
+            Glyph::Mic => {
+                pen.round_rect(5.75, 1.75, 4.5, 7.5, 2.25, false);
+                pen.curve(
+                    (3.25, 7.0),
+                    &[
+                        [(3.25, 10.25), (5.25, 12.25), (8.0, 12.25)],
+                        [(10.75, 12.25), (12.75, 10.25), (12.75, 7.0)],
+                    ],
+                );
+                pen.line(&[(8.0, 12.25), (8.0, 14.25)]);
+                pen.line(&[(5.5, 14.25), (10.5, 14.25)]);
             }
             // 三根柱
             Glyph::Stats => {

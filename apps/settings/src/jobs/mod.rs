@@ -8,3 +8,4 @@ pub mod import;
 pub mod model_index;
 pub mod restore;
 pub mod update_check;
+pub mod voice_model;

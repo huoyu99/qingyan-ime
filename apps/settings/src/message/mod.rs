@@ -47,6 +47,12 @@ pub enum Message {
     /// Esc：扔掉没存的改动。
     Cancel(FieldId),
     TestCloud,
+    /// 语音页点「下载模型」：先进入确认态（大小、署名、需联网），不直接下。
+    VoiceModelAsk,
+    /// 确认态里点「下载」：开始下离线模型（下载源未配置时明确报失败，不假装下载）。
+    VoiceModelConfirm,
+    /// 确认态里点「暂不下载」回待机；下载中点「取消」取消这一趟。
+    VoiceModelCancel,
     /// 开始录这个快捷键。
     Record(Shortcut),
     /// 录制中按下的键。

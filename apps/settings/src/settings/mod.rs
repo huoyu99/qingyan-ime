@@ -36,6 +36,7 @@ use crate::jobs::import::ImportJob;
 use crate::jobs::model_index::ModelIndex;
 use crate::jobs::restore::Restore;
 use crate::jobs::update_check::UpdateCheck;
+use crate::jobs::voice_model::VoiceModelJob;
 use crate::library::Library;
 use crate::message::{FieldId, Popup, SizeKind};
 use crate::page_id::PageId;
@@ -97,6 +98,9 @@ pub struct Settings {
     pub fields: HashMap<FieldId, TextEdit>,
 
     pub cloud_test: CloudTest,
+
+    /// 语音页离线模型下载这一趟的状态。
+    pub voice_model: VoiceModelJob,
 
     pub update: UpdateCheck,
 
@@ -228,6 +232,7 @@ impl Settings {
             expanded: Vec::new(),
             fields: HashMap::new(),
             cloud_test: CloudTest::default(),
+            voice_model: VoiceModelJob::default(),
             update: UpdateCheck::load(),
             recording: None,
             library: Library::scan(),

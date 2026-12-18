@@ -1296,11 +1296,23 @@ mod tests {
     }
 
     #[test]
-    fn second_down_while_pending_passes() {
+    fn second_down_while_pending_recovers_as_orphan() {
+        // Pending 中又来一记按下：旧松开丢了。旧段没触发过、无需发 Up，
+        // 新按下吞下进新判定（OrphanUp），免得新松开被误归属旧段。
         let mut machine = pending();
+        let action = machine.on_right_down(Some(SESSION), POS, 1_050);
         assert_eq!(
-            machine.on_right_down(Some(SESSION), POS, 1_050),
-            HookAction::Pass
+            action,
+            HookAction::OrphanUp {
+                session: None,
+                swallow_down: true
+            }
+        );
+        assert!(action.swallow());
+        // 新一记短按松开照常补注入菜单
+        assert_eq!(
+            machine.on_right_up(1_150),
+            HookAction::ReinjectDownUp { pos: POS }
         );
     }
 

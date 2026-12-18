@@ -44,6 +44,9 @@ impl App for Settings {
                 | Message::ImportConfig
                 | Message::ExportConfig
                 | Message::TestCloud
+                | Message::VoiceModelAsk
+                | Message::VoiceModelConfirm
+                | Message::VoiceModelCancel
                 | Message::CheckUpdate
                 | Message::DownloadModel(_)
                 | Message::DownloadDict(_)
@@ -301,6 +304,15 @@ impl App for Settings {
                     self.notice = Some(("cloud", text));
                 }
             }
+            Message::VoiceModelAsk => self.voice_model.ask(),
+            Message::VoiceModelConfirm => {
+                let dir = crate::jobs::voice_model::model_dir(
+                    &self.config.voice,
+                    crate::system::paths::user_dirs().as_ref(),
+                );
+                self.voice_model.confirm(dir, self.waker.clone());
+            }
+            Message::VoiceModelCancel => self.voice_model.cancel(),
             Message::Set(section, key, value) => {
                 self.menu = None;
                 if section == "general" && key == "theme" {
@@ -435,6 +447,8 @@ impl App for Settings {
 
     fn wake(&mut self) -> bool {
         let mut changed = self.search.expire(Instant::now());
+        // 语音模型下载线程改了状态就重画进度；结果本身画在语音页那一行里
+        changed |= self.voice_model.take_changed();
         if let Some(text) = self.cloud_test.finish() {
             self.notice = Some(("cloud", text));
             changed = true;
