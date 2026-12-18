@@ -135,6 +135,14 @@ pub enum ClientMessage {
     SyncMode {
         /// 会话标识。
         session: SessionId,
+
+        /// 这一刻光标在可编辑输入框里（DLL 按前台 + 焦点文档上下文判，
+        /// 空上下文 / 密码框 / 无文档为假）：右键长按门控只认它，
+        /// 桌面空白、网页非输入区长按不触发录音。纯加 `#[serde(default)]`
+        /// 字段不 bump 协议版本，老 DLL 不带读成 `false`（右键长按不接管，
+        /// 键盘触发不受影响）。
+        #[serde(default)]
+        editable: bool,
     },
 
     /// 宿主线程把输入法切成了别的（微软拼音等）：Server 收起悬浮状态条。应用退出时不发（那时状态条该留着），
@@ -171,6 +179,17 @@ pub enum ClientMessage {
         /// Server 退回上次候选矩形 / 不摆浮窗，语音本身照常）。
         #[serde(default)]
         rect: Option<ScreenRect>,
+
+        /// 只更新浮窗锚点、不开录音：DLL 量到光标矩形后补发的那一记
+        /// （键盘触发的补发、右键长按触发后 Server 经 `voice_active`
+        /// 通知 DLL 量光标的补发都走这条）。补发到达时这一段可能已经
+        /// 结束，Server 只在仍在语音中时换锚点，绝不凭补发重开录音。
+        /// v13 起混版拦截：新 DLL 只在 Server 自报 `server_protocol >= 13`
+        /// 时才发补发，老 Server（忽略未知字段、误读成普通按下）收不到；
+        /// Server 只认协议 >= 13 的会话发的补发。老 DLL 不带读成 `false`
+        /// （普通按下），照常服务。
+        #[serde(default)]
+        anchor_only: bool,
     },
 
     /// 关闭会话，释放 Server 侧状态。
@@ -195,7 +214,7 @@ impl ClientMessage {
             | Self::HideCandidates { session }
             | Self::CandidateHit { session, .. }
             | Self::ModeChanged { session, .. }
-            | Self::SyncMode { session }
+            | Self::SyncMode { session, .. }
             | Self::ImeSwitched { session }
             | Self::Indicator { session, .. }
             | Self::VoiceKey { session, .. }

@@ -52,6 +52,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         // 语音触发键（缺省 Ctrl + Shift + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
         // 私密框不吃（Server 还会再判一次）；带 Alt / Win 的组合 Server 已滤掉不下发。
         if !self.shared.is_private()
+            && self.editable_focus()
             && self
                 .voice_hotkey()
                 .is_some_and(|hotkey| hotkey.matches(&event))
@@ -84,11 +85,12 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         }
         let event = self.key_event(vk, is_repeat(lparam));
         if !self.shared.is_private()
-            && self
+            && self.editable_focus()
+            && let Some(hotkey) = self
                 .voice_hotkey()
-                .is_some_and(|hotkey| hotkey.matches(&event))
+                .filter(|hotkey| hotkey.matches(&event))
         {
-            self.press_voice_key(&pic);
+            self.press_voice_key(&pic, hotkey);
             return Ok(TRUE);
         }
         if let Some(next) = self.pending_preflight.borrow_mut().take() {
@@ -256,24 +258,40 @@ impl TextService_Impl {
             .and_then(|input| input.voice_hotkey)
     }
 
-    /// 触发键按下：报 Server 开录音，并开轮询等最终文本。自动重复不重报；
-    /// 连不上 Server 就不进语音态，键已吃下这一记（免得空格漏进应用）。
-    fn press_voice_key(&self, pic: &Ref<ITfContext>) {
+    /// 触发键按下：先报 Server 开录音（浮窗锚点先用退路，保证录音即时），
+    /// 再起只读编辑会话量光标矩形补发锚点让浮窗贴光标，并开轮询等最终文本。
+    /// 自动重复不重报；连不上 Server 就不进语音态，键已吃下这一记（免得空格漏进应用）。
+    fn press_voice_key(&self, pic: &Ref<ITfContext>, hotkey: VoiceHotkey) {
         if self.voice_key_down.replace(true) {
             return;
         }
-        if let Ok(context) = pic.ok() {
+        // 快照按下这一刻的触发键：松开只认它，录音中改配置不影响收尾。
+        self.voice_hotkey_snapshot.set(Some(hotkey));
+        let context = pic.ok().ok().cloned();
+        if let Some(context) = &context {
             // 最终文本经轮询交回时要写进这个文档，先记下上下文。
             self.shared.set_last_context(Some(context.clone()));
+            // 触发前现查私密（异步探针 + 锚点会话里再查一次）：旧判定
+            // 是假但已点进密码 / 无痕框时，探针报 Privacy 让 Server
+            // 立刻作废刚开的录音，不留录音、不上屏。
+            if let Err(error) = crate::com::edit::request_privacy_probe(
+                context,
+                self.client_id.get(),
+                self.engine.clone(),
+                self.shared.clone(),
+            ) {
+                log(&format!("requesting the privacy probe failed: {error}"));
+            }
         }
         if !self.ensure_connected() {
             self.voice_key_down.set(false);
+            self.voice_hotkey_snapshot.set(None);
             log("voice key: server not connected, not recording");
             return;
         }
-        // 提示浮窗锚点：组句时量到的候选锚点最准；没组句时 anchor 已被清、
+        // 提示浮窗的退路锚点：组句时量到的候选锚点最准；没组句时 anchor 已被清、
         // Server 的 last_rect 也随候选窗收起而清，都靠不住，退到鼠标位置，
-        // 保证浮窗总有地方摆（贴光标的精确锚点下一批在编辑会话里量）。
+        // 保证浮窗先有地方摆；随后编辑会话量到的光标矩形会补发过来贴准。
         let rect = Some(
             self.shared
                 .anchor()
@@ -288,9 +306,22 @@ impl TextService_Impl {
             Some(Ok(())) => {
                 self.shared.set_voice_active(true);
                 log("voice key down: recording");
+                if let Some(context) = &context
+                    && let Err(error) = crate::com::edit::request_voice_anchor(
+                        context,
+                        self.client_id.get(),
+                        self.engine.clone(),
+                        self.shared.clone(),
+                    )
+                {
+                    log(&format!(
+                        "requesting the voice anchor session failed: {error}"
+                    ));
+                }
             }
             _ => {
                 self.voice_key_down.set(false);
+                self.voice_hotkey_snapshot.set(None);
                 log("voice key down: send failed, disconnecting");
                 self.disconnect();
             }
@@ -299,9 +330,12 @@ impl TextService_Impl {
 
     /// 抬起的这个键算不算松开语音触发键（正按着才算）。
     fn voice_release_key(&self, vk: u32) -> bool {
+        // 只认按下时的快照：录音中触发键被热加载改掉，松开判定
+        // 拿新键会认不出这记抬起，录音一直开着收不了尾。
         self.voice_key_down.get()
             && self
-                .voice_hotkey()
+                .voice_hotkey_snapshot
+                .get()
                 .is_some_and(|hotkey| hotkey.is_release_key(vk))
     }
 
@@ -311,6 +345,7 @@ impl TextService_Impl {
         if !self.voice_key_down.replace(false) {
             return;
         }
+        self.voice_hotkey_snapshot.set(None);
         let sent = self
             .engine
             .borrow_mut()

@@ -82,6 +82,11 @@ pub struct Router {
     /// 鼠标点候选窗口上屏、还没交给 DLL 的文本（哪个会话的）：下一拍轮询或下一个键带走。
     clicked: Option<(SessionId, String)>,
 
+    /// 语音最终文本待上屏（哪个会话的、挂上时刻）：与候选点击分开记，
+    /// 取走时复核时效 / 私密 / 焦点，过期或落点不对整份丢弃，
+    /// 绝不延迟落进下一个输入框。候选点击文本不带时效，不受影响。
+    voice_pending: Option<(SessionId, String, Instant)>,
+
     /// 「翻译选中文字」请求号计数器。
     selection_seq: u64,
 
@@ -210,6 +215,33 @@ pub struct Router {
 
     /// 提示浮窗当前显示的文字；没变就不重画，`None` 没在显示。
     voice_prompt_shown: Option<String>,
+
+    /// 提示浮窗当前摆的锚点；文字没变但锚点变了（贴光标的补发）也要重摆。
+    voice_prompt_shown_rect: Option<ScreenRect>,
+
+    /// 提示浮窗上次真正摆出去的时刻；语音中定期重摆防被别处收掉后一直消失。
+    voice_prompt_shown_at: Option<Instant>,
+
+    /// 右键触发后等 DLL 补发光标锚点的起始时刻：等待期内浮窗先不摆，
+    /// 免得先贴鼠标位置再跳到光标；锚点到（或量不到）立刻显示，
+    /// 超时未到用 `voice_prompt_rect` 里的鼠标位置兜底。键盘触发恒 `None`。
+    voice_prompt_anchor_wait: Option<Instant>,
+
+    /// 右键长按说话的鼠标钩子；装不装由 `configure_voice` 按 `[voice]` 定，
+    /// 门控在处理消息与 tick 后同步（见 `dispatch::voice`）。
+    mouse_hook: crate::voice::MouseHook,
+
+    /// 正在进行的这一段语音是哪条路触发的（键盘 / 右键）；不在语音中为 `None`。
+    voice_trigger: Option<voice::VoiceTrigger>,
+
+    /// Finishing 期间又按下并仍按住的触发（会话、来源、锚点）：
+    /// 这一段交付后若还按住，立刻开新一段，不吞掉用户这句话；
+    /// 期间松开就清掉（见 `dispatch::voice`）。
+    voice_retrigger: Option<(SessionId, voice::VoiceTrigger, Option<ScreenRect>)>,
+
+    /// `configure_voice` 已装配过：配置与用户目录都没变时早退，
+    /// 不重构造识别方、不作废正在进行的一段。
+    voice_configured: bool,
 }
 
 impl Router {
@@ -228,6 +260,7 @@ impl Router {
             translation: None,
             pending_selection: None,
             clicked: None,
+            voice_pending: None,
             selection_seq: 0,
             pending_caret: None,
             sentence: None,
@@ -269,6 +302,13 @@ impl Router {
             voice_user_dirs: None,
             voice_prompt_rect: None,
             voice_prompt_shown: None,
+            voice_prompt_shown_rect: None,
+            voice_prompt_shown_at: None,
+            voice_prompt_anchor_wait: None,
+            mouse_hook: crate::voice::MouseHook::new(),
+            voice_trigger: None,
+            voice_retrigger: None,
+            voice_configured: false,
         }
     }
 
@@ -304,6 +344,7 @@ impl Router {
             zhuyin: self.config.zhuyin,
             voice_hotkey: self.config.voice.effective_hotkey(),
             voice_active: self.voice_active_for(session),
+            server_protocol: qingjian_platform::protocol::PROTOCOL_VERSION,
         }
     }
 
@@ -346,6 +387,8 @@ impl Router {
     /// 处理一条消息；`None` 表示不用回话。到点顺带把学习数据落盘。
     pub fn handle(&mut self, message: ClientMessage) -> Option<ServerMessage> {
         let response = self.traced(message);
+        // 会话 / 私密 / 模式状态可能刚变，右键长按门控跟着同步。
+        self.sync_mouse_gate();
         if self.last_flush.elapsed() >= LEARNING_FLUSH_INTERVAL {
             self.flush_learning();
         }

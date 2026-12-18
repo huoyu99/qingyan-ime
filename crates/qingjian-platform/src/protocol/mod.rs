@@ -22,7 +22,11 @@ mod session;
 /// **加枚举变体不在「仍能对话」之列**：`qingjian_core::Candidate` 是线上格式的一部分（见本模块文档），
 /// 给它加一个 `kind` 变体，老 DLL 解不出来会整条帧失败、按键直接放行——测试时看到的「输入法突然只出英文」
 /// 就是这么来的（`unknown variant `Code``）。加变体必须同时 +1 并重装 DLL，否则连警告都不会有。
-pub const PROTOCOL_VERSION: u32 = 12;
+/// v13：`VoiceKey.anchor_only` 混版拦截——新 DLL 只在 Server 经
+/// `InputSettings.server_protocol` 自报 >= 13 时才发锚点补发，老 Server
+/// （忽略未知字段、会把补发误读成普通按下重开录音）收不到补发；
+/// Server 侧也只认协议 >= 13 的会话发的 `anchor_only`。
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// 从哪个协议版本起 DLL 会在 `OpenSession` 后阻塞读一条 [`ServerMessage::SessionOpened`]。
 /// 门槛是固定值而不是当前版本：以后版本再升，没重启的应用里那些旧 DLL 仍在等这条回包，

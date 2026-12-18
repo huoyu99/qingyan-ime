@@ -164,8 +164,9 @@ impl Router {
 
     /// 工人循环下次该多久后来一次 [`Self::tick`]：在等重排、键位提示在等停顿就按它们的节拍，否则按配置热加载的一秒。
     pub fn next_tick(&self) -> Duration {
-        // 语音进行中加密到 50 ms：采样要及时喂给识别方，最终结果别等满一秒。
-        let base = if self.voice_active() {
+        // 语音进行中加密到 50 ms：采样要及时喂给识别方，最终结果别等满一秒；
+        // 右键长按门控开着也加密：长按到点的触发事件别等满一秒才开录音。
+        let base = if self.voice_active() || self.mouse_hook.gate_open() {
             Duration::from_millis(50)
         } else {
             super::reload::CONFIG_POLL_INTERVAL
@@ -178,11 +179,15 @@ impl Router {
 
     /// 到点了：接上加载好的模型、推进重排、键位提示停顿到点就弹出、看一眼配置文件。工人循环超时与 DLL 的 `Poll` 都会调。
     pub fn tick(&mut self) {
+        // 门控先同步再取鼠标事件：私密 / 切走状态下攒的事件在 handle_voice_key 里会被挡。
+        self.sync_mouse_gate();
         self.advance_voice();
         self.attach_loaded_model();
         self.advance_rescoring();
         self.advance_key_hint();
         self.poll_config_reload();
+        // 配置热加载可能刚改了 [voice]，门控再对齐一次。
+        self.sync_mouse_gate();
     }
 
     /// 防抖到点就发请求；在等结果就收一次，收到了重查并重画当前页。

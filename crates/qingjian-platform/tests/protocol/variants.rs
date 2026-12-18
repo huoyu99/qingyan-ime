@@ -74,12 +74,26 @@ fn client_messages() -> Vec<ClientMessage> {
                 right: 12,
                 bottom: 38,
             }),
+            anchor_only: false,
         },
-        // 老 DLL 不带 rect，字段有 `#[serde(default)]`
+        // 量到光标后补发的锚点更新：anchor_only 真值也要往返得回来
+        ClientMessage::VoiceKey {
+            session,
+            down: true,
+            rect: Some(ScreenRect {
+                left: 30,
+                top: 40,
+                right: 32,
+                bottom: 58,
+            }),
+            anchor_only: true,
+        },
+        // 老 DLL 不带 rect / anchor_only，字段都有 `#[serde(default)]`
         ClientMessage::VoiceKey {
             session,
             down: false,
             rect: None,
+            anchor_only: false,
         },
         ClientMessage::Key {
             session,
@@ -118,7 +132,10 @@ fn client_messages() -> Vec<ClientMessage> {
             english: true,
             vietnamese: true,
         },
-        ClientMessage::SyncMode { session },
+        ClientMessage::SyncMode {
+            session,
+            editable: true,
+        },
         ClientMessage::ImeSwitched { session },
         ClientMessage::Indicator {
             session,
@@ -282,6 +299,25 @@ fn an_old_dll_voice_key_without_rect_still_parses() {
             session: SessionId(9),
             down: true,
             rect: None,
+            anchor_only: false,
+        })
+    );
+}
+
+#[test]
+fn an_old_dll_sync_mode_without_editable_still_parses() {
+    // `SyncMode.editable` 带 `#[serde(default)]`，老 DLL 发的 JSON 里没有这个字段，
+    // 读成 false：右键长按门控不开，键盘触发与模式同步照常。
+    let body = br#"{"SyncMode":{"session":9}}"#;
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(body);
+    let mut cursor = Cursor::new(bytes);
+    let got: Option<ClientMessage> = read_message(&mut cursor).expect("少 editable 也该读得出来");
+    assert_eq!(
+        got,
+        Some(ClientMessage::SyncMode {
+            session: SessionId(9),
+            editable: false,
         })
     );
 }

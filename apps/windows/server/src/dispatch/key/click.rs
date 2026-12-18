@@ -83,4 +83,27 @@ impl Router {
             None
         }
     }
+
+    /// 取走这个会话待上屏的语音文本，取走这一刻复核：挂上超过时效
+    /// （DLL 没来 Poll、焦点多半已走）或落点已私密 / 焦点已离开，
+    /// 整份丢弃不交付。复核在 `dispatch::voice` 的守卫里。
+    pub(in crate::dispatch) fn take_voice_pending(
+        &mut self,
+        session: SessionId,
+    ) -> Option<String> {
+        let (owner, _, _) = self.voice_pending.as_ref()?;
+        if *owner != session {
+            return None;
+        }
+        let (_, text, at) = self.voice_pending.take().expect("刚确认过待上屏语音文本存在");
+        if at.elapsed() > crate::dispatch::voice::VOICE_PENDING_TTL {
+            tracing::info!(?session, "语音待上屏文本超时未取走，丢弃");
+            return None;
+        }
+        if !self.voice_delivery_allowed(session) {
+            tracing::info!(?session, "语音待上屏文本取走时落点已不对，丢弃");
+            return None;
+        }
+        Some(text)
+    }
 }

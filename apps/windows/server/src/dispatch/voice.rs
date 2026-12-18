@@ -7,36 +7,377 @@
 //!
 //! 提示浮窗复用候选窗口通道：合成一帧只有 preedit 行的深色横排 [`Frame`]
 //! （「🎙 请开始说话」/ Partial /「识别中…」）经 `CandidateSink::show` 摆到
-//! 触发时光标矩形下方，不新开窗口类型；上屏 / 出错 / 作废后收起。
+//! 触发时光标矩形下方，不新开窗口类型；上屏 / 出错 / 作废后收起。键盘触发时
+//! DLL 先报退路锚点开录音、再补发一记带光标矩形的按下贴准锚点，已在语音中的
+//! 会话只更新锚点不重复开录音（免得组句前缀重复交回）。
+//!
+//! 右键长按走 Server 自己的鼠标钩子（[`crate::voice::mouse_hook`]）：门控
+//! （青简是当前输入法、模式会话在、非私密、`[voice]` 开且 `mouse_trigger` 开）
+//! 在处理消息与 tick 后同步给钩子，触发事件在 `advance_voice` 里取走，
+//! 与键盘触发汇到同一条 `handle_voice_key`。
+
+use std::time::{Duration, Instant};
 
 use qingjian_platform::protocol::{Frame, PreeditKind, PreeditSegment, ScreenRect, SessionId};
 use qingjian_platform::{Appearance, LayoutMode, UserDirs, VoiceConfig};
 
 use super::Router;
-use crate::voice::{VoiceOutcome, build_transcriber, unavailable_reason};
+use crate::voice::{MouseVoice, VoiceOutcome, build_transcriber, unavailable_reason};
+
+/// 开录要求的可编辑真值新鲜期：按下那一刻，DLL 最近一次 `SyncMode`
+/// 报真值必须在 500 ms 内（前台每 320 ms 报一次，正常总在窗内）。
+/// 超过它没再报（切到桌面 / 非输入区后停报）门控就关、按下不接管；
+/// 旧的 2.5 秒窗会让停报后两秒内的长按在无输入框处开录音。
+const EDITABLE_PRESS_FRESH: Duration = Duration::from_millis(500);
+
+/// 语音最终文本挂到待上屏通道后多久没被取走就作废：正常 Poll
+/// 80 ms 一拍就取走，2 秒还没取走说明 DLL 已停轮询 / 焦点已走，
+/// 文本绝不留着延迟落进下一个输入框。
+pub(super) const VOICE_PENDING_TTL: Duration = Duration::from_millis(2_000);
+
+/// 语音浮窗强制重摆间隔：候选窗可能被别处收掉 / 画失败而记录还以为显示着，
+/// 语音进行中每隔它重摆一次，浮窗不会刚开始说话就消失不见。
+/// 3 秒够兜底，又不像 1 秒那样频繁重画抢候选窗。
+const PROMPT_RESHOW: Duration = Duration::from_millis(3_000);
+
+/// 右键触发后等光标锚点补发的最长等待：DLL 收到 `voice_active` 跳变后
+/// 量光标再补发，正常约 370 ms 到。等待期内浮窗先不摆（yu 裁决方案 1），
+/// 免得先贴鼠标再跳光标；超时还没到就用鼠标位置兜底显示，别让用户
+/// 对着没提示的录音说话。键盘触发锚点随按下就来，不走这条等待。
+const PROMPT_ANCHOR_WAIT: Duration = Duration::from_millis(600);
+
+/// 这一段语音是哪条路触发的：键盘与右键同时按住时，先开始的那条说了算，
+/// 另一条的按下 / 松开都忽略，免得右键松开把键盘录着的一段掐掉（反之亦然）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoiceTrigger {
+    Keyboard,
+    Mouse,
+}
 
 impl Router {
     /// 按 `[voice]` 装配 / 重构造识别方（启动时 main 调、热加载配置变了调，
-    /// 仿 `attach_cloud`）。正在进行的一段先作废。
+    /// 仿 `attach_cloud`）。正在进行的一段先作废。右键长按钩子同在这里启停：
+    /// 总开关或 `mouse_trigger` 关着就不装（已装的卸载，右键完全恢复原样）。
     pub fn configure_voice(&mut self, config: &VoiceConfig, user: Option<&UserDirs>) {
+        // 配置与用户目录都没变：早退，不重构造识别方、不卸装钩子、
+        // 不作废正在进行的一段（热加载每秒看配置，无关字段变化
+        // 不该把录音掐掉）。首次装配 voice_configured 为假，不早退。
+        if self.voice_configured
+            && self.config.voice == *config
+            && self.voice_user_dirs.as_ref() == user
+        {
+            return;
+        }
+        self.voice_configured = true;
+        self.config.voice = config.clone();
+        self.mouse_hook
+            .set_enabled(config.enabled && config.mouse_trigger);
         self.voice.set_transcriber(build_transcriber(config, user));
+        self.voice_trigger = None;
+        self.voice_retrigger = None;
+        // 正在进行的一段已作废：组句前缀守卫过就交回（用户已敲的拼音别丢），
+        // 不过就丢，别留给下一段误拼。排队的旧鼠标事件一并排空，
+        // 免得新配置下旧 Down 开一段新录音。
+        if let Some((owner, _)) = self.voice_prefix.as_ref().map(|(o, t)| (*o, t.clone())) {
+            let prefix = self.take_voice_prefix(owner);
+            if !prefix.is_empty() && self.voice_delivery_allowed(owner) {
+                self.deliver_voice_text(owner, prefix);
+            }
+        }
+        let _ = self.mouse_hook.drain();
         self.refresh_voice_prompt();
         self.voice_user_dirs = user.cloned();
+        self.sync_mouse_gate();
     }
 
-    /// DLL 报来触发键按下 / 抬起（协议 `VoiceKey`）。
+    /// 把右键长按门控同步给鼠标钩子：青简是当前输入法、模式会话还在、
+    /// 不在私密框、`[voice]` 总开关与 `mouse_trigger` 都开着，才接管右键长按，
+    /// 目标会话就是模式会话。处理消息与 tick 后调，状态一变门控立刻跟上；
+    /// 按下途中门控关了，钩子那边会把那一记恢复原样 / 发松开收尾。
+    pub(super) fn sync_mouse_gate(&mut self) {
+        // 键盘触发的语音进行中关鼠标门控：右键照常出菜单，别被钩子吞了
+        // 又被来源仲裁忽略。右键自己触发的一段不能关，关了钩子发 Up 掐段。
+        let session = if self.voice_trigger == Some(VoiceTrigger::Keyboard) {
+            None
+        } else {
+            self.mode_session
+                .filter(|session| self.mouse_gate_eligible(*session))
+        };
+        self.mouse_hook.sync_gate(session);
+    }
+
+    /// 右键长按这一刻能不能归这个会话：青简是当前输入法、模式会话就是它、
+    /// 非私密、配置开着，且 DLL 最近刚报过「光标在可编辑输入框里」。
+    /// `mode_session` / `ime_active` 只说明青简在前台、会话还残留，
+    /// 桌面空白与网页非输入区同样满足，绝不能单独拿它们放行录音。
+    fn mouse_gate_eligible(&self, session: SessionId) -> bool {
+        self.mouse_gate_eligible_within(session, EDITABLE_PRESS_FRESH)
+    }
+
+    /// 长按到点开录前的复核：真值在「按下前 500 ms 内」报过才算。
+    /// 按下到触发隔着长按阈值（350 ms），拿触发时刻的年龄判会误杀
+    /// 正常长按，所以用按下距今时长把年龄折回按下那一刻。
+    fn mouse_down_eligible(&self, session: SessionId, pressed_ago: Duration) -> bool {
+        self.mouse_gate_eligible_within(session, EDITABLE_PRESS_FRESH + pressed_ago)
+    }
+
+    fn mouse_gate_eligible_within(&self, session: SessionId, fresh: Duration) -> bool {
+        self.mode_session == Some(session)
+            && self.ime_active
+            && self.config.voice.enabled
+            && self.config.voice.mouse_trigger
+            && self.sessions.get(&session).is_some_and(|info| {
+                !info.private
+                    && !app_excluded_from_voice(info.app.as_deref())
+                    // 已收到一记 editable=false（迟滞还没清标记）说明
+                    // 焦点正在离开：新长按不再接管，免得记事本失焦后
+                    // 鼠标挪到桌面右键仍触发（真机）。语音 / 组句中豁免，
+                    // 那时 SyncMode 停发、假值不代表离开。
+                    && (info.editable_false_streak == 0
+                        || self.voice.is_active_for(session)
+                        || (self.focused == Some(session) && self.composing()))
+                    && info.editable.is_some_and(|at| {
+                        // 语音 / 组句期间 DLL 走 Poll 不发 SyncMode，上报时刻
+                        // 会变旧：这一段还在录就别因变旧关门控把浮窗收掉；
+                        // 焦点真丢失时 editable 被显式清掉（SyncMode 假值 /
+                        // Commit / HideCandidates），这里照样关。
+                        at.elapsed() <= fresh
+                            || self.voice.is_active_for(session)
+                            // 组句期间 DLL 走 Poll 不发 SyncMode，上报必然变旧；
+                            // 正在这个会话组句本身就证明光标在输入框。
+                            || (self.focused == Some(session) && self.composing())
+                    })
+            })
+    }
+
+    /// 记下 DLL 报的可编辑焦点，返回迟滞后的有效值：真值刷新时刻并
+    /// 清假值计数；假值先计数，连续两次才清标记关门控。单次假值多是
+    /// 探针抖动 / 一拍量不到光标，立刻关会让门控真假交替刷屏、
+    /// 右键按下赶上假值不触发；真离开输入框下一拍（320 ms）假值
+    /// 就到，迟滞只晚一拍。私密另有 Privacy 消息立刻作废，不靠这里。
+    pub(super) fn note_editable(&mut self, session: SessionId, editable: bool) -> bool {
+        let Some(info) = self.sessions.get_mut(&session) else {
+            return false;
+        };
+        // 桌面 / 终端宿主在 Server 侧再拦一道：DLL 侧排除只对新加载的
+        // DLL 生效，Explorer / conhost 这类长驻进程里驻留的旧 DLL 还会
+        // fail-open 报真（真机：桌面第一次、PowerShell 必现）。宿主名
+        // 开会话时就报来了，旧 DLL 也报，不依赖 DLL 版本。报真直接
+        // 按假处理且不走迟滞，门控立刻关、也不抢模式会话。
+        if editable && app_excluded_from_voice(info.app.as_deref()) {
+            if info.editable.is_some() || info.editable_false_streak == 0 {
+                tracing::info!(
+                    ?session,
+                    app = info.app.as_deref().unwrap_or_default(),
+                    "桌面/终端宿主报可编辑真值，Server 侧拦截"
+                );
+            }
+            info.editable = None;
+            info.editable_false_streak = info.editable_false_streak.saturating_add(1).max(2);
+            return false;
+        }
+        let was = info.editable.is_some();
+        if editable {
+            info.editable_false_streak = 0;
+            info.editable = Some(Instant::now());
+        } else {
+            info.editable_false_streak = info.editable_false_streak.saturating_add(1);
+            if info.editable_false_streak >= 2 {
+                info.editable = None;
+            }
+        }
+        let effective = info.editable.is_some();
+        if was != effective {
+            tracing::info!(?session, app = info.app.as_deref().unwrap_or_default(), editable = effective, "可编辑焦点变化，右键长按门控随之开关");
+        }
+        effective
+    }
+
+    /// 显式失焦（Commit / 切输入法 / 前台丢失）立刻清可编辑标记，
+    /// 不走迟滞：这些是确定信号，不是探针抖动。
+    pub(super) fn clear_editable(&mut self, session: SessionId) {
+        if let Some(info) = self.sessions.get_mut(&session) {
+            info.editable = None;
+            info.editable_false_streak = 0;
+        }
+    }
+
+    /// 前台确认已无青简活跃（切到桌面 / 无青简窗口）：不管哪段语音都作废，
+    /// 待上屏文本与组句前缀一并清，绝不延迟落进下一个输入框。
+    pub(super) fn cancel_voice_foreground_lost(&mut self) {
+        if let Some(session) = self.voice.active_session() {
+            self.clear_editable(session);
+            self.cancel_voice_focus_lost(session);
+        }
+        self.clicked = None;
+        self.voice_pending = None;
+        self.voice_retrigger = None;
+        self.voice_prefix = None;
+        if !self.voice.is_active() {
+            self.voice_trigger = None;
+        }
+    }
+
+    /// 焦点丢失 / 切走输入法：正在录的立刻作废、待上屏的语音文本一并丢，
+    /// 绝不延迟落进下一个输入框。组句前缀也不交回（焦点已不在原处）。
+    pub(super) fn cancel_voice_focus_lost(&mut self, session: SessionId) {
+        if self.voice.is_active_for(session) {
+            tracing::info!(?session, "焦点丢失，语音录音作废，结果丢弃");
+            self.voice.cancel_for(session);
+        }
+        if self
+            .voice_prefix
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == session)
+        {
+            self.voice_prefix = None;
+        }
+        if self
+            .clicked
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == session)
+        {
+            self.clicked = None;
+        }
+        if self
+            .voice_pending
+            .as_ref()
+            .is_some_and(|(owner, _, _)| *owner == session)
+        {
+            self.voice_pending = None;
+        }
+        if self
+            .voice_retrigger
+            .as_ref()
+            .is_some_and(|(owner, _, _)| *owner == session)
+        {
+            self.voice_retrigger = None;
+        }
+        if !self.voice.is_active() {
+            self.voice_trigger = None;
+        }
+        self.refresh_voice_prompt();
+    }
+
+    /// 语音文本现在能不能交回这个会话上屏：会话还在、非私密、可编辑标记
+    /// 没被显式清掉、青简仍是当前输入法且模式会话就是它。Final 与失败时
+    /// 交回组句前缀共用这一道守卫，焦点已离开就丢弃不延迟上屏。
+    pub(super) fn voice_delivery_allowed(&self, session: SessionId) -> bool {
+        self.ime_active
+            && self.mode_session == Some(session)
+            && self
+                .sessions
+                .get(&session)
+                .is_some_and(|info| !info.private && info.editable.is_some())
+    }
+
+    /// 触发按下 / 抬起：DLL 协议 `VoiceKey` 与右键长按钩子共用这一条。
+    /// 已在语音中的会话再收到按下，是 DLL 量到光标后补发的锚点更新，
+    /// 只换浮窗锚点，不重复走开录音（组句前缀已交回过，不能再交一次）。
     pub(super) fn handle_voice_key(
         &mut self,
         session: SessionId,
         down: bool,
         rect: Option<ScreenRect>,
+        anchor_only: bool,
+        source: VoiceTrigger,
     ) {
+        self.handle_voice_key_at(session, down, rect, anchor_only, source, None);
+    }
+
+    /// `pressed_ago` 是右键按下距今多久（钩子报）：开录复核把可编辑
+    /// 真值年龄折回按下那一刻判 500 ms 新鲜期。键盘触发为 `None`。
+    pub(super) fn handle_voice_key_at(
+        &mut self,
+        session: SessionId,
+        down: bool,
+        rect: Option<ScreenRect>,
+        anchor_only: bool,
+        source: VoiceTrigger,
+        pressed_ago: Option<Duration>,
+    ) {
+        if anchor_only && !down {
+            // 锚点补发只该带 down=true；带 false 的是异常发送端，别凭它掐段。
+            return;
+        }
         if down {
-            if rect.is_some() {
-                self.voice_prompt_rect = rect;
+            if anchor_only {
+                // 量到光标后的锚点补发：只在这一段还在语音中时换锚点；
+                // 已结束的补发直接丢，绝不凭它重开录音。
+                // 每段语音都来一记的常规路径，debug 即可，别占 info。
+                tracing::debug!(
+                    ?session,
+                    ?rect,
+                    active = self.voice.is_active_for(session),
+                    "语音浮窗锚点补发"
+                );
+                if self.voice.is_active_for(session) {
+                    // 锚点补发到了（像样与否都算 DLL 量完了）：结束等待，
+                    // 浮窗立刻显示——像样贴光标，不像样 / 没量到用鼠标兜底。
+                    self.voice_prompt_anchor_wait = None;
+                    match rect {
+                        // 量到的光标矩形像样才贴过去；退化 / 屏幕外假矩形
+                        // 会让浮窗画不出来或摆到看不见处，宁可留在退路锚点。
+                        Some(rect) if plausible_caret_rect(rect) => {
+                            self.voice_prompt_rect = Some(rect);
+                        }
+                        Some(rect) => {
+                            tracing::warn!(
+                                ?session,
+                                ?rect,
+                                "语音浮窗锚点矩形不像光标，保留退路锚点"
+                            );
+                        }
+                        None => {}
+                    }
+                }
+            } else if self.voice.is_active() {
+                // Finishing（已松开等结果）期间同一条路又按下：记住仍
+                // 按住，交付后立刻开新一段（见 advance_voice），不吞话。
+                // 录音中的重复按下（自动重复）不记。
+                if self.voice_trigger == Some(source)
+                    && self.voice.is_finishing_for(session)
+                {
+                    self.voice_retrigger = Some((session, source, rect));
+                    tracing::debug!(?session, ?source, "收尾期间再按下，交付后立即开新段");
+                }
+                // 已在语音中：只有同一条触发路、同一会话的重复按下才更新锚点；
+                // 另一条路 / 别的会话的按下忽略，免得浮窗跳走或组句前缀被误交回。
+                if self.voice_trigger == Some(source) && self.voice.is_active_for(session) {
+                    if let Some(rect) = rect.filter(|rect| plausible_caret_rect(*rect)) {
+                        self.voice_prompt_rect = Some(rect);
+                    }
+                } else {
+                    tracing::debug!(?session, ?source, "语音进行中，忽略另一条路的触发按下");
+                }
+            } else {
+                if rect.is_some() {
+                    self.voice_prompt_rect = rect;
+                }
+                self.voice_key_down(session, pressed_ago);
+                if self.voice.is_active_for(session) {
+                    self.voice_trigger = Some(source);
+                    // 右键触发：锚点先记的是鼠标位置，光标锚点要等 DLL
+                    // 补发。先等一等再摆浮窗，免得先贴鼠标再跳光标；
+                    // 键盘触发锚点随按下就来，照常立刻显示。
+                    self.voice_prompt_anchor_wait =
+                        (source == VoiceTrigger::Mouse).then(Instant::now);
+                }
             }
-            self.voice_key_down(session);
+        } else if self.voice.is_active()
+            && self.voice_trigger.is_some_and(|trigger| trigger != source)
+        {
+            // 另一条路的松开不掐这一段：谁开始的谁收尾。
+            tracing::debug!(?session, ?source, "忽略非触发路的语音松开");
         } else {
+            // Finishing 期间按住又松开：再触发作废，交付后不开新段。
+            if self
+                .voice_retrigger
+                .as_ref()
+                .is_some_and(|(owner, trigger, _)| *owner == session && *trigger == source)
+            {
+                self.voice_retrigger = None;
+            }
             self.voice.key_up(session);
         }
         self.refresh_voice_prompt();
@@ -47,7 +388,28 @@ impl Router {
     /// 就不摆，语音本身不受影响。
     fn refresh_voice_prompt(&mut self) {
         let text = self.voice.prompt_text();
-        if text == self.voice_prompt_shown {
+        // 右键触发等光标锚点中：浮窗先不摆，录音照常。锚点补发到会清
+        // 等待并走到这里立刻显示；超时未到清等待，用鼠标位置兜底显示。
+        // 这一段已结束（text 为空）也清等待，别留给下一段。
+        if text.is_none() {
+            self.voice_prompt_anchor_wait = None;
+        } else if let Some(since) = self.voice_prompt_anchor_wait {
+            if prompt_anchor_still_waiting(since, Instant::now()) {
+                return;
+            }
+            self.voice_prompt_anchor_wait = None;
+            tracing::info!("语音浮窗光标锚点超时未到，用鼠标位置兜底显示");
+        }
+        // 文字没变但锚点变了（贴光标的补发）也要重摆；都没变才跳过。
+        let anchor = self.voice_prompt_rect.or(self.last_rect);
+        // 文字与锚点都没变也定期重摆：候选窗被别处收掉 / 画失败时
+        // 记录还以为显示着，不重摆浮窗就一直消失（真机：刚说话就没了）。
+        let stale = self
+            .voice_prompt_shown_at
+            .is_none_or(|at| at.elapsed() >= PROMPT_RESHOW);
+        if text == self.voice_prompt_shown
+            && (text.is_none() || (anchor == self.voice_prompt_shown_rect && !stale))
+        {
             if text.is_none() {
                 // 没开始成（私密 / 模型缺失）：按下时记的锚点别留给下一段。
                 self.voice_prompt_rect = None;
@@ -56,7 +418,7 @@ impl Router {
         }
         match text {
             Some(text) => {
-                let Some(rect) = self.voice_prompt_rect.or(self.last_rect) else {
+                let Some(rect) = anchor else {
                     return;
                 };
                 let frame = Frame {
@@ -75,10 +437,18 @@ impl Router {
                 // 浮窗占了候选窗：清掉候选的已显示记录，免得 reconcile 以为
                 // 候选还画着（unchanged 不重画）或收尾时误判不收浮窗。
                 self.last_shown = None;
+                tracing::debug!(?rect, "语音提示浮窗显示");
                 self.voice_prompt_shown = Some(text);
+                self.voice_prompt_shown_rect = Some(rect);
+                self.voice_prompt_shown_at = Some(Instant::now());
             }
             None => {
+                if self.voice_prompt_shown.is_some() {
+                    tracing::debug!("语音提示浮窗收起");
+                }
                 self.voice_prompt_shown = None;
+                self.voice_prompt_shown_rect = None;
+                self.voice_prompt_shown_at = None;
                 self.voice_prompt_rect = None;
                 // 浮窗显示期间候选窗归浮窗（reconcile 让路、last_shown 已清），
                 // 收尾无条件收；之后组句的 reconcile 会按新帧重画候选。
@@ -87,7 +457,19 @@ impl Router {
         }
     }
 
-    fn voice_key_down(&mut self, session: SessionId) {
+    fn voice_key_down(&mut self, session: SessionId, pressed_ago: Option<Duration>) {
+        self.voice_key_down_checked(session, pressed_ago, false);
+    }
+
+    /// `retrigger` 是 Finishing 期间按住没松、交付后立即开的新段：
+    /// 可编辑真值在 Poll 期必然变旧，改按落点守卫判（标记没被显式
+    /// 清掉、非私密、模式会话与活跃标记都还在），其余判据相同。
+    fn voice_key_down_checked(
+        &mut self,
+        session: SessionId,
+        pressed_ago: Option<Duration>,
+        retrigger: bool,
+    ) {
         // 会话不在了（断连残留）或落在私密 / 密码框：不录音。DLL 侧已拦一道，
         // 这里是第二道，私密状态以 `Privacy` 消息记下的为准。
         let Some(info) = self.sessions.get(&session) else {
@@ -97,7 +479,45 @@ impl Router {
             tracing::debug!(?session, "私密输入框不触发语音");
             return;
         }
-        if !self.config.voice.enabled || self.config.voice.effective_hotkey().is_none() {
+        // 双触发共用这一道：桌面 / 终端宿主键盘与右键都不开录音
+        // （右键另有门控先拦，键盘触发键在旧 DLL 里没门控，靠这里）。
+        if app_excluded_from_voice(info.app.as_deref()) {
+            tracing::info!(
+                ?session,
+                app = info.app.as_deref().unwrap_or_default(),
+                "桌面/终端宿主不触发语音"
+            );
+            return;
+        }
+        // 不伪造门控真值：模式会话不是它、青简不是当前输入法、
+        // 可编辑真值不在按下前 500 ms 内报过（组句中除外，组句本身
+        // 证明在输入框），一律不开录音。旧逻辑触发时自己补记
+        // editable / mode_session / ime_active，停报窗口里也能在
+        // 无输入框处开录、Final 还能落进旧字段。
+        let editable_ok = if retrigger {
+            self.voice_delivery_allowed(session)
+        } else {
+            let fresh = EDITABLE_PRESS_FRESH + pressed_ago.unwrap_or_default();
+            // 已收到一记假值（迟滞未清）说明焦点正在离开：键盘触发
+            // 与右键门控同判，不接管（旧逻辑键盘只看新鲜期，失焦后
+            // 500 ms 内桌面按触发键仍开录音）。组句中豁免同右键。
+            (info.editable_false_streak == 0
+                && info.editable.is_some_and(|at| at.elapsed() <= fresh))
+                || (self.focused == Some(session) && self.composing())
+        };
+        if self.mode_session != Some(session) || !self.ime_active || !editable_ok {
+            tracing::info!(
+                ?session,
+                mode_session = ?self.mode_session,
+                ime_active = self.ime_active,
+                editable_ok,
+                "语音触发时门控真值不成立，不录音"
+            );
+            return;
+        }
+        // 只判总开关：键盘触发键没配（hotkey 空）只关键盘那条路，
+        // 右键长按照常能触发；DLL 那边没下发触发键就不会报键盘按下。
+        if !self.config.voice.enabled {
             return;
         }
         if !self.voice.available() {
@@ -129,45 +549,143 @@ impl Router {
     /// 推进语音状态机一拍（工人循环 `tick` 与 DLL `Poll` 都调）：
     /// 最终文本上屏，失败只记状态；组句落定的前缀无论成败都交回。
     pub(super) fn advance_voice(&mut self) {
+        // 先取右键长按事件：长按到点的按下要尽快开录音，松开要尽快收尾。
+        // 浮窗先不摆：右键按下处（零宽一行高）只记作兜底锚点，等 DLL
+        // 收到 `voice_active` 跳变后量光标矩形补发锚点再贴光标显示；
+        // 超时 / 量不到才用按下处兜底（见 `PROMPT_ANCHOR_WAIT`）。
+        for event in self.mouse_hook.drain() {
+            match event {
+                MouseVoice::Down {
+                    session,
+                    pos,
+                    pressed_ago_ms,
+                } => {
+                    // 事件在通道里攒过：取走时再判一次门控（真值折回
+                    // 按下那一刻判 500 ms 新鲜期），焦点已不在输入框
+                    // 就丢弃，绝不在无输入框处开录音。
+                    let pressed_ago = Duration::from_millis(pressed_ago_ms);
+                    if !self.mouse_down_eligible(session, pressed_ago) {
+                        tracing::info!(?session, "右键长按触发时无可编辑焦点，丢弃不录音");
+                        continue;
+                    }
+                    let rect = ScreenRect {
+                        left: pos.0,
+                        top: pos.1,
+                        right: pos.0,
+                        bottom: pos.1.saturating_add(20),
+                    };
+                    self.handle_voice_key_at(
+                        session,
+                        true,
+                        Some(rect),
+                        false,
+                        VoiceTrigger::Mouse,
+                        Some(pressed_ago),
+                    );
+                }
+                MouseVoice::Up { session } => {
+                    self.handle_voice_key(session, false, None, false, VoiceTrigger::Mouse);
+                }
+            }
+        }
         let Some(outcome) = self.voice.advance() else {
             // 还在说话 / 等结果：Partial 变了就刷新浮窗。
             self.refresh_voice_prompt();
             return;
         };
         // 这一段结束了（上屏或出错）：先收提示浮窗。
+        self.voice_trigger = None;
         self.refresh_voice_prompt();
         match outcome {
             VoiceOutcome::Final { session, text } => {
                 let prefix = self.take_voice_prefix(session);
                 // 会话已关（应用退了）：文本没处落，丢弃并记一笔，别落进别的会话。
+                // 识别期间焦点已离开输入框 / 切走输入法：结果丢弃，
+                // 绝不挂到待上屏通道等下一个输入框（真机：点回输入框旧文上屏）。
+                // 只看有没有被显式清掉，不看新鲜期：语音期间 SyncMode 停发，
+                // 上报时刻必然变旧，拿新鲜期判会把正常一段也丢掉。
                 if !self.sessions.contains_key(&session) {
                     tracing::debug!(?session, "语音会话已关，最终文本丢弃");
-                    return;
+                } else if !self.voice_delivery_allowed(session) {
+                    tracing::info!(
+                        ?session,
+                        ime_active = self.ime_active,
+                        "语音最终文本到达时焦点已不在输入框，丢弃不上屏"
+                    );
+                } else {
+                    let committed = self.engine.commit_voice(&text);
+                    self.deliver_voice_text(session, prefix + &committed);
                 }
-                let committed = self.engine.commit_voice(&text);
-                self.deliver_voice_text(session, prefix + &committed);
             }
             VoiceOutcome::Failed { session } => {
                 let prefix = self.take_voice_prefix(session);
-                if !prefix.is_empty() && self.sessions.contains_key(&session) {
+                // 前缀与 Final 同一道守卫：焦点已离开 / 落进私密框就不交回，
+                // 免得旧拼音延迟落进下一个输入框。
+                if !prefix.is_empty() && self.voice_delivery_allowed(session) {
                     self.deliver_voice_text(session, prefix);
                 }
             }
+        }
+        // Finishing 期间又按下且交付这一刻仍按住：立即开新一段，
+        // 用户这句话不吞。开不成（私密 / 焦点已走）记日志收尾，
+        // 浮窗不显示，用户松开重按即可。
+        if let Some((session, source, rect)) = self.voice_retrigger.take() {
+            if rect.is_some() {
+                self.voice_prompt_rect = rect;
+            }
+            self.voice_key_down_checked(session, None, true);
+            if self.voice.is_active_for(session) {
+                self.voice_trigger = Some(source);
+                // 右键再触发的新段同样先等光标锚点；这一段 voice_active
+                // 没跳变、DLL 可能不补发，超时后鼠标位置兜底，不会无提示。
+                self.voice_prompt_anchor_wait =
+                    (source == VoiceTrigger::Mouse).then(Instant::now);
+                tracing::info!(?session, ?source, "交付后仍按住，立即开新一段语音");
+            } else {
+                tracing::info!(?session, ?source, "再触发开新段失败，松开重按");
+            }
+            self.refresh_voice_prompt();
         }
     }
 
     /// 作废这个会话的语音（私密变真、会话关闭时调）。
     pub(super) fn cancel_voice_for(&mut self, session: SessionId) {
+        // 已入待上屏通道的文本（Final / 候选点击）一并清：落进私密框 /
+        // 会话关闭后绝不能再交付，守卫只在入队时判、交付时不复核。
+        if self
+            .clicked
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == session)
+        {
+            self.clicked = None;
+        }
+        if self
+            .voice_pending
+            .as_ref()
+            .is_some_and(|(owner, _, _)| *owner == session)
+        {
+            self.voice_pending = None;
+        }
+        if self
+            .voice_retrigger
+            .as_ref()
+            .is_some_and(|(owner, _, _)| *owner == session)
+        {
+            self.voice_retrigger = None;
+        }
         self.voice.cancel_for(session);
+        if !self.voice.is_active() {
+            self.voice_trigger = None;
+        }
         self.refresh_voice_prompt();
         if self
             .voice_prefix
             .as_ref()
             .is_some_and(|(owner, _)| *owner == session)
         {
-            // 前缀是用户已敲的拼音：会话还在就交回，关了就丢。
+            // 前缀是用户已敲的拼音：还满足上屏守卫才交回（私密框 / 会话已关就丢）。
             let prefix = self.take_voice_prefix(session);
-            if self.sessions.contains_key(&session) {
+            if self.voice_delivery_allowed(session) {
                 self.deliver_voice_text(session, prefix);
             }
         }
@@ -198,13 +716,105 @@ impl Router {
         }
     }
 
-    /// 把语音上屏文本挂到待上屏通道（与鼠标点选同一条 `clicked`），
-    /// DLL 下一拍 `Poll` 经 `Update.commit` 取走；赶在轮询前敲了键就接在按键结果前面。
+    /// 把语音上屏文本挂到语音待上屏通道（与候选点击分开，带时效），
+    /// DLL 下一拍 `Poll` 经 `Update.commit` 取走，取走时复核时效与
+    /// 落点；赶在轮询前敲了键就接在按键结果前面。
     fn deliver_voice_text(&mut self, session: SessionId, text: String) {
         if text.is_empty() {
             return;
         }
-        let pending = self.take_clicked(session).unwrap_or_default() + &text;
-        self.clicked = Some((session, pending));
+        let pending = match self.voice_pending.take() {
+            Some((owner, old, _)) if owner == session => old + &text,
+            _ => text,
+        };
+        self.voice_pending = Some((session, pending, Instant::now()));
+    }
+}
+
+
+/// 宿主是不是桌面 / 终端类：语音触发不接管（右键保留菜单 / 粘贴，
+/// 键盘触发键不吃）。与 DLL 侧 `host_excluded_from_voice` 同表，
+/// Server 侧是兜底——旧 DLL 驻留在 Explorer / conhost 里时 DLL 侧
+/// 排除不生效，这里按开会话报来的宿主名拦。名字归一：去路径、
+/// 小写、`.exe` 可有可无。
+fn app_excluded_from_voice(app: Option<&str>) -> bool {
+    const EXCLUDED: &[&str] = &[
+        "explorer",
+        "powershell",
+        "powershell_ise",
+        "pwsh",
+        "cmd",
+        "conhost",
+        "openconsole",
+        "windowsterminal",
+        "wt",
+    ];
+    let Some(app) = app else { return false };
+    let name = app.rsplit(['\\', '/']).next().unwrap_or(app);
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    EXCLUDED.contains(&name)
+}
+
+/// 量到的光标矩形像不像样：宽不为负、高在一行量级、不是全零。
+/// Chromium 子上下文 / 非输入区量出的退化矩形不拿来摆浮窗。
+fn plausible_caret_rect(rect: ScreenRect) -> bool {
+    let height = rect.bottom.saturating_sub(rect.top);
+    rect.right >= rect.left && (4..=300).contains(&height)
+}
+
+/// 右键触发后还在等光标锚点补发吗：等待期内浮窗不摆，
+/// 到 `PROMPT_ANCHOR_WAIT` 就用鼠标位置兜底显示。
+fn prompt_anchor_still_waiting(since: Instant, now: Instant) -> bool {
+    now.duration_since(since) < PROMPT_ANCHOR_WAIT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_and_terminal_hosts_excluded() {
+        for app in [
+            "explorer.exe",
+            "Explorer.EXE",
+            "powershell.exe",
+            "pwsh",
+            "cmd.exe",
+            "conhost.exe",
+            "OpenConsole.exe",
+            "WindowsTerminal.exe",
+            "wt.exe",
+            r"C:\Windows\explorer.exe",
+        ] {
+            assert!(app_excluded_from_voice(Some(app)), "{app}");
+        }
+        for app in ["Notepad.exe", "Code.exe", "chrome.exe", "Weixin.exe", ""] {
+            assert!(!app_excluded_from_voice(Some(app)), "{app}");
+        }
+        assert!(!app_excluded_from_voice(None));
+    }
+
+    #[test]
+    fn prompt_waits_for_caret_anchor_then_falls_back() {
+        let start = Instant::now();
+        // 补发正常约 370 ms 到：这之前浮窗不摆，不先贴鼠标。
+        assert!(prompt_anchor_still_waiting(
+            start,
+            start + Duration::from_millis(370)
+        ));
+        assert!(prompt_anchor_still_waiting(
+            start,
+            start + Duration::from_millis(599)
+        ));
+        // 600 ms 还没到：兜底显示，不能一直没提示。
+        assert!(!prompt_anchor_still_waiting(
+            start,
+            start + Duration::from_millis(600)
+        ));
+        assert!(!prompt_anchor_still_waiting(
+            start,
+            start + Duration::from_secs(5)
+        ));
     }
 }

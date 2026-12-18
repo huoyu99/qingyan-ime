@@ -1,0 +1,218 @@
+//! 语音提示浮窗贴光标：触发时先按旧路报 Server 开录音（键盘退到组句锚点 /
+//! 鼠标处、右键退到按下处，保证录音即时），再请求一个异步只读编辑会话量
+//! 插入点矩形，量到后补发一记 `anchor_only` 的光标矩形，Server 只更新浮窗
+//! 锚点。键盘触发在击键 sink 里请求；右键长按触发在 Server，下发的
+//! `voice_active` 跳变到 DLL 时在 `apply_input_settings` 里请求，统一贴光标。
+//!
+//! 补发带 `anchor_only`：这一段已经结束时 Server 直接丢弃，不会重开录音；
+//! 会话里再查一次语音态，已结束就不发，省一记无用消息。
+
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::UI::TextServices::{
+    ITfContext, ITfEditSession, ITfEditSession_Impl, TF_ES_READ,
+};
+use windows::core::{Error, Result, implement};
+
+use super::anchor::caret_rect;
+use super::surrounding::context_private;
+use crate::com::composition::Shared;
+use crate::com::log::log;
+use crate::com::service::SharedClient;
+
+thread_local! {
+    /// 最近一次私密探针结果：(上下文裸指针, 查完时刻, 结果)。
+    /// 结果 `None` 是查不到输入范围（记事本等），与「查过、不私密」分开记，
+    /// 门控只认新鲜的探针，不拿起组句时的旧私密判定放行右键长按。
+    static PRIVACY_PROBE: Cell<Option<(isize, Instant, Option<bool>)>> =
+        const { Cell::new(None) };
+
+    /// Server 自报的协议版本（`InputSettings.server_protocol`，每拍 SyncMode
+    /// 更新）；老 Server 不带读成 0。锚点补发只在 >= 13 时发，见
+    /// [`request_voice_anchor`]。
+    static SERVER_PROTOCOL: Cell<u32> = const { Cell::new(0) };
+}
+
+/// 记下 Server 自报的协议版本（`apply_input_settings` 每拍调）。
+pub(crate) fn note_server_protocol(version: u32) {
+    SERVER_PROTOCOL.with(|slot| slot.set(version));
+}
+
+/// 这个上下文的私密探针在 `max_age` 内查过：外层 `Some` 是查过，
+/// 内层是（结果, 查完至今时长），结果 `None` 是查不到输入范围。
+/// 没查过 / 太旧 / 换了上下文为 `None`。时长给调用方提前刷新用：
+/// 只在过期后才重查会让上报在真假间按拍抖动（过期那拍报假、
+/// 探针回来下一拍报真、再过期再报假），必须过期前就续查。
+pub(crate) fn privacy_probe_fresh(
+    context: &ITfContext,
+    max_age: Duration,
+) -> Option<(Option<bool>, Duration)> {
+    use windows::core::Interface;
+    PRIVACY_PROBE.with(|slot| match slot.get() {
+        Some((raw, at, result))
+            if raw == context.as_raw() as isize && at.elapsed() <= max_age =>
+        {
+            Some((result, at.elapsed()))
+        }
+        _ => None,
+    })
+}
+
+fn note_privacy_probe(context: &ITfContext, result: Option<bool>) {
+    use windows::core::Interface;
+    PRIVACY_PROBE.with(|slot| {
+        slot.set(Some((
+            context.as_raw() as isize,
+            Instant::now(),
+            result,
+        )))
+    });
+}
+
+/// 把探针查到的私密状态落到共享状态并报 Server（变了才真发，客户端去重）。
+/// 录音中查出私密，Server 收到 `Privacy` 立刻作废这一段、结果丢弃。
+fn apply_privacy(shared: &Shared, engine: &SharedClient, private: bool) {
+    if shared.is_private() == private {
+        return;
+    }
+    shared.set_private(private);
+    log(&format!("privacy probe: private={private}, reporting"));
+    if let Ok(mut guard) = engine.try_borrow_mut()
+        && let Some(client) = guard.as_mut()
+        && let Err(error) = client.set_private(private)
+    {
+        log(&format!("报私密状态失败: {error}"));
+    }
+}
+
+/// 一次性的只读会话：现查输入作用域私密不私密（`IS_PASSWORD` / `IS_PRIVATE`
+/// 等），刷新共享状态并报 Server。门控上报、触发前、录音中 Poll 都靠它
+/// 把陈旧私密判定刷掉；查不到作用域只记探针时刻，不改现有判定。
+#[implement(ITfEditSession)]
+pub(crate) struct PrivacyProbeSession {
+    context: ITfContext,
+    engine: SharedClient,
+    shared: Rc<Shared>,
+}
+
+impl ITfEditSession_Impl for PrivacyProbeSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let private = context_private(&self.context, ec);
+            log(&format!("privacy probe: result={private:?}"));
+            note_privacy_probe(&self.context, private);
+            if let Some(private) = private {
+                apply_privacy(&self.shared, &self.engine, private);
+            }
+        }));
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                log("私密探针会话 panic（已兜住）");
+                Err(Error::from(E_FAIL))
+            }
+        }
+    }
+}
+
+/// 请求一个异步只读会话现查私密。`Ok` 只说明已受理，结果落到探针记录与
+/// 共享状态；受理失败调用方按「没查过」处理（门控不开 / 不触发）。
+pub(crate) fn request_privacy_probe(
+    context: &ITfContext,
+    client_id: u32,
+    engine: SharedClient,
+    shared: Rc<Shared>,
+) -> Result<()> {
+    let session = PrivacyProbeSession {
+        context: context.clone(),
+        engine,
+        shared,
+    };
+    super::update::request(context, client_id, session.into(), TF_ES_READ)
+}
+
+/// 一次性的只读会话：量插入点矩形，补发给 Server 更新语音浮窗锚点。
+#[implement(ITfEditSession)]
+pub(crate) struct VoiceAnchorSession {
+    /// 目标文档上下文。
+    context: ITfContext,
+
+    /// 引擎层：把光标矩形补发给 Server。
+    engine: SharedClient,
+
+    /// 组句状态（私密判定 + 语音态）。
+    shared: Rc<Shared>,
+}
+
+impl ITfEditSession_Impl for VoiceAnchorSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        // 从框架的 C++ 调进来：panic 不能越过 FFI。
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // 触发这一刻现查私密：点进密码 / 无痕框后旧判定还是假，
+            // 查出私密立刻报 Server 作废刚开的录音，锚点也不补发。
+            let private = context_private(&self.context, ec);
+            note_privacy_probe(&self.context, private);
+            if let Some(private) = private {
+                apply_privacy(&self.shared, &self.engine, private);
+            }
+            if !self.shared.voice_active() || self.shared.is_private() {
+                log("voice anchor session: voice ended or private, skipped");
+                return;
+            }
+            let Some(rect) = caret_rect(&self.context, ec) else {
+                log("voice anchor session: caret_rect failed, keeping fallback anchor");
+                return;
+            };
+            log(&format!(
+                "voice anchor session: caret rect=({},{},{},{})",
+                rect.left, rect.top, rect.right, rect.bottom
+            ));
+            match self.engine.try_borrow_mut() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(client) => {
+                        if let Err(error) = client.voice_anchor(rect) {
+                            log(&format!("补发语音浮窗光标锚点失败: {error}"));
+                        }
+                    }
+                    None => log("voice anchor session: not connected, anchor dropped"),
+                },
+                // 引擎正被按键处理借用：这一记锚点丢弃，浮窗留在退路锚点。
+                Err(_) => log("voice anchor session: engine busy, anchor dropped"),
+            }
+        }));
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                log("语音浮窗锚点会话 panic（已兜住）");
+                Err(Error::from(E_FAIL))
+            }
+        }
+    }
+}
+
+/// 请求一个异步只读会话量光标矩形补发锚点。`Ok` 只说明已受理；
+/// 量不到 / 已松开时什么都不发，浮窗留在按下时的退路锚点上。
+pub(crate) fn request_voice_anchor(
+    context: &ITfContext,
+    client_id: u32,
+    engine: SharedClient,
+    shared: Rc<Shared>,
+) -> Result<()> {
+    // 混版拦截：老 Server 不认 anchor_only、忽略未知字段会把补发误读成
+    // 普通按下，一段结束后补发迟到就重开录音。Server 没自报 >= 13
+    // 就不发补发，浮窗留在退路锚点（键盘组句锚点 / 鼠标按下处）。
+    if SERVER_PROTOCOL.with(|slot| slot.get()) < 13 {
+        log("voice anchor: server protocol < 13, anchor supplement suppressed");
+        return Ok(());
+    }
+    let session = VoiceAnchorSession {
+        context: context.clone(),
+        engine,
+        shared,
+    };
+    super::update::request(context, client_id, session.into(), TF_ES_READ)
+}

@@ -7,11 +7,28 @@
 //! `Final` 交回上屏，`Error` 记状态不交文本。
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use qingjian_core::{NoTranscriber, Transcriber, TranscriptEvent};
 use qingjian_platform::protocol::SessionId;
 
 use super::recorder::{RecordEvent, Recorder, SAMPLE_RATE, default_recorder};
+
+/// 一段录音最长多久：触发松开事件丢了（钩子被系统移除、键抬起没送到）时
+/// 到点自动收尾，免得麦克风一直开着、状态机永远停在录音中。
+const MAX_RECORDING: Duration = Duration::from_secs(90);
+
+/// 松开后等最终结果最长多久（下限）：识别方挂死 / 事件丢了时到点作废这一段，
+/// 免得浮窗永远停在「识别中…」、后续触发全被忽略。实际超时按录音时长缩放，
+/// 见 [`finish_timeout_for`]：长录音整段解码本来就久，固定 20 秒会把
+/// 90 秒录音的正常 Final 当超时作废。
+const FINISH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 这一段的收尾超时：`max(20 秒, 录音时长 × 0.5)`。90 秒上限录音给 45 秒，
+/// 短句仍是 20 秒下限，不让挂死的识别方把浮窗多挂。
+fn finish_timeout_for(recording: Duration) -> Duration {
+    FINISH_TIMEOUT.max(recording / 2)
+}
 
 /// 一段语音的阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,11 +66,23 @@ pub struct VoiceSession {
     finish_sent: bool,
     /// 最近一次 `Partial` 文本（提示浮窗说话中实时显示）。
     partial: String,
-    /// 录音中先到的最终事件（识别方提前收尾）：先存着，松开后才交付，
+    /// 这一段收到过采样块（静音判定前提；单测假录音不发采样时不判）。
+    heard_samples: bool,
+    /// 这一段出现过有声块（RMS 过阈值）：全程无声时识别方给的
+    /// 「./我/the」是静音幻听，Partial 不显示、Final 不上屏。
+    heard_voice: bool,
+    /// 录音中先到的 `Final`（识别方提前收尾）：先存着，松开后才交付，
     /// 免得用户还按着触发键文本就上屏、松开那记又无处安放。
+    /// `Error` 不暂存：录音中一到就立即交付停录音（见 [`Self::advance`]），
+    /// 免得麦克风对着已失败的一段继续开、用户还以为在录。
     pending_terminal: Option<TranscriptEvent>,
     /// 最近一次给用户看的状态（模型缺失、录音失败等）；设置页 / 状态浮窗下一批读它。
     status: Option<String>,
+    /// 当前阶段开始的时刻（录音上限 / 收尾超时判定）；不在语音中为 `None`。
+    phase_since: Option<Instant>,
+    /// 这一段的收尾超时，进 `Finishing` 时按录音时长算好（见
+    /// [`finish_timeout_for`]）；不在收尾阶段为下限值，无意义。
+    finish_timeout: Duration,
 }
 
 impl Default for VoiceSession {
@@ -72,8 +101,12 @@ impl VoiceSession {
             recorder_stopped: false,
             finish_sent: false,
             partial: String::new(),
+            heard_samples: false,
+            heard_voice: false,
             pending_terminal: None,
             status: None,
+            phase_since: None,
+            finish_timeout: FINISH_TIMEOUT,
         }
     }
 
@@ -95,6 +128,20 @@ impl VoiceSession {
             Phase::Recording { session: owner } | Phase::Finishing { session: owner }
                 if owner == session
         )
+    }
+
+    /// 这个会话已松开、正在等最终结果（Finishing）：Router 据此
+    /// 记住再按下仍按住的触发，交付后立即开新段。
+    pub fn is_finishing_for(&self, session: SessionId) -> bool {
+        self.phase == Phase::Finishing { session }
+    }
+
+    /// 正在语音中的会话；不在语音中为 `None`。
+    pub fn active_session(&self) -> Option<SessionId> {
+        match self.phase {
+            Phase::Idle => None,
+            Phase::Recording { session } | Phase::Finishing { session } => Some(session),
+        }
     }
 
     /// 任一会话正在语音中（工人循环据此加密 `tick`，采样与结果别等太久）。
@@ -138,7 +185,10 @@ impl VoiceSession {
         if !self.transcriber.available() {
             return false;
         }
-        let (sender, receiver) = mpsc::channel();
+        // 采样通道有界：录音线程 5 ms 一块，256 块约 1.3 秒缓冲；
+        // 状态机一拍没推进（解码忙）时录音侧丢块计数，不无界积压
+        // 把内存与收尾延迟拖爆。
+        let (sender, receiver) = mpsc::sync_channel(256);
         if let Err(error) = self.recorder.start(sender) {
             self.set_status(error);
             return false;
@@ -147,9 +197,13 @@ impl VoiceSession {
         self.recorder_stopped = false;
         self.finish_sent = false;
         self.partial.clear();
+        self.heard_samples = false;
+        self.heard_voice = false;
         self.status = None;
         self.transcriber.start(SAMPLE_RATE);
         self.phase = Phase::Recording { session };
+        self.phase_since = Some(Instant::now());
+        self.finish_timeout = FINISH_TIMEOUT;
         tracing::debug!(?session, "语音开始");
         true
     }
@@ -161,7 +215,14 @@ impl VoiceSession {
             return;
         }
         self.recorder.stop();
+        // 收尾超时按这一段实际录了多久算，赶在 phase_since 被覆盖前。
+        self.finish_timeout = finish_timeout_for(
+            self.phase_since
+                .map(|since| since.elapsed())
+                .unwrap_or_default(),
+        );
         self.phase = Phase::Finishing { session };
+        self.phase_since = Some(Instant::now());
         tracing::debug!(?session, "语音松开，等最终结果");
     }
 
@@ -189,6 +250,22 @@ impl VoiceSession {
             Phase::Idle => return None,
             Phase::Recording { session } | Phase::Finishing { session } => session,
         };
+        // 录音超时自动收尾：松开事件丢了也不能让麦克风一直开着。
+        if matches!(self.phase, Phase::Recording { .. })
+            && self
+                .phase_since
+                .is_some_and(|since| since.elapsed() >= MAX_RECORDING)
+        {
+            tracing::warn!(?session, "语音录音超过上限，自动收尾");
+            self.recorder.stop();
+            self.finish_timeout = finish_timeout_for(
+                self.phase_since
+                    .map(|since| since.elapsed())
+                    .unwrap_or_default(),
+            );
+            self.phase = Phase::Finishing { session };
+            self.phase_since = Some(Instant::now());
+        }
         self.drain_recorder(session);
         if self.phase == Phase::Idle {
             // 录音出错已在 drain 里收尾
@@ -211,19 +288,49 @@ impl VoiceSession {
         while let Some(event) = self.transcriber.poll() {
             match event {
                 TranscriptEvent::Partial(text) => {
+                    // 静音幻听 / 纯标点不进浮窗：长按不说话时识别方
+                    // 会自己冒出「./我/the」，显示出来像在乱识别。
+                    if self.silent_hallucination(&text) {
+                        continue;
+                    }
+                    let text = strip_trailing_period(&text).to_owned();
+                    // 空 Partial 不覆盖已有文字：识别方会间歇报空，
+                    // 浮窗在「请开始说话」与已识别文字间闪烁像消失了一样。
+                    if text.is_empty() && !self.partial.is_empty() {
+                        continue;
+                    }
                     if text != self.partial {
                         tracing::debug!(chars = text.chars().count(), "语音 Partial");
                         self.partial = text;
                     }
                 }
+                // Final 录音中先到仍暂存、松开后交付；Error 录音中一到就
+                // 立即交付：finish_with 停录音收尾，免得已失败的一段还
+                // 开着麦克风、浮窗停在「请开始说话」误导用户继续说。
+                terminal @ TranscriptEvent::Final(_)
+                    if matches!(self.phase, Phase::Recording { .. }) =>
+                {
+                    self.pending_terminal = Some(terminal);
+                    break;
+                }
                 terminal @ (TranscriptEvent::Final(_) | TranscriptEvent::Error(_)) => {
-                    if matches!(self.phase, Phase::Recording { .. }) {
-                        self.pending_terminal = Some(terminal);
-                        break;
-                    }
                     return Some(self.finish_with(session, terminal));
                 }
             }
+        }
+        // 收尾超时作废（先取识别事件，已到的 Final 别因刚过线被丢）：识别方不给最终事件也不能把这一段挂死。
+        if matches!(self.phase, Phase::Finishing { .. })
+            && self
+                .phase_since
+                .is_some_and(|since| since.elapsed() >= self.finish_timeout)
+        {
+            // 录音尾巴可能还没交完（recorder_stopped 为假）就超时：
+            // 停录音再作废，免得麦克风在作废后还开着。
+            self.recorder.stop();
+            self.transcriber.cancel();
+            self.set_status("语音识别超时，这一段作废".to_owned());
+            self.reset();
+            return Some(VoiceOutcome::Failed { session });
         }
         None
     }
@@ -233,10 +340,21 @@ impl VoiceSession {
         let Some(receiver) = &self.record_events else {
             return;
         };
+        // 一拍最多喂 512 块（约 2.5 秒音频）：通道积压再多也不
+        // 把 Router 一拍拖成长尾，剩下的下一拍继续。
+        let mut fed = 0usize;
         loop {
+            fed += 1;
+            if fed > 512 {
+                return;
+            }
             match receiver.try_recv() {
                 Ok(RecordEvent::Samples(samples)) => {
                     if !samples.is_empty() {
+                        self.heard_samples = true;
+                        if !self.heard_voice && chunk_has_voice(&samples) {
+                            self.heard_voice = true;
+                        }
                         self.transcriber.feed(&samples);
                     }
                 }
@@ -264,10 +382,21 @@ impl VoiceSession {
     /// 最终事件收尾这一段：停录音、清状态，交回结果。
     fn finish_with(&mut self, session: SessionId, event: TranscriptEvent) -> VoiceOutcome {
         self.recorder.stop();
+        // 补 cancel：识别方那一段彻底收尾，迟到的 Partial / Final
+        // 不再冒出来串到下一段，worker 缓冲也立刻释放。
+        self.transcriber.cancel();
         match event {
+            TranscriptEvent::Final(text) if self.silent_hallucination(&text) => {
+                self.set_status("没听到声音".to_owned());
+                self.reset();
+                VoiceOutcome::Failed { session }
+            }
             TranscriptEvent::Final(text) => {
                 self.reset();
-                VoiceOutcome::Final { session, text }
+                VoiceOutcome::Final {
+                    session,
+                    text: strip_trailing_period(&text).to_owned(),
+                }
             }
             TranscriptEvent::Error(message) => {
                 self.set_status(message);
@@ -280,18 +409,49 @@ impl VoiceSession {
 
     fn reset(&mut self) {
         self.phase = Phase::Idle;
+        self.phase_since = None;
+        self.finish_timeout = FINISH_TIMEOUT;
         self.record_events = None;
         self.recorder_stopped = false;
         self.finish_sent = false;
         self.partial.clear();
+        self.heard_samples = false;
+        self.heard_voice = false;
         self.pending_terminal = None;
     }
+}
+
+impl VoiceSession {
+    /// 这段文本是不是静音幻听：纯标点 / 空白一律算；全程收到采样
+    /// 却没有一记有声块时，任何文本都算（真说话 RMS 必过阈值）。
+    fn silent_hallucination(&self, text: &str) -> bool {
+        !text.chars().any(|c| c.is_alphanumeric())
+            || (self.heard_samples && !self.heard_voice)
+    }
+}
+
+/// 一块采样（约 5 ms）算不算有声：RMS 过 0.01（约 -40 dBFS）。
+/// 正常说话远高于此，静音 / 底噪低于此。
+fn chunk_has_voice(samples: &[i16]) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
+    let mean_square =
+        samples.iter().map(|s| { let v = f64::from(*s) / 32768.0; v * v }).sum::<f64>() / samples.len() as f64;
+    mean_square > 0.0001
+}
+
+/// 语音文本去掉结尾一个句号「。」（识别方爱给整句加句号，上屏不要）：
+/// 只动语音文本本身的最后一个字符，中间标点不管；组句前缀在 Router 那边
+/// 另行拼接，不经过这里，前缀的句号不会被误删。Partial 显示与 Final 上屏共用。
+fn strip_trailing_period(text: &str) -> &str {
+    text.strip_suffix('。').unwrap_or(text)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
-    use std::sync::mpsc::Sender;
+    use std::sync::mpsc::SyncSender;
 
     use super::*;
 
@@ -302,7 +462,7 @@ mod tests {
         started: usize,
         fed_samples: usize,
         finished: usize,
-        cancelled: usize,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         events: VecDeque<TranscriptEvent>,
     }
 
@@ -325,7 +485,8 @@ mod tests {
         }
 
         fn cancel(&mut self) {
-            self.cancelled += 1;
+            self.cancelled
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.events.clear();
         }
 
@@ -334,15 +495,17 @@ mod tests {
         }
     }
 
-    /// 假录音：`start` 记下通道，测试往里塞采样；`stop` 发 Stopped。
+    /// 假录音：`start` 记下通道，测试往里塞采样；`stop` 发 Stopped 并计数
+    /// （计数走共享原子，装进 `VoiceSession` 后测试还能查停没停）。
     #[derive(Default)]
     struct FakeRecorder {
-        sender: Option<Sender<RecordEvent>>,
+        sender: Option<SyncSender<RecordEvent>>,
         fail_start: Option<String>,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Recorder for FakeRecorder {
-        fn start(&mut self, events: Sender<RecordEvent>) -> Result<(), String> {
+        fn start(&mut self, events: SyncSender<RecordEvent>) -> Result<(), String> {
             if let Some(error) = &self.fail_start {
                 return Err(error.clone());
             }
@@ -351,6 +514,8 @@ mod tests {
         }
 
         fn stop(&mut self) {
+            self.stopped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(sender) = self.sender.take() {
                 let _ = sender.send(RecordEvent::Stopped);
             }
@@ -494,6 +659,108 @@ mod tests {
     }
 
     #[test]
+    fn empty_partial_does_not_blank_the_prompt() {
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![
+                TranscriptEvent::Partial("Yeah".to_owned()),
+                TranscriptEvent::Partial(String::new()),
+            ]),
+            FakeRecorder::default(),
+        );
+        assert!(voice.key_down(session));
+        assert_eq!(voice.advance(), None);
+        assert_eq!(voice.prompt_text().as_deref(), Some("🎙 Yeah"));
+        voice.cancel();
+    }
+
+    #[test]
+    fn final_text_drops_one_trailing_period() {
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Final("你好呀。".to_owned())]),
+            FakeRecorder::default(),
+        );
+        assert!(voice.key_down(session));
+        voice.key_up(session);
+        assert_eq!(
+            voice.advance(),
+            Some(VoiceOutcome::Final {
+                session,
+                text: "你好呀".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn partial_prompt_drops_trailing_period_too() {
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Partial("你好呀。".to_owned())]),
+            FakeRecorder::default(),
+        );
+        assert!(voice.key_down(session));
+        assert_eq!(voice.advance(), None);
+        assert_eq!(voice.prompt_text().as_deref(), Some("🎙 你好呀"));
+        voice.cancel();
+    }
+
+    #[test]
+    fn strip_trailing_period_only_touches_the_last_one() {
+        assert_eq!(strip_trailing_period("你好呀。"), "你好呀");
+        assert_eq!(strip_trailing_period("你好呀。。"), "你好呀。");
+        assert_eq!(strip_trailing_period("先吃饭。再走"), "先吃饭。再走");
+        assert_eq!(strip_trailing_period("你好呀"), "你好呀");
+        assert_eq!(strip_trailing_period("。"), "");
+        assert_eq!(strip_trailing_period(""), "");
+    }
+
+    #[test]
+    fn recording_past_the_cap_finishes_by_itself() {
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Final("说完了".to_owned())]),
+            FakeRecorder::default(),
+        );
+        assert!(voice.key_down(session));
+        // 松开事件丢了：把阶段时刻拨到上限之前，下一拍自动收尾交付。
+        let Some(past) = Instant::now().checked_sub(MAX_RECORDING + Duration::from_secs(1)) else {
+            return; // 机器刚开机不久，单调时钟还拨不回去
+        };
+        voice.phase_since = Some(past);
+        assert_eq!(
+            voice.advance(),
+            Some(VoiceOutcome::Final {
+                session,
+                text: "说完了".to_owned(),
+            })
+        );
+        assert!(!voice.is_active());
+    }
+
+    #[test]
+    fn finishing_past_the_timeout_fails_instead_of_hanging() {
+        let (mut voice, session) =
+            session_with(available_transcriber(vec![]), FakeRecorder::default());
+        assert!(voice.key_down(session));
+        voice.key_up(session);
+        let Some(past) = Instant::now().checked_sub(FINISH_TIMEOUT + Duration::from_secs(1)) else {
+            return;
+        };
+        voice.phase_since = Some(past);
+        assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
+        assert!(!voice.is_active());
+        assert!(voice.status().is_some_and(|s| s.contains("超时")));
+        // 作废后能重新开始，不被挂死的一段堵住
+        assert!(voice.key_down(session));
+        voice.cancel();
+    }
+
+    #[test]
+    #[test]
+    fn silence_hallucination_filtered() {
+        assert!(!chunk_has_voice(&[0; 80]));
+        assert!(!chunk_has_voice(&[32; 80]));
+        assert!(chunk_has_voice(&[1638; 80]));
+    }
+
+    #[test]
     fn prompt_text_finishing_without_partial_shows_recognizing() {
         let (mut voice, session) =
             session_with(available_transcriber(vec![]), FakeRecorder::default());
@@ -502,5 +769,84 @@ mod tests {
         assert_eq!(voice.prompt_text().as_deref(), Some("识别中…"));
         voice.cancel();
         assert_eq!(voice.prompt_text(), None);
+    }
+
+    #[test]
+    fn error_during_recording_fails_immediately_and_stops_recorder() {
+        let recorder = FakeRecorder::default();
+        let stopped = recorder.stopped.clone();
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Error("模型挂了".to_owned())]),
+            recorder,
+        );
+        assert!(voice.key_down(session));
+        // 还按着触发键没松开，Error 一到就交付失败并停录音，不暂存等松开。
+        assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
+        assert!(!voice.is_active());
+        assert_eq!(voice.status(), Some("模型挂了"));
+        assert!(stopped.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    }
+
+    #[test]
+    fn finish_with_cancels_transcriber() {
+        let transcriber = available_transcriber(vec![TranscriptEvent::Final("好".to_owned())]);
+        let cancelled = transcriber.cancelled.clone();
+        let (mut voice, session) = session_with(transcriber, FakeRecorder::default());
+        assert!(voice.key_down(session));
+        voice.key_up(session);
+        assert_eq!(
+            voice.advance(),
+            Some(VoiceOutcome::Final {
+                session,
+                text: "好".to_owned(),
+            })
+        );
+        assert!(
+            cancelled.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+            "Final 收尾必须 cancel 识别方，迟到事件不串段"
+        );
+    }
+
+    #[test]
+    fn finish_timeout_scales_with_recording_length() {
+        assert_eq!(
+            finish_timeout_for(Duration::from_secs(10)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            finish_timeout_for(Duration::from_secs(60)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            finish_timeout_for(Duration::from_secs(90)),
+            Duration::from_secs(45)
+        );
+    }
+
+    #[test]
+    fn long_recording_gets_longer_finish_timeout() {
+        let (mut voice, session) =
+            session_with(available_transcriber(vec![]), FakeRecorder::default());
+        assert!(voice.key_down(session));
+        // 假装录了 60 秒再松开：收尾超时应是 30 秒，不是固定 20 秒。
+        let Some(recorded_since) = Instant::now().checked_sub(Duration::from_secs(60)) else {
+            return;
+        };
+        voice.phase_since = Some(recorded_since);
+        voice.key_up(session);
+        // 松开后 21 秒还没结果：旧固定超时会作废，缩放后仍在等。
+        let Some(finishing_since) = Instant::now().checked_sub(Duration::from_secs(21)) else {
+            return;
+        };
+        voice.phase_since = Some(finishing_since);
+        assert_eq!(voice.advance(), None);
+        assert!(voice.is_active());
+        // 过了缩放后的 30 秒仍没结果：作废收尾。
+        let Some(finishing_since) = Instant::now().checked_sub(Duration::from_secs(31)) else {
+            return;
+        };
+        voice.phase_since = Some(finishing_since);
+        assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
+        assert!(!voice.is_active());
     }
 }

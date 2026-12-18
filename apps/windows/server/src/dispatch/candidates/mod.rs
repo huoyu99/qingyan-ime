@@ -69,7 +69,12 @@ impl Router {
         self.last_shown = None;
         // 窗口被别处收了（如 HideCandidates）：浮窗记录一并清，
         // 还在语音中的话下一拍 refresh 会重摆。
+        if self.voice_prompt_shown.is_some() {
+            tracing::debug!("候选窗被别处收起，语音浮窗记录一并清，下一拍重摆");
+        }
         self.voice_prompt_shown = None;
+        self.voice_prompt_shown_rect = None;
+        self.voice_prompt_shown_at = None;
         self.candidates.hide();
         self.hide_panel_window();
     }

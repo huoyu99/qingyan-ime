@@ -25,7 +25,7 @@ use qingjian_platform::protocol::Frame;
 
 use self::context::PollContext;
 use super::composition::{Shared, preedit_string};
-use super::edit::request_update;
+use super::edit::{request_update, request_voice_anchor};
 use super::log::log;
 use super::service::SharedClient;
 use super::window_class::WindowClass;
@@ -133,6 +133,12 @@ fn poll_once(context: &PollContext) {
         }
         return;
     }
+    // 录音中每 320 ms 现查一次当前焦点私密不私密：途中点进密码 /
+    // 无痕框，探针报 Privacy 让 Server 作废这一段（Poll 期不发
+    // SyncMode，没这条私密判定会一直停在触发前那一刻）。
+    if context.shared.voice_active() && tick.is_multiple_of(MODE_SYNC_EVERY) {
+        super::service::probe_current_privacy();
+    }
     let Ok(mut guard) = context.engine.try_borrow_mut() else {
         return;
     };
@@ -141,13 +147,19 @@ fn poll_once(context: &PollContext) {
     };
     match client.poll() {
         Ok((frame, Some(commit), voice_active)) => {
+            // commit 到达前本地还在语音中：这份文本按语音文本复核
+            // （私密 / 焦点对不上就丢）；候选点击文本不按私密丢，
+            // 无痕框里组句选词是正常输入。
+            let was_voice = context.shared.voice_active();
+            note_voice_active(context, voice_active);
             if !voice_active {
                 context.shared.set_voice_active(false);
             }
             drop(guard);
-            commit_clicked(context, &frame, commit);
+            commit_clicked(context, &frame, commit, was_voice);
         }
         Ok((frame, None, voice_active)) => {
+            note_voice_active(context, voice_active);
             if !voice_active {
                 // 这一段语音结束了（出错 / 没听清）：停下为它开的轮询。
                 context.shared.set_voice_active(false);
@@ -211,7 +223,14 @@ fn follow_panel_preedit(context: &PollContext, frame: &Frame) {
 }
 
 /// 鼠标点候选窗口上屏：与按键结果一样经异步编辑会话写进文档，剩下的拼音接着组句。
-fn commit_clicked(context: &PollContext, frame: &Frame, commit: String) {
+fn commit_clicked(context: &PollContext, frame: &Frame, commit: String, was_voice: bool) {
+    // 上屏前复核：前台不在本进程、焦点文档已换（last_context 是旧
+    // 字段残留）、语音文本落点已私密 / 禁键盘——任一不符整份丢弃，
+    // 绝不把 Final 落进旧字段或密码框。
+    if !in_foreground(context) {
+        log("clicked commit dropped: process not in foreground");
+        return;
+    }
     let Some(document) = context.shared.last_context() else {
         log(&format!(
             "clicked commit has no context, dropped {} chars",
@@ -219,6 +238,16 @@ fn commit_clicked(context: &PollContext, frame: &Frame, commit: String) {
         ));
         return;
     };
+    if !super::service::context_is_focused(&document) {
+        log("clicked commit dropped: context is not the focused document");
+        return;
+    }
+    if was_voice
+        && (context.shared.is_private() || crate::com::context::keyboard_disabled(&document))
+    {
+        log("voice commit dropped: target became private");
+        return;
+    }
     // 「只在候选窗口」模式应用里不放行内拼音，与按键路径一致
     let preedit = if frame.preedit_mode.inline() {
         preedit_string(frame)
@@ -286,7 +315,7 @@ fn sync_mode(context: &PollContext) {
         super::service::on_reconnect_tick();
         return;
     };
-    let reply = match client.sync_mode() {
+    let reply = match client.sync_mode(super::service::editable_focus()) {
         Ok(reply) => reply,
         Err(error) => {
             log(&format!("同步中英模式失败，断开，下一键重连: {error}"));
@@ -300,5 +329,27 @@ fn sync_mode(context: &PollContext) {
     super::service::on_indicator_state(reply.indicator);
     if let Some(english) = reply.english {
         super::service::on_mode_sync(english, reply.vietnamese);
+    }
+}
+
+/// Server 说本会话进语音而本地还不知道（右键长按等非键盘触发，组句中 poll 不发
+/// SyncMode、apply_input_settings 的跳变走不到）：置位并量光标补发浮窗锚点。
+fn note_voice_active(context: &PollContext, voice_active: bool) {
+    if !voice_active || context.shared.voice_active() {
+        return;
+    }
+    log("voice active learned via poll: requesting caret anchor");
+    context.shared.set_voice_active(true);
+    if let Some(document) = context.shared.last_context()
+        && let Err(error) = request_voice_anchor(
+            &document,
+            context.client_id,
+            context.engine.clone(),
+            context.shared.clone(),
+        )
+    {
+        log(&format!(
+            "requesting the voice anchor session failed: {error}"
+        ));
     }
 }

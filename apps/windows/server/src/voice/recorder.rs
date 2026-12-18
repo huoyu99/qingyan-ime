@@ -2,7 +2,7 @@
 //! （[`super::wasapi_recorder`]），其余平台是空实现（触发时报「这个平台还没接录音」）。
 //! 采样转换（声道混合、重采样、f32 → i16）是纯函数，在这里测，不用真麦克风。
 
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 
 /// 识别要的采样率：SenseVoice 与云端都是 16 kHz 单声道。
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -24,7 +24,9 @@ pub enum RecordEvent {
 /// 尾巴上的采样仍会交回来，最后一条是 [`RecordEvent::Stopped`]。
 pub trait Recorder: Send {
     /// 开始录音。开不起来（没设备等）返回给用户看的一句话。
-    fn start(&mut self, events: Sender<RecordEvent>) -> Result<(), String>;
+    /// 通道有界（状态机 `sync_channel`）：采样块满时丢块计数，
+    /// `Stopped` / `Error` 必须送达（限时重试）。
+    fn start(&mut self, events: SyncSender<RecordEvent>) -> Result<(), String>;
 
     /// 停下录音；没在录时是空转。
     fn stop(&mut self);
@@ -49,7 +51,7 @@ struct NullRecorder;
 
 #[cfg(not(windows))]
 impl Recorder for NullRecorder {
-    fn start(&mut self, _events: Sender<RecordEvent>) -> Result<(), String> {
+    fn start(&mut self, _events: SyncSender<RecordEvent>) -> Result<(), String> {
         Err("这个平台还没接录音".to_owned())
     }
 

@@ -6,6 +6,7 @@
 //! 官方模拟流式示例同理，只是它另用 Silero VAD 切段；本 crate 不引第二个模型，
 //! 长句靠整段重解码，超过 [`MAX_PARTIAL_SECONDS`] 就只等最终结果，免得 CPU 被吃满）。
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,12 @@ use crate::error::OfflineVoiceError;
 const MAX_SECONDS: usize = 90;
 
 /// 缓冲超过这个时长就不再出中间结果，只在 `Finish` 时整段解码一次。
-const MAX_PARTIAL_SECONDS: usize = 30;
+const MAX_PARTIAL_SECONDS: usize = 15;
+
+/// Partial 解码占空比上限：一次解码耗时多久，下一次至少隔三倍，
+/// 长录音时解码本身数秒，固定 300ms 间隔会让 worker 永远在重解码、
+/// Audio/Finish 命令排队，Server 假死（真机长按 10 秒 CPU 爆、杀不掉）。
+const PARTIAL_COOLDOWN_FACTOR: u32 = 3;
 
 /// 线程醒来查中间结果与空闲释放的间隔。
 const TICK: Duration = Duration::from_millis(50);
@@ -57,7 +63,8 @@ struct Session {
     sample_rate: u32,
     /// 已收音频，f32 单声道（喂进来时从 i16 转好）。
     samples: Vec<f32>,
-    last_partial_at: Instant,
+    /// 下一次允许 Partial 解码的时刻（解码结束 + 冷却）。
+    next_partial_at: Instant,
     last_partial_len: usize,
     last_partial_text: String,
 }
@@ -66,9 +73,16 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
     let mut recognizer: Option<OfflineRecognizer> = None;
     let mut session: Option<Session> = None;
     let mut last_used = Instant::now();
+    // Partial 解码前排空通道时暂存的命令（见下方）：排空只为提前发现
+    // Finish / Cancel，命令本身一条不能丢，下一圈起按原序逐条处理。
+    let mut pending: VecDeque<Command> = VecDeque::new();
 
     loop {
-        match commands.recv_timeout(TICK) {
+        let command = match pending.pop_front() {
+            Some(command) => Ok(command),
+            None => commands.recv_timeout(TICK),
+        };
+        match command {
             Ok(Command::Start {
                 session: id,
                 sample_rate,
@@ -81,7 +95,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                             id,
                             sample_rate,
                             samples: Vec::new(),
-                            last_partial_at: Instant::now(),
+                            next_partial_at: Instant::now(),
                             last_partial_len: 0,
                             last_partial_text: String::new(),
                         });
@@ -110,7 +124,8 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             Ok(Command::Finish { session: id }) => {
                 if session.as_ref().is_some_and(|s| s.id == id) {
                     let current = session.take().expect("刚确认过当前段存在");
-                    last_used = Instant::now();
+                    let buffer_secs = current.samples.len() / current.sample_rate.max(1) as usize;
+                    let decode_started = Instant::now();
                     let event = match recognizer.as_ref() {
                         Some(recognizer) => decode_final(recognizer, &current),
                         // Start 时加载成功才会建 session，走到这里识别器必在；
@@ -119,6 +134,14 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                             TranscriptEvent::Error(OfflineVoiceError::ModelLoadFailed.describe())
                         }
                     };
+                    // 空闲释放从解码结束起算：解码本身可能数秒，解码前赋值
+                    // 会把这段时间算进空闲，刚解完就可能被释放、白等冷加载。
+                    last_used = Instant::now();
+                    tracing::info!(
+                        buffer_secs,
+                        decode_ms = decode_started.elapsed().as_millis() as u64,
+                        "语音 Final 解码完成"
+                    );
                     let _ = events.send(SessionEvent { session: id, event });
                 }
             }
@@ -150,22 +173,58 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             let grew = current.samples.len() > current.last_partial_len;
             let long_enough = current.samples.len() >= rate / 2;
             let not_too_long = current.samples.len() <= MAX_PARTIAL_SECONDS * rate;
-            if grew
-                && long_enough
-                && not_too_long
-                && current.last_partial_at.elapsed() >= config.partial_interval
-            {
-                current.last_partial_at = Instant::now();
-                current.last_partial_len = current.samples.len();
-                if let Some(text) = decode(recognizer, current.sample_rate, &current.samples)
-                    && !text.is_empty()
-                    && text != current.last_partial_text
-                {
-                    current.last_partial_text = text.clone();
-                    let _ = events.send(SessionEvent {
-                        session: current.id,
-                        event: TranscriptEvent::Partial(text),
-                    });
+            // 间隔随缓冲变长放大：5 秒内用配置间隔，之后每 5 秒翻倍，
+            // 整段重解码成本随长度线性涨，固定间隔是 O(n²)。
+            let buffer_secs = current.samples.len() / rate;
+            let interval = config.partial_interval * (1 + (buffer_secs / 5) as u32);
+            if grew && long_enough && not_too_long && Instant::now() >= current.next_partial_at {
+                // 解码前先排空命令通道：Finish / Cancel 已经在排队时这次
+                // Partial 纯属浪费（解码数秒还挡住收尾），跳过、直接处理队列。
+                // 排到的命令进暂存队列按原序处理，一条不丢；队列里已有本段
+                // 的 Finish / Cancel 时（处理排队 Audio 的间隙）同样跳过。
+                // 排空有上限：命令通道本身有界（256），这里再兜一层，
+                // 暂存队列不随积压无界膨胀；剩下的留在通道里下圈处理。
+                while pending.len() < 512 {
+                    match commands.try_recv() {
+                        Ok(command) => pending.push_back(command),
+                        Err(_) => break,
+                    }
+                }
+                let terminal_queued = pending.iter().any(|command| {
+                    matches!(
+                        command,
+                        Command::Finish { session: id } | Command::Cancel { session: id }
+                            if *id == current.id
+                    )
+                });
+                // 跳过时不更新 last_partial_len / next_partial_at：这一段
+                // 马上收尾或作废，Partial 状态没有下一次了。
+                if !terminal_queued {
+                    current.last_partial_len = current.samples.len();
+                    let decode_started = Instant::now();
+                    let decoded = decode(recognizer, current.sample_rate, &current.samples);
+                    let decode_elapsed = decode_started.elapsed();
+                    // 关键：间隔从解码结束起算。旧代码解码前赋值，解码阻塞数秒后
+                    // 队列里每条 Audio 命令都会立刻再触发一次全量重解码级联。
+                    current.next_partial_at =
+                        Instant::now() + interval.max(decode_elapsed * PARTIAL_COOLDOWN_FACTOR);
+                    if decode_elapsed >= Duration::from_secs(1) {
+                        tracing::warn!(
+                            buffer_secs,
+                            decode_ms = decode_elapsed.as_millis() as u64,
+                            "语音 Partial 解码慢，已拉长下次间隔"
+                        );
+                    }
+                    if let Some(text) = decoded
+                        && !text.is_empty()
+                        && text != current.last_partial_text
+                    {
+                        current.last_partial_text = text.clone();
+                        let _ = events.send(SessionEvent {
+                            session: current.id,
+                            event: TranscriptEvent::Partial(text),
+                        });
+                    }
                 }
             }
         }

@@ -9,6 +9,15 @@ use super::{Router, RouterConfig};
 
 impl Router {
     pub(super) fn activate_mode(&mut self, session: SessionId) {
+        // 语音进行中非语音会话不抢占模式会话：门控目标与 Final
+        // 落点都认 mode_session，抢走会把这一段的文本送错会话。
+        if self
+            .voice
+            .active_session()
+            .is_some_and(|owner| owner != session)
+        {
+            return;
+        }
         self.mode_session = Some(session);
         let previous = self.english;
         let previous_vietnamese = self.vietnamese_mode;

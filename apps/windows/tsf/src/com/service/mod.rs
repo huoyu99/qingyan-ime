@@ -27,7 +27,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{ComObject, implement};
 
-use qingjian_platform::KeyCombo;
+use qingjian_platform::{KeyCombo, VoiceHotkey};
 use qingjian_platform::protocol::{IndicatorState, InputSettings};
 
 use super::composition::Shared;
@@ -146,6 +146,10 @@ pub struct TextService {
     /// 语音触发键正按着（按下已报 Server、还没松开）：自动重复不重报，
     /// 抬起主键或任一修饰键时报松开并吃掉那记抬起。
     voice_key_down: Cell<bool>,
+
+    /// 按下那一刻的语音触发键快照：松开判定只认它。录音中配置热加载
+    /// 改了触发键，拿新键判松开会认不出旧键的抬起、录音收不了尾。
+    voice_hotkey_snapshot: Cell<Option<VoiceHotkey>>,
 }
 
 thread_local! {
@@ -206,6 +210,24 @@ pub(super) fn on_theme_tick() {
     with_active(|service| service.mode_state.follow_taskbar_theme());
 }
 
+/// 轮询同步模式时顺带报的可编辑焦点（见 [`super::poll`]）：
+/// 没激活的线程报假，右键长按门控不开。
+/// 这个上下文还属不属于当前焦点文档（轮询上屏前复核，见 [`super::poll`]）。
+pub(crate) fn context_is_focused(context: &windows::Win32::UI::TextServices::ITfContext) -> bool {
+    let service = ACTIVE.with(|active| active.borrow().clone());
+    service.is_some_and(|service| service.context_is_focused(context))
+}
+
+/// 录音中现查当前焦点私密不私密（见 [`super::poll`]）。
+pub(crate) fn probe_current_privacy() {
+    with_active(TextService_Impl::probe_current_privacy);
+}
+
+pub(super) fn editable_focus() -> bool {
+    let service = ACTIVE.with(|active| active.borrow().clone());
+    service.is_some_and(|service| service.editable_focus())
+}
+
 /// 轮询取到了 Server 的全局模式（见 [`super::poll`]）；与当前相同就不动。
 pub(super) fn on_mode_sync(english: bool, vietnamese: Option<bool>) {
     with_active(|service| service.adopt_mode(english, vietnamese));
@@ -262,6 +284,7 @@ impl TextService {
             pending_preflight: RefCell::new(None),
             last_passthrough_key: Cell::new(None),
             voice_key_down: Cell::new(false),
+            voice_hotkey_snapshot: Cell::new(None),
         }
     }
 }

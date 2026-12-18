@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use windows::Win32::UI::TextServices::{ITfKeystrokeMgr, ITfLangBarItemMgr};
+use windows::Win32::UI::TextServices::{ITfContext, ITfKeystrokeMgr, ITfLangBarItemMgr};
 use windows::core::Interface;
 
 use qingjian_platform::SwitchKeys;
@@ -65,10 +65,45 @@ impl TextService_Impl {
     /// 应用 Server 下发的按键行为设置：`OpenSession` 的回包给一次，之后每一拍 `SyncMode` 也都带着。
     /// 值没变就什么都不做，所以设置窗口改完在下一拍（约 320 ms）生效，不用切走再切回输入法。
     pub(super) fn apply_input_settings(&self, input: InputSettings) {
+        crate::com::edit::note_server_protocol(input.server_protocol);
         // Server 说这个会话在语音中（右键长按等非键盘触发也会走这里）：开轮询取最终文本。
         // 只开不清：清理由轮询那拍的 `Update.voice_active` 做，免得同步拍抢先关掉。
-        if input.voice_active {
+        if input.voice_active && !self.shared.voice_active() {
+            // 非键盘触发没经过击键 sink，最终文本上屏要用的文档上下文可能还没记
+            // （或记的是上一个文档）：取当前焦点文档的顶层上下文补上，
+            // 免得右键长按的首句没处落或落进别的文档。
+            // 优先用击键 sink 记下的内层上下文（键盘触发量光标用的就是它）：
+            // GetTop 的顶层上下文在 Chromium 系里选区常在子上下文，量不到光标。
+            // last_context 必须是当前焦点文档的上下文：旧文档的残留
+            // （上一个应用 / 上一个字段）拿来上屏会把 Final 落进旧字段，
+            // 文档对不上就丢弃，退回当前焦点文档的顶层上下文；
+            // 焦点文档都没有就不记，最终文本宁可丢也不落旧处。
+            let context = self.focus_document_context();
+            if context.is_none() {
+                self.shared.set_last_context(None);
+            }
+            log(&format!(
+                "voice active via sync: context={}",
+                context.is_some()
+            ));
+            if let Some(context) = context.clone() {
+                self.shared.set_last_context(Some(context));
+            }
             self.shared.set_voice_active(true);
+            // 浮窗统一贴光标：右键触发时 Server 先把浮窗摆在按下处，
+            // 这里量光标矩形补发锚点贴准（量不到就留按下处）。
+            if let Some(context) = &context
+                && let Err(error) = crate::com::edit::request_voice_anchor(
+                    context,
+                    self.client_id.get(),
+                    self.engine.clone(),
+                    self.shared.clone(),
+                )
+            {
+                log(&format!(
+                    "requesting the voice anchor session failed: {error}"
+                ));
+            }
         }
         // DLL 排查日志开关跟随 Server 的 `[general] log_level = "debug"`，缺省关闭不落盘。
         crate::com::log::set_enabled(input.tsf_log);
@@ -236,13 +271,118 @@ impl TextService_Impl {
         }
     }
 
+    /// 这一刻光标在可编辑输入框里：本线程在前台、焦点文档有顶层上下文、
+    /// 上下文没禁键盘（空上下文 / 密码框算禁）、不在私密框。桌面空白与
+    /// 网页非输入区没有焦点文档或上下文为空，报假，Server 右键门控不开。
+    /// 组句中必然在输入框里，直接报真（焦点文档此刻可能量不到）。
+    pub(super) fn editable_focus(&self) -> bool {
+        // 桌面（Explorer）与终端（PowerShell / Windows Terminal 等）也有
+        // TSF 上下文、探针查不到作用域会 fail-open 报真，真机表现为
+        // 桌面空白 / PowerShell 里右键长按与键盘触发都开录音浮窗。
+        // 这些宿主右键是菜单 / 粘贴、没有可上屏的输入框，直接报假。
+        if host_excluded_from_voice() {
+            return false;
+        }
+        if !self.shared.foreground() || self.shared.is_private() {
+            return false;
+        }
+        if self.shared.composing() {
+            return true;
+        }
+        let Some(context) = self.focus_document_context() else {
+            return false;
+        };
+        if crate::com::context::keyboard_disabled(&context) {
+            return false;
+        }
+        // 私密判定不能信旧值：同一文档从普通框点进密码 / 无痕框，
+        // 起组句时记的 is_private 还是假。现查输入作用域（异步探针），
+        // 只认 700 ms 内查过且没查出私密的上下文；探针没回来这一拍
+        // 先报假，下一拍（320 ms）探针到了再报真，门控晚一拍开、
+        // 不拿陈旧判定在私密框开录音。查不到作用域（记事本）算查过。
+        // 探针必须提前续查：SyncMode 每 320 ms 一拍、探针新鲜期 700 ms，
+        // 若只在过期后重查，节奏必然是「过期报假 → 探针回来报真 →
+        // 两拍后再过期报假」，editable 每约 370 ms 真假交替，Server
+        // 门控反复开关、右键按下正赶上假值就不触发（真机日志实证）。
+        // 查完超过一拍（>300 ms）就续查，本拍仍按现有结果报，探针
+        // 在过期前回来刷新时刻，上报不再抖动；探针真查出私密时
+        // apply_privacy 会另发 Privacy，Server 立刻作废，不等下一拍。
+        let probe = crate::com::edit::privacy_probe_fresh(
+            &context,
+            std::time::Duration::from_millis(700),
+        );
+        let stale_soon = probe.is_none_or(|(_, age)| age > std::time::Duration::from_millis(300));
+        if stale_soon
+            && let Err(error) = crate::com::edit::request_privacy_probe(
+                &context,
+                self.client_id.get(),
+                self.engine.clone(),
+                self.shared.clone(),
+            )
+        {
+            log(&format!("requesting the privacy probe failed: {error}"));
+        }
+        match probe {
+            Some((Some(true), _)) => false,
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// 当前焦点文档的上下文：优先击键 sink 记下的内层上下文（量光标 /
+    /// 查作用域都准），但必须与当前焦点文档同属一个文档管理器，
+    /// 对不上（旧文档残留）丢弃退回顶层上下文；没焦点文档为 `None`。
+    pub(super) fn focus_document_context(&self) -> Option<ITfContext> {
+        let thread_mgr = self.thread_mgr.borrow().clone()?;
+        let document = unsafe { thread_mgr.GetFocus().ok()? };
+        if let Some(context) = self.shared.last_context()
+            && unsafe { context.GetDocumentMgr() }
+                .is_ok_and(|mgr| mgr.as_raw() == document.as_raw())
+        {
+            return Some(context);
+        }
+        unsafe { document.GetTop().ok() }
+    }
+
+    /// 现查当前焦点上下文私密不私密（录音中 Poll 每几拍调）：
+    /// 录音途中点进密码 / 无痕框，探针报 `Privacy` 让 Server 作废。
+    pub(super) fn probe_current_privacy(&self) {
+        let Some(context) = self.focus_document_context() else {
+            return;
+        };
+        if let Err(error) = crate::com::edit::request_privacy_probe(
+            &context,
+            self.client_id.get(),
+            self.engine.clone(),
+            self.shared.clone(),
+        ) {
+            log(&format!("requesting the privacy probe failed: {error}"));
+        }
+    }
+
+    /// 这个上下文还属不属于当前焦点文档（Final 上屏前复核用）。
+    pub(super) fn context_is_focused(&self, context: &ITfContext) -> bool {
+        if !self.shared.foreground() {
+            return false;
+        }
+        let Some(thread_mgr) = self.thread_mgr.borrow().clone() else {
+            return false;
+        };
+        let Ok(document) = (unsafe { thread_mgr.GetFocus() }) else {
+            return false;
+        };
+        unsafe { context.GetDocumentMgr() }
+            .is_ok_and(|mgr| mgr.as_raw() == document.as_raw())
+    }
+
     /// 向 Server 取一次全局模式跟上，顺路取回按键行为设置与菜单状态；没连着就什么都不做。
     pub(super) fn sync_mode_from_server(&self) {
+        let editable = self.editable_focus();
         let reply = self
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.sync_mode());
+            .map(|client| client.sync_mode(editable));
         match reply {
             Some(Ok(reply)) => {
                 self.apply_input_settings(reply.input);
@@ -459,4 +599,21 @@ mod tests {
             "失焦后不该还当作在组句，否则功能键一直被吃掉"
         );
     }
+}
+
+/// 宿主进程是不是桌面 / 终端类：语音触发在这些宿主里不接管
+/// （右键保留原菜单 / 粘贴行为，键盘触发键不吃）。
+fn host_excluded_from_voice() -> bool {
+    const EXCLUDED: &[&str] = &[
+        "explorer.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "conhost.exe",
+        "openconsole.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+    ];
+    crate::com::host_app_name()
+        .is_some_and(|name| EXCLUDED.contains(&name.to_ascii_lowercase().as_str()))
 }

@@ -28,6 +28,7 @@ fn open(router: &mut Router, id: u64, app: Option<&str>) {
 fn sync(router: &mut Router, id: u64) -> bool {
     match router.handle(ClientMessage::SyncMode {
         session: SessionId(id),
+        editable: true,
     }) {
         Some(ServerMessage::ModeSync {
             english: Some(english),
@@ -142,6 +143,21 @@ fn only_mode_policy_changes_reset_remembered_choices() {
     router.reload_mode(&next);
     router.config = next;
     assert!(!sync(&mut router, 1));
+}
+
+#[test]
+fn non_editable_sync_does_not_steal_mode_session() {
+    let mut router = router();
+    open(&mut router, 1, Some("notepad.exe"));
+    open(&mut router, 2, Some("Code.exe"));
+    assert!(sync(&mut router, 1));
+    // 桌面空白 / 非输入区的会话来取模式（editable=false）：
+    // 不抢占模式会话，活跃标记也不被它点亮。
+    router.handle(ClientMessage::SyncMode {
+        session: SessionId(2),
+        editable: false,
+    });
+    assert_eq!(router.mode_session, Some(SessionId(1)));
 }
 
 #[test]

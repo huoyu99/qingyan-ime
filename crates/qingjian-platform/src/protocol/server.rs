@@ -110,6 +110,13 @@ pub struct InputSettings {
     /// 定时 `Poll` 取上屏文本。老 Server 不带时按不在识别处理。
     #[serde(default)]
     pub voice_active: bool,
+
+    /// Server 的协议版本（v13 起自报）：DLL 据此决定能不能发新字段语义的
+    /// 消息——`VoiceKey.anchor_only` 补发只在它 >= 13 时发，老 Server 不带
+    /// 读成 0、DLL 就不发补发（浮窗留在退路锚点），免得老 Server 忽略
+    /// 未知字段把补发误读成普通按下、在一段结束后重开录音。
+    #[serde(default)]
+    pub server_protocol: u32,
 }
 
 fn english_candidates_default() -> bool {
@@ -141,6 +148,7 @@ impl Default for InputSettings {
             zhuyin: false,
             voice_hotkey: None,
             voice_active: false,
+            server_protocol: 0,
         }
     }
 }
@@ -202,16 +210,16 @@ mod tests {
             serde_json::from_str(r#"{"switch_mode":"shift","english_mode":true}"#).unwrap();
         assert!(old.voice_hotkey.is_none());
         assert!(!old.voice_active);
+        // 老 Server 不自报协议版本：DLL 据此不发 anchor_only 补发。
+        assert_eq!(old.server_protocol, 0);
         let new = InputSettings {
             voice_hotkey: Some(crate::config::VoiceHotkey::DEFAULT),
             voice_active: true,
+            server_protocol: 13,
             ..old
         };
         let wire = serde_json::to_string(&new).unwrap();
-        assert!(
-            wire.contains(r#""voice_hotkey":"control+shift+space""#),
-            "{wire}"
-        );
+        assert!(wire.contains(r#""voice_hotkey":"control+space""#), "{wire}");
         assert_eq!(serde_json::from_str::<InputSettings>(&wire).unwrap(), new);
     }
 }

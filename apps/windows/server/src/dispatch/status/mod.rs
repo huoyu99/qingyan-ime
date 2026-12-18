@@ -33,6 +33,15 @@ impl Router {
         english: bool,
         vietnamese: bool,
     ) {
+        // 语音中非语音会话切模式不抢占（同 SyncMode / activate_mode）。
+        if self
+            .voice
+            .active_session()
+            .is_some_and(|owner| owner != session)
+        {
+            tracing::debug!(?session, "语音进行中，忽略非语音会话的模式上报");
+            return;
+        }
         self.mode_session = Some(session);
         self.english = english && self.config.english_mode;
         self.vietnamese_mode = vietnamese && !self.english;
@@ -131,6 +140,8 @@ impl Router {
                         "no IME activity after foreground change, hiding status bar"
                     );
                     self.ime_active = false;
+                    // 前台已无青简：正在录的语音作废丢弃，不延迟上屏。
+                    self.cancel_voice_foreground_lost();
                     self.reconcile_status();
                 }
                 return;

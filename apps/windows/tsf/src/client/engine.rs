@@ -140,6 +140,18 @@ impl<S: Read + Write> EngineClient<S> {
             session: self.session,
             down,
             rect,
+            anchor_only: false,
+        })
+    }
+
+    /// 补发量到的光标矩形只更新浮窗锚点（`anchor_only`）：这一段已结束时
+    /// Server 直接丢弃，不会凭补发重开录音。
+    pub fn voice_anchor(&mut self, rect: ScreenRect) -> Result<(), ClientError> {
+        self.send(&ClientMessage::VoiceKey {
+            session: self.session,
+            down: true,
+            rect: Some(rect),
+            anchor_only: true,
         })
     }
 
@@ -195,9 +207,10 @@ impl<S: Read + Write> EngineClient<S> {
     }
 
     /// 问 Server 有没有待处理的目标模式，顺路取回最新的按键行为设置（每一拍都带）。
-    pub fn sync_mode(&mut self) -> Result<ModeSyncReply, ClientError> {
+    pub fn sync_mode(&mut self, editable: bool) -> Result<ModeSyncReply, ClientError> {
         match self.call(&ClientMessage::SyncMode {
             session: self.session,
+            editable,
         })? {
             ServerMessage::ModeSync {
                 english,

@@ -29,7 +29,9 @@ impl Router {
                         "DLL 与 Server 的协议版本不同（应用还没重启、用着旧 DLL？），照常服务"
                     );
                 }
-                // 同一会话重开（DLL 断线重连）：从干净状态起。
+                // 同一会话重开（DLL 断线重连）：从干净状态起，旧连接的语音 /
+                // 待上屏文本 / 组句前缀一并作废，别落进重连后的文档。
+                self.cancel_voice_focus_lost(session);
                 if self.focused == Some(session) {
                     self.reset_composition();
                     self.focused = None;
@@ -39,6 +41,8 @@ impl Router {
                     SessionInfo {
                         app,
                         private: false,
+                        editable: None,
+                        editable_false_streak: 0,
                         english: None,
                         vietnamese: None,
                         protocol,
@@ -62,6 +66,10 @@ impl Router {
                 Some(self.handle_poll(session))
             }
             ClientMessage::Commit { session } => {
+                // 焦点离开：可编辑标记清掉，正在录的语音立刻作废丢弃，
+                // 结果绝不延迟落进下一个输入框。
+                self.clear_editable(session);
+                self.cancel_voice_focus_lost(session);
                 let text = self.commit_raw_for(session);
                 tracing::debug!(?session, ?text, "焦点离开，结束组句");
                 Some(ServerMessage::Committed { session, text })
@@ -104,6 +112,8 @@ impl Router {
             }
             ClientMessage::HideCandidates { session } => {
                 // 组句在 DLL 侧结束（应用终止组句 / 翻译评审失焦）：只收窗口；缓冲留给下一键的 Commit 清。
+                // 只收候选窗，不动语音：右键按下本身可能让应用终止组句发来这条，
+                // 在这里取消会把刚开始的录音掐掉、浮窗刚出现就消失。
                 if self.focused == Some(session) {
                     self.end_translation();
                     self.cancel_prediction();
@@ -120,9 +130,25 @@ impl Router {
                 self.handle_mode_changed(session, english, vietnamese);
                 None
             }
-            ClientMessage::SyncMode { session } => {
-                self.activate_mode(session);
-                self.handle_ime_active();
+            ClientMessage::SyncMode { session, editable } => {
+                // 迟滞后的有效值：单次假值不作废录音、不关门控，
+                // 连续两次假才算真离开输入框（见 note_editable）。
+                let editable = self.note_editable(session, editable);
+                if !editable {
+                    // 光标不在输入框（桌面 / 网页空白处）：这个会话正在
+                    // 录的立刻作废（别的会话的语音不受影响）。
+                    self.cancel_voice_focus_lost(session);
+                }
+                // editable=false 的会话不抢占模式会话 / 活跃标记：
+                // 桌面空白、网页非输入区、后台残留会话来取模式，
+                // 不能把 mode_session 从真输入框（或语音中的会话）
+                // 手里抢走，否则门控与 Final 落点都跟着错位。
+                // 语音进行中非语音会话的 SyncMode 同样不抢占。
+                let voice_owner = self.voice.active_session();
+                if editable && voice_owner.is_none_or(|owner| owner == session) {
+                    self.activate_mode(session);
+                    self.handle_ime_active();
+                }
                 Some(ServerMessage::ModeSync {
                     session,
                     english: Some(self.english),
@@ -133,12 +159,21 @@ impl Router {
             }
             ClientMessage::ImeSwitched { session } => {
                 tracing::debug!(?session, "切成了别的输入法");
+                self.clear_editable(session);
+                self.cancel_voice_focus_lost(session);
                 self.handle_ime_switched();
                 None
             }
             ClientMessage::Indicator { session, command } => {
                 tracing::debug!(?session, ?command, "任务栏图标菜单");
-                self.activate_mode(session);
+                // 语音中非语音会话不抢占模式会话（同 SyncMode）。
+                if self
+                    .voice
+                    .active_session()
+                    .is_none_or(|owner| owner == session)
+                {
+                    self.activate_mode(session);
+                }
                 self.handle_indicator(command);
                 None
             }
@@ -146,13 +181,32 @@ impl Router {
                 session,
                 down,
                 rect,
+                anchor_only,
             } => {
                 self.note_ime_activity();
-                self.handle_voice_key(session, down, rect);
+                // 混版拦截：anchor_only 只认协议 >= 13 的会话。
+                // 老 DLL 不会发真值；真发了（伪造 / 串话）直接丢，
+                // 绝不凭它动浮窗锚点或误开录音。
+                let protocol = self
+                    .sessions
+                    .get(&session)
+                    .map_or(0, |info| info.protocol);
+                if anchor_only && protocol < 13 {
+                    tracing::warn!(?session, protocol, "旧协议会话发 anchor_only，丢弃");
+                    return None;
+                }
+                self.handle_voice_key(
+                    session,
+                    down,
+                    rect,
+                    anchor_only,
+                    super::voice::VoiceTrigger::Keyboard,
+                );
                 None
             }
             ClientMessage::CloseSession { session } => {
-                self.cancel_voice_for(session);
+                // 先摘会话再作废语音：组句前缀的上屏守卫随之不成立，
+                // 不会挂到待上屏通道等同号会话重开时误上屏。
                 self.sessions.remove(&session);
                 if self.mode_session == Some(session) {
                     self.mode_session = None;
@@ -161,6 +215,7 @@ impl Router {
                     self.reset_composition();
                     self.focused = None;
                 }
+                self.cancel_voice_for(session);
                 self.flush_learning();
                 tracing::debug!(?session, "会话关闭");
                 None
@@ -271,9 +326,12 @@ impl Router {
             Effect::Passthrough => (None, KeyOutcome::Passthrough),
         };
         // 点击上屏的字还没等到轮询就来了键：接在这次结果前面，免得丢
-        let commit = match (self.take_clicked(session), commit) {
-            (Some(clicked), commit) => Some(clicked + commit.as_deref().unwrap_or_default()),
-            (None, commit) => commit,
+        // 语音待上屏文本同样接在前面（取走时复核时效 / 落点）。
+        let pending = self.take_voice_pending(session).unwrap_or_default()
+            + &self.take_clicked(session).unwrap_or_default();
+        let commit = match (pending.is_empty(), commit) {
+            (false, commit) => Some(pending + commit.as_deref().unwrap_or_default()),
+            (true, commit) => commit,
         };
         // 选词没选完一段拼音时 Core 把词留在组句里、上屏文本是空串：不让 DLL 结束组句
         let commit = commit.filter(|text| !text.is_empty());
@@ -308,8 +366,11 @@ impl Router {
         } else {
             Frame::default()
         };
-        // 语音最终文本也挂在 clicked 通道上；tick 里 advance_voice 已先推进一拍。
-        let commit = self.take_clicked(session);
+        // 语音最终文本挂在 voice_pending 通道上（取走复核时效 / 落点），
+        // 候选点击在 clicked；tick 里 advance_voice 已先推进一拍。
+        let pending = self.take_voice_pending(session).unwrap_or_default()
+            + &self.take_clicked(session).unwrap_or_default();
+        let commit = (!pending.is_empty()).then_some(pending);
         ServerMessage::Update {
             session,
             frame,

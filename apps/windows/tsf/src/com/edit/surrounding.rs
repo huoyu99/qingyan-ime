@@ -89,6 +89,18 @@ const SECRET_SCOPES: [InputScope; 5] = [
     IS_ALPHANUMERIC_PIN,
 ];
 
+/// 只读会话里现查这个上下文私密不私密（语音触发前 / 录音中 / 门控上报前刷新，
+/// 不信起组句时记下的旧值：同一文档里从普通框点进密码 / 无痕框，旧值还是假）。
+/// `None` 是查不到（没选区 / 应用不支持输入范围属性，如记事本）：调用方按
+/// 「没查出私密」处理，但要记下这次查过，别拿陈旧的私密判定放行。
+pub(crate) fn context_private(context: &ITfContext, ec: u32) -> Option<bool> {
+    let range = selection_start(context, ec)?;
+    match input_scopes(context, ec, &range) {
+        Ok(scopes) => Some(scopes.iter().any(|scope| SECRET_SCOPES.contains(scope))),
+        Err(_) => None,
+    }
+}
+
 /// 输入框声明了私密类输入范围（`GUID_PROP_INPUTSCOPE` 里含 [`SECRET_SCOPES`] 之一）。拿不到属性按不私密。
 fn private_input(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
     match input_scopes(context, ec, range) {
