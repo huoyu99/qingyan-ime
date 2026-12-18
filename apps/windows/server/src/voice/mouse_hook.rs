@@ -169,6 +169,7 @@ enum HookAction {
     },
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl HookAction {
     /// 当前事件要不要吞掉（轮询触发的动作没有当前事件，返回值不用）。
     fn swallow(self) -> bool {
@@ -367,9 +368,7 @@ impl PressMachine {
                 if right_down {
                     // 物理上还按着：松开没丢，只是按得久。续期等真松开。
                     self.state = match self.state {
-                        PressState::SwallowUp { .. } => {
-                            PressState::SwallowUp { since_ms: now_ms }
-                        }
+                        PressState::SwallowUp { .. } => PressState::SwallowUp { since_ms: now_ms },
                         _ => PressState::Passthrough { since_ms: now_ms },
                     };
                     tracing::debug!("右键长按：超时但物理右键仍按着，续期等松开");
@@ -839,8 +838,7 @@ mod windows_imp {
         let generation = shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *CURRENT
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((generation, shared.clone()));
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((generation, shared.clone()));
         let (ready_sender, ready) = std::sync::mpsc::channel();
         let thread_shared = shared.clone();
         let join = std::thread::Builder::new()
@@ -867,7 +865,10 @@ mod windows_imp {
                 let mut current = CURRENT
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if current.as_ref().is_some_and(|(held, _)| *held == generation) {
+                if current
+                    .as_ref()
+                    .is_some_and(|(held, _)| *held == generation)
+                {
                     *current = None;
                 }
                 None
@@ -955,11 +956,7 @@ mod windows_imp {
     }
 
     /// 钩子线程主体：装钩子，消息循环里轮询长按到点与门控变化，看门狗保活。
-    fn run(
-        shared: &Arc<HookShared>,
-        generation: u64,
-        ready: std::sync::mpsc::Sender<u32>,
-    ) {
+    fn run(shared: &Arc<HookShared>, generation: u64, ready: std::sync::mpsc::Sender<u32>) {
         let _guard = RunGuard { shared, generation };
         // 先摸一下消息队列，之后 PostThreadMessage 才投得进来。
         let mut msg = MSG::default();
@@ -985,11 +982,7 @@ mod windows_imp {
             let now_ms = shared.now_ms();
             if shared.active.load(Ordering::Relaxed)
                 && let Some(action) = shared.with_machine(|machine| {
-                    machine.on_poll_physical(
-                        shared.gate.current(),
-                        now_ms,
-                        right_button_down(),
-                    )
+                    machine.on_poll_physical(shared.gate.current(), now_ms, right_button_down())
                 })
             {
                 shared.execute(action);
@@ -1252,7 +1245,10 @@ mod tests {
     fn gate_closing_mid_press_restores_or_ends_voice() {
         // 待判定中门控关：注入按下恢复，后续松开放行（菜单照常）
         let mut machine = pending();
-        assert_eq!(machine.on_poll(None, 1_100), Some(HookAction::ReinjectDown { pos: POS }));
+        assert_eq!(
+            machine.on_poll(None, 1_100),
+            Some(HookAction::ReinjectDown { pos: POS })
+        );
         assert_eq!(machine.on_right_up(1_200), HookAction::Pass);
 
         // 已触发后门控关：发 Up 收尾，那记松开吞掉
@@ -1280,7 +1276,10 @@ mod tests {
     #[test]
     fn stop_restores_pending_and_ends_triggered() {
         let mut machine = pending();
-        assert_eq!(machine.on_stop(), Some(HookAction::ReinjectDown { pos: POS }));
+        assert_eq!(
+            machine.on_stop(),
+            Some(HookAction::ReinjectDown { pos: POS })
+        );
         assert!(machine.is_idle());
 
         let mut machine = pending();
@@ -1361,7 +1360,10 @@ mod tests {
             }
         );
         assert!(action.swallow());
-        assert_eq!(machine.on_right_up(5_100), HookAction::ReinjectDownUp { pos: POS });
+        assert_eq!(
+            machine.on_right_up(5_100),
+            HookAction::ReinjectDownUp { pos: POS }
+        );
 
         // 门控关时孤儿按下：旧段发 Up、新按下放行给应用
         let mut machine = pending();

@@ -126,10 +126,9 @@ impl OfflineTranscriber {
             return;
         }
         let samples = std::mem::take(&mut self.audio_buffer);
-        if let Some(Command::Audio { samples, .. }) = self.try_send(Command::Audio {
-            session,
-            samples,
-        }) {
+        if let Some(Command::Audio { samples, .. }) =
+            self.try_send(Command::Audio { session, samples })
+        {
             // 没发出去：放回缓冲头（期间可能又攒了新的，顺序别乱）。
             let mut restored = samples;
             restored.append(&mut self.audio_buffer);

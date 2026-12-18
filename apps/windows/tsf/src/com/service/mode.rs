@@ -307,10 +307,8 @@ impl TextService_Impl {
         // 查完超过一拍（>300 ms）就续查，本拍仍按现有结果报，探针
         // 在过期前回来刷新时刻，上报不再抖动；探针真查出私密时
         // apply_privacy 会另发 Privacy，Server 立刻作废，不等下一拍。
-        let probe = crate::com::edit::privacy_probe_fresh(
-            &context,
-            std::time::Duration::from_millis(700),
-        );
+        let probe =
+            crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
         let stale_soon = probe.is_none_or(|(_, age)| age > std::time::Duration::from_millis(300));
         if stale_soon
             && let Err(error) = crate::com::edit::request_privacy_probe(
@@ -371,8 +369,7 @@ impl TextService_Impl {
         let Ok(document) = (unsafe { thread_mgr.GetFocus() }) else {
             return false;
         };
-        unsafe { context.GetDocumentMgr() }
-            .is_ok_and(|mgr| mgr.as_raw() == document.as_raw())
+        unsafe { context.GetDocumentMgr() }.is_ok_and(|mgr| mgr.as_raw() == document.as_raw())
     }
 
     /// 向 Server 取一次全局模式跟上，顺路取回按键行为设置与菜单状态；没连着就什么都不做。
@@ -579,6 +576,23 @@ impl TextService_Impl {
     }
 }
 
+/// 宿主进程是不是桌面 / 终端类：语音触发在这些宿主里不接管
+/// （右键保留原菜单 / 粘贴行为，键盘触发键不吃）。
+fn host_excluded_from_voice() -> bool {
+    const EXCLUDED: &[&str] = &[
+        "explorer.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "conhost.exe",
+        "openconsole.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+    ];
+    crate::com::host_app_name()
+        .is_some_and(|name| EXCLUDED.contains(&name.to_ascii_lowercase().as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use windows::core::ComObject;
@@ -599,21 +613,4 @@ mod tests {
             "失焦后不该还当作在组句，否则功能键一直被吃掉"
         );
     }
-}
-
-/// 宿主进程是不是桌面 / 终端类：语音触发在这些宿主里不接管
-/// （右键保留原菜单 / 粘贴行为，键盘触发键不吃）。
-fn host_excluded_from_voice() -> bool {
-    const EXCLUDED: &[&str] = &[
-        "explorer.exe",
-        "powershell.exe",
-        "pwsh.exe",
-        "cmd.exe",
-        "conhost.exe",
-        "openconsole.exe",
-        "windowsterminal.exe",
-        "wt.exe",
-    ];
-    crate::com::host_app_name()
-        .is_some_and(|name| EXCLUDED.contains(&name.to_ascii_lowercase().as_str()))
 }

@@ -27,8 +27,8 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{ComObject, implement};
 
-use qingjian_platform::{KeyCombo, VoiceHotkey};
 use qingjian_platform::protocol::{IndicatorState, InputSettings};
+use qingjian_platform::{KeyCombo, VoiceHotkey};
 
 use super::composition::Shared;
 use super::key::KeyTap;

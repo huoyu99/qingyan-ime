@@ -188,7 +188,12 @@ impl Router {
         }
         let effective = info.editable.is_some();
         if was != effective {
-            tracing::info!(?session, app = info.app.as_deref().unwrap_or_default(), editable = effective, "可编辑焦点变化，右键长按门控随之开关");
+            tracing::info!(
+                ?session,
+                app = info.app.as_deref().unwrap_or_default(),
+                editable = effective,
+                "可编辑焦点变化，右键长按门控随之开关"
+            );
         }
         effective
     }
@@ -335,9 +340,7 @@ impl Router {
                 // Finishing（已松开等结果）期间同一条路又按下：记住仍
                 // 按住，交付后立刻开新一段（见 advance_voice），不吞话。
                 // 录音中的重复按下（自动重复）不记。
-                if self.voice_trigger == Some(source)
-                    && self.voice.is_finishing_for(session)
-                {
+                if self.voice_trigger == Some(source) && self.voice.is_finishing_for(session) {
                     self.voice_retrigger = Some((session, source, rect));
                     tracing::debug!(?session, ?source, "收尾期间再按下，交付后立即开新段");
                 }
@@ -638,8 +641,7 @@ impl Router {
                 self.voice_trigger = Some(source);
                 // 右键再触发的新段同样先等光标锚点；这一段 voice_active
                 // 没跳变、DLL 可能不补发，超时后鼠标位置兜底，不会无提示。
-                self.voice_prompt_anchor_wait =
-                    (source == VoiceTrigger::Mouse).then(Instant::now);
+                self.voice_prompt_anchor_wait = (source == VoiceTrigger::Mouse).then(Instant::now);
                 tracing::info!(?session, ?source, "交付后仍按住，立即开新一段语音");
             } else {
                 tracing::info!(?session, ?source, "再触发开新段失败，松开重按");
@@ -731,7 +733,6 @@ impl Router {
     }
 }
 
-
 /// 宿主是不是桌面 / 终端类：语音触发不接管（右键保留菜单 / 粘贴，
 /// 键盘触发键不吃）。与 DLL 侧 `host_excluded_from_voice` 同表，
 /// Server 侧是兜底——旧 DLL 驻留在 Explorer / conhost 里时 DLL 侧
@@ -816,5 +817,149 @@ mod tests {
             start,
             start + Duration::from_secs(5)
         ));
+    }
+
+    // ---- batch35 自动测试补齐：门控 / 迟滞 / 双触发判定（纯逻辑） ----
+
+    fn router_with(app: &str) -> (Router, SessionId) {
+        let mut router = Router::new(
+            qingjian_core::Engine::new(qingjian_dictionary::Dictionary::default()),
+            super::super::RouterConfig::default(),
+        );
+        let session = SessionId(1);
+        router.sessions.insert(
+            session,
+            super::super::session::SessionInfo {
+                app: Some(app.to_owned()),
+                private: false,
+                english: None,
+                vietnamese: None,
+                editable: Some(Instant::now()),
+                editable_false_streak: 0,
+                protocol: 0,
+            },
+        );
+        router.mode_session = Some(session);
+        router.ime_active = true;
+        router.config.voice.enabled = true;
+        router.config.voice.mouse_trigger = true;
+        (router, session)
+    }
+
+    #[test]
+    fn plausible_caret_rect_boundaries() {
+        let ok = ScreenRect {
+            left: 100,
+            top: 100,
+            right: 100,
+            bottom: 120,
+        };
+        assert!(plausible_caret_rect(ok));
+        // 高度下限 4、上限 300
+        assert!(plausible_caret_rect(ScreenRect { bottom: 104, ..ok }));
+        assert!(!plausible_caret_rect(ScreenRect { bottom: 103, ..ok }));
+        assert!(plausible_caret_rect(ScreenRect { bottom: 400, ..ok }));
+        assert!(!plausible_caret_rect(ScreenRect { bottom: 401, ..ok }));
+        // 全零 / 反转矩形不像样
+        assert!(!plausible_caret_rect(ScreenRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0
+        }));
+        assert!(!plausible_caret_rect(ScreenRect { right: 99, ..ok }));
+    }
+
+    #[test]
+    fn note_editable_hysteresis_and_excluded_host() {
+        let (mut router, session) = router_with("Notepad.exe");
+        // 单次假值不清标记（探针抖动），第二次才清
+        assert!(router.note_editable(session, false));
+        assert!(!router.note_editable(session, false));
+        // 真值恢复并清计数
+        assert!(router.note_editable(session, true));
+        assert!(router.note_editable(session, false));
+        // 显式失焦立刻清，不走迟滞
+        router.clear_editable(session);
+        assert!(!router.voice_delivery_allowed(session));
+        // 不存在的会话报假
+        assert!(!router.note_editable(SessionId(99), true));
+        // 排除宿主报真直接按假、不走迟滞（旧 DLL 驻留 Explorer/PowerShell）
+        let (mut router, session) = router_with("powershell.exe");
+        assert!(!router.note_editable(session, true));
+        assert!(!router.voice_delivery_allowed(session));
+    }
+
+    #[test]
+    fn mouse_gate_requires_fresh_nonprivate_editable() {
+        let (mut router, session) = router_with("Notepad.exe");
+        assert!(router.mouse_gate_eligible(session));
+        // 已收到一记假值：新长按不接管（失焦后桌面右键真机问题）
+        router.note_editable(session, false);
+        assert!(!router.mouse_gate_eligible(session));
+        router.note_editable(session, true);
+        assert!(router.mouse_gate_eligible(session));
+        // 私密框关门控
+        router.sessions.get_mut(&session).unwrap().private = true;
+        assert!(!router.mouse_gate_eligible(session));
+        router.sessions.get_mut(&session).unwrap().private = false;
+        // 真值过期（停报）关门控；按下折回判定放行长按阈值内的
+        if let Some(past) = Instant::now().checked_sub(Duration::from_millis(600)) {
+            router.sessions.get_mut(&session).unwrap().editable = Some(past);
+            assert!(!router.mouse_gate_eligible(session));
+            assert!(router.mouse_down_eligible(session, Duration::from_millis(350)));
+        }
+        // 非模式会话 / 青简非当前输入法 / 配置关：都关
+        router.note_editable(session, true);
+        assert!(!router.mouse_gate_eligible(SessionId(2)));
+        router.ime_active = false;
+        assert!(!router.mouse_gate_eligible(session));
+        router.ime_active = true;
+        router.config.voice.mouse_trigger = false;
+        assert!(!router.mouse_gate_eligible(session));
+        // 排除宿主即使真值新鲜也关
+        let (router, session) = router_with("explorer.exe");
+        assert!(!router.mouse_gate_eligible(session));
+    }
+
+    #[test]
+    fn both_triggers_reject_excluded_private_and_stale() {
+        // 双触发连带：键盘与右键共用 voice_key_down_checked，
+        // 排除宿主 / 私密 / 真值过期 / 假值迟滞中都不开录音。
+        for app in ["explorer.exe", "powershell.exe", "Notepad.exe"] {
+            let (mut router, session) = router_with(app);
+            if app == "Notepad.exe" {
+                router.sessions.get_mut(&session).unwrap().private = true;
+            }
+            for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+                router.handle_voice_key(session, true, None, false, source);
+                assert!(!router.voice_active(), "{app} {source:?}");
+            }
+        }
+        // 真值过期：键盘触发不开（桌面空白 Ctrl+Shift+空格真机问题）
+        let (mut router, session) = router_with("Notepad.exe");
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(2)) {
+            router.sessions.get_mut(&session).unwrap().editable = Some(past);
+            router.handle_voice_key(session, true, None, false, VoiceTrigger::Keyboard);
+            assert!(!router.voice_active());
+        }
+        // 锚点补发带 down=false 不掐段、不开录音
+        let (mut router, session) = router_with("Notepad.exe");
+        router.handle_voice_key(session, false, None, true, VoiceTrigger::Mouse);
+        assert!(!router.voice_active());
+    }
+
+    #[test]
+    fn delivery_allowed_requires_mode_ime_and_editable() {
+        let (mut router, session) = router_with("Notepad.exe");
+        assert!(router.voice_delivery_allowed(session));
+        router.ime_active = false;
+        assert!(!router.voice_delivery_allowed(session));
+        router.ime_active = true;
+        router.mode_session = Some(SessionId(2));
+        assert!(!router.voice_delivery_allowed(session));
+        router.mode_session = Some(session);
+        router.sessions.get_mut(&session).unwrap().private = true;
+        assert!(!router.voice_delivery_allowed(session));
     }
 }

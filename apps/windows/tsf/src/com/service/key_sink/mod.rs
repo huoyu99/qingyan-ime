@@ -86,9 +86,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let event = self.key_event(vk, is_repeat(lparam));
         if !self.shared.is_private()
             && self.editable_focus()
-            && let Some(hotkey) = self
-                .voice_hotkey()
-                .filter(|hotkey| hotkey.matches(&event))
+            && let Some(hotkey) = self.voice_hotkey().filter(|hotkey| hotkey.matches(&event))
         {
             self.press_voice_key(&pic, hotkey);
             return Ok(TRUE);

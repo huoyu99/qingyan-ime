@@ -187,10 +187,7 @@ impl Router {
                 // 混版拦截：anchor_only 只认协议 >= 13 的会话。
                 // 老 DLL 不会发真值；真发了（伪造 / 串话）直接丢，
                 // 绝不凭它动浮窗锚点或误开录音。
-                let protocol = self
-                    .sessions
-                    .get(&session)
-                    .map_or(0, |info| info.protocol);
+                let protocol = self.sessions.get(&session).map_or(0, |info| info.protocol);
                 if anchor_only && protocol < 13 {
                     tracing::warn!(?session, protocol, "旧协议会话发 anchor_only，丢弃");
                     return None;

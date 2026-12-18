@@ -53,9 +53,7 @@ pub(crate) fn privacy_probe_fresh(
 ) -> Option<(Option<bool>, Duration)> {
     use windows::core::Interface;
     PRIVACY_PROBE.with(|slot| match slot.get() {
-        Some((raw, at, result))
-            if raw == context.as_raw() as isize && at.elapsed() <= max_age =>
-        {
+        Some((raw, at, result)) if raw == context.as_raw() as isize && at.elapsed() <= max_age => {
             Some((result, at.elapsed()))
         }
         _ => None,
@@ -64,13 +62,7 @@ pub(crate) fn privacy_probe_fresh(
 
 fn note_privacy_probe(context: &ITfContext, result: Option<bool>) {
     use windows::core::Interface;
-    PRIVACY_PROBE.with(|slot| {
-        slot.set(Some((
-            context.as_raw() as isize,
-            Instant::now(),
-            result,
-        )))
-    });
+    PRIVACY_PROBE.with(|slot| slot.set(Some((context.as_raw() as isize, Instant::now(), result))));
 }
 
 /// 把探针查到的私密状态落到共享状态并报 Server（变了才真发，客户端去重）。

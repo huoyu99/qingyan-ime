@@ -425,8 +425,7 @@ impl VoiceSession {
     /// 这段文本是不是静音幻听：纯标点 / 空白一律算；全程收到采样
     /// 却没有一记有声块时，任何文本都算（真说话 RMS 必过阈值）。
     fn silent_hallucination(&self, text: &str) -> bool {
-        !text.chars().any(|c| c.is_alphanumeric())
-            || (self.heard_samples && !self.heard_voice)
+        !text.chars().any(|c| c.is_alphanumeric()) || (self.heard_samples && !self.heard_voice)
     }
 }
 
@@ -436,8 +435,14 @@ fn chunk_has_voice(samples: &[i16]) -> bool {
     if samples.is_empty() {
         return false;
     }
-    let mean_square =
-        samples.iter().map(|s| { let v = f64::from(*s) / 32768.0; v * v }).sum::<f64>() / samples.len() as f64;
+    let mean_square = samples
+        .iter()
+        .map(|s| {
+            let v = f64::from(*s) / 32768.0;
+            v * v
+        })
+        .sum::<f64>()
+        / samples.len() as f64;
     mean_square > 0.0001
 }
 
@@ -753,7 +758,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn silence_hallucination_filtered() {
         assert!(!chunk_has_voice(&[0; 80]));
         assert!(!chunk_has_voice(&[32; 80]));
@@ -848,5 +852,42 @@ mod tests {
         voice.phase_since = Some(finishing_since);
         assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
         assert!(!voice.is_active());
+    }
+
+    #[test]
+    fn silent_recording_final_is_filtered_not_committed() {
+        // 全程静音采样 + 识别方幻听「我」：Final 不上屏，交付 Failed。
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Final("我".to_owned())]),
+            FakeRecorder::default(),
+        );
+        assert!(voice.key_down(session));
+        voice.heard_samples = true;
+        voice.heard_voice = false;
+        voice.key_up(session);
+        assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
+        assert!(voice.status().is_some_and(|s| s.contains("没听到")));
+    }
+
+    #[test]
+    fn punctuation_only_final_is_filtered_even_with_voice() {
+        let (mut voice, session) = session_with(
+            available_transcriber(vec![TranscriptEvent::Final("。".to_owned())]),
+            FakeRecorder::default(),
+        );
+        assert!(voice.key_down(session));
+        voice.heard_samples = true;
+        voice.heard_voice = true;
+        voice.key_up(session);
+        assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
+    }
+
+    #[test]
+    fn chunk_has_voice_threshold_boundaries() {
+        assert!(!chunk_has_voice(&[]));
+        // RMS 恰在阈值 0.01（327.68）以下不算有声，以上算
+        assert!(!chunk_has_voice(&[327; 80]));
+        assert!(chunk_has_voice(&[328; 80]));
+        assert!(chunk_has_voice(&[-1638; 80]));
     }
 }
