@@ -68,9 +68,10 @@ pub struct VoiceSession {
     partial: String,
     /// 这一段收到过采样块（静音判定前提；单测假录音不发采样时不判）。
     heard_samples: bool,
-    /// 这一段出现过有声块（RMS 过阈值）：全程无声时识别方给的
-    /// 「./我/the」是静音幻听，Partial 不显示、Final 不上屏。
-    heard_voice: bool,
+    /// 这一段有声采样累计数（RMS 过阈值的块）：全程无声时识别方给的
+    /// 「./我/the」是静音幻听，Partial 不显示、Final 不上屏。只一记
+    /// 点击/咳嗽不算说话，要累计够时长（见 MIN_VOICED_SAMPLES）。
+    voiced_samples: usize,
     /// 录音中先到的 `Final`（识别方提前收尾）：先存着，松开后才交付，
     /// 免得用户还按着触发键文本就上屏、松开那记又无处安放。
     /// `Error` 不暂存：录音中一到就立即交付停录音（见 [`Self::advance`]），
@@ -102,7 +103,7 @@ impl VoiceSession {
             finish_sent: false,
             partial: String::new(),
             heard_samples: false,
-            heard_voice: false,
+            voiced_samples: 0,
             pending_terminal: None,
             status: None,
             phase_since: None,
@@ -207,7 +208,7 @@ impl VoiceSession {
         self.finish_sent = false;
         self.partial.clear();
         self.heard_samples = false;
-        self.heard_voice = false;
+        self.voiced_samples = 0;
         self.status = None;
         self.transcriber.start(SAMPLE_RATE);
         self.phase = Phase::Recording { session };
@@ -361,8 +362,8 @@ impl VoiceSession {
                 Ok(RecordEvent::Samples(samples)) => {
                     if !samples.is_empty() {
                         self.heard_samples = true;
-                        if !self.heard_voice && chunk_has_voice(&samples) {
-                            self.heard_voice = true;
+                        if chunk_has_voice(&samples) {
+                            self.voiced_samples += samples.len();
                         }
                         self.transcriber.feed(&samples);
                     }
@@ -425,7 +426,7 @@ impl VoiceSession {
         self.finish_sent = false;
         self.partial.clear();
         self.heard_samples = false;
-        self.heard_voice = false;
+        self.voiced_samples = 0;
         self.pending_terminal = None;
     }
 }
@@ -434,9 +435,14 @@ impl VoiceSession {
     /// 这段文本是不是静音幻听：纯标点 / 空白一律算；全程收到采样
     /// 却没有一记有声块时，任何文本都算（真说话 RMS 必过阈值）。
     fn silent_hallucination(&self, text: &str) -> bool {
-        !text.chars().any(|c| c.is_alphanumeric()) || (self.heard_samples && !self.heard_voice)
+        !text.chars().any(|c| c.is_alphanumeric())
+            || (self.heard_samples && self.voiced_samples < MIN_VOICED_SAMPLES)
     }
 }
+
+/// 有声采样至少累计这么多（16 kHz 下约 100 ms）才算真说话：
+/// 一记点击、咳嗽、关门声只有几毫秒，整段不该因此放行幻听。
+const MIN_VOICED_SAMPLES: usize = 1600;
 
 /// 一块采样（约 5 ms）算不算有声：RMS 过 0.01（约 -40 dBFS）。
 /// 正常说话远高于此，静音 / 底噪低于此。
@@ -872,7 +878,7 @@ mod tests {
         );
         assert!(voice.key_down(session));
         voice.heard_samples = true;
-        voice.heard_voice = false;
+        voice.voiced_samples = 0;
         voice.key_up(session);
         assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
         assert!(voice.status().is_some_and(|s| s.contains("没听到")));
@@ -886,7 +892,7 @@ mod tests {
         );
         assert!(voice.key_down(session));
         voice.heard_samples = true;
-        voice.heard_voice = true;
+        voice.voiced_samples = MIN_VOICED_SAMPLES;
         voice.key_up(session);
         assert_eq!(voice.advance(), Some(VoiceOutcome::Failed { session }));
     }
