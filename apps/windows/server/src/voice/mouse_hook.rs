@@ -315,7 +315,8 @@ impl PressMachine {
     /// 生产路径直接调 `on_poll_physical` 传物理键状态，此包装只供单测。
     #[cfg(test)]
     fn on_poll(&mut self, gate: Option<u64>, now_ms: u64) -> Option<HookAction> {
-        self.on_poll_physical(gate, now_ms, false)
+        // 单测默认物理右键还按着；测松开丢失直接调 on_poll_physical 传 false。
+        self.on_poll_physical(gate, now_ms, true)
     }
 
     /// `right_down` 是物理右键这一刻还按没按着（Windows 侧查
@@ -356,6 +357,8 @@ impl PressMachine {
                 Some(HookAction::VoiceUp { session })
             }
             // 松开丢了的兜底：已触发太久发 Up 收尾，恢复 / 吞松开太久回空闲。
+            // 不拿 GetAsyncKeyState 判松开：真机按住时左右键都报没按，
+            // 轮询误判会把录音掐掉 / 待判定误补菜单（2026-12-18 实测）。
             PressState::Triggered { session, since_ms }
                 if now_ms.saturating_sub(since_ms) >= TRIGGERED_MAX_MS =>
             {
@@ -512,10 +515,14 @@ impl HookShared {
         match action {
             HookAction::Pass | HookAction::Swallow => {}
             HookAction::ReinjectDown { pos } => {
-                if cursor_near(cursor, pos) {
-                    reinject_right(false);
+                if cursor_near(cursor, pos) && reinject_right(false) {
+                    // 注入成功，应用收到按下，松开照常放行。
                 } else {
-                    tracing::info!(?pos, ?cursor, "右键恢复注入异地拦截，转吞松开");
+                    tracing::info!(
+                        ?pos,
+                        ?cursor,
+                        "右键恢复注入未成功（异地或注入失败），转吞松开"
+                    );
                     #[cfg(windows)]
                     let now_ms = self.now_ms();
                     #[cfg(not(windows))]
@@ -644,13 +651,17 @@ fn right_input(up: bool) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
 
 /// 注入一记右键按下（`up` 为假）或松开，带魔数标记；落在当前光标处。
 #[cfg(windows)]
-fn reinject_right(up: bool) {
+fn reinject_right(up: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
 
     let sent = unsafe { SendInput(&[right_input(up)], size_of::<INPUT>() as i32) };
     if sent != 1 {
+        // 管理员窗口 UIPI 拦截等：调用方转吞松开，免得应用收到
+        // 没有按下的松开弹菜单。
         tracing::warn!(up, sent, "右键长按：注入恢复右键失败");
+        return false;
     }
+    true
 }
 
 /// 短按补回菜单：按下 + 松开一次 `SendInput` 注入，两记之间不被别的
@@ -663,12 +674,18 @@ fn reinject_right_down_up() {
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent != 2 {
         tracing::warn!(sent, "右键长按：注入恢复右键短按失败");
+        if sent == 1 {
+            // 只注入了按下：补一记松开，别让应用以为右键一直按着。
+            reinject_right(true);
+        }
     }
 }
 
 /// 非 Windows 没有钩子，注入是空操作（状态机裁决只在测试里验）。
 #[cfg(not(windows))]
-fn reinject_right(_up: bool) {}
+fn reinject_right(_up: bool) -> bool {
+    true
+}
 
 #[cfg(not(windows))]
 fn reinject_right_down_up() {}
@@ -1115,8 +1132,15 @@ mod windows_imp {
 
     /// 物理右键这一刻还按没按着（`GetAsyncKeyState` 高位）。
     fn right_button_down() -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON};
-        unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0 }
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+        };
+        // 左右键互换（左手模式）时物理右键报在 VK_LBUTTON 上，
+        // 只查 VK_RBUTTON 会误判已松开把录音掐掉（真机）。任一按着都算。
+        unsafe {
+            GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0
+                || GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0
+        }
     }
 
     /// 当前前台窗口的进程号，查不到为 0。
@@ -1384,7 +1408,10 @@ mod tests {
             None
         );
         assert!(!machine.is_idle());
-        assert_eq!(machine.on_poll(Some(SESSION), 1_100 + STUCK_STATE_MS), None);
+        assert_eq!(
+            machine.on_poll_physical(Some(SESSION), 1_100 + STUCK_STATE_MS, false),
+            None
+        );
         assert!(machine.is_idle());
 
         // 已触发后松开丢了：到上限发 Up 收尾，再超时回空闲
@@ -1400,9 +1427,10 @@ mod tests {
             Some(HookAction::VoiceUp { session: SESSION })
         );
         assert_eq!(
-            machine.on_poll(
+            machine.on_poll_physical(
                 Some(SESSION),
-                triggered_at + TRIGGERED_MAX_MS + STUCK_STATE_MS
+                triggered_at + TRIGGERED_MAX_MS + STUCK_STATE_MS,
+                false
             ),
             None
         );

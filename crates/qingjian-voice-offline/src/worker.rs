@@ -172,12 +172,13 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             let rate = current.sample_rate.max(1) as usize;
             let grew = current.samples.len() > current.last_partial_len;
             let long_enough = current.samples.len() >= rate / 2;
-            let not_too_long = current.samples.len() <= MAX_PARTIAL_SECONDS * rate;
+            // 超过上限不再停 Partial：只解码最近 MAX_PARTIAL_SECONDS 秒
+            // 滑动窗口，浮窗显示尾部，长句一直有动静（真机：15 秒后冻住）。
             // 间隔随缓冲变长放大：5 秒内用配置间隔，之后每 5 秒翻倍，
             // 整段重解码成本随长度线性涨，固定间隔是 O(n²)。
             let buffer_secs = current.samples.len() / rate;
-            let interval = config.partial_interval * (1 + (buffer_secs / 5) as u32);
-            if grew && long_enough && not_too_long && Instant::now() >= current.next_partial_at {
+            let interval = config.partial_interval * (1 + (buffer_secs / 5).min(1) as u32);
+            if grew && long_enough && Instant::now() >= current.next_partial_at {
                 // 解码前先排空命令通道：Finish / Cancel 已经在排队时这次
                 // Partial 纯属浪费（解码数秒还挡住收尾），跳过、直接处理队列。
                 // 排到的命令进暂存队列按原序处理，一条不丢；队列里已有本段
@@ -202,7 +203,15 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                 if !terminal_queued {
                     current.last_partial_len = current.samples.len();
                     let decode_started = Instant::now();
-                    let decoded = decode(recognizer, current.sample_rate, &current.samples);
+                    let window_start = current
+                        .samples
+                        .len()
+                        .saturating_sub(MAX_PARTIAL_SECONDS * rate);
+                    let decoded = decode(
+                        recognizer,
+                        current.sample_rate,
+                        &current.samples[window_start..],
+                    );
                     let decode_elapsed = decode_started.elapsed();
                     // 关键：间隔从解码结束起算。旧代码解码前赋值，解码阻塞数秒后
                     // 队列里每条 Audio 命令都会立刻再触发一次全量重解码级联。

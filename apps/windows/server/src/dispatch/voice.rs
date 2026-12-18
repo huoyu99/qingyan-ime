@@ -385,11 +385,10 @@ impl Router {
                 self.voice_key_down(session, pressed_ago);
                 if self.voice.is_active_for(session) {
                     self.voice_trigger = Some(source);
-                    // 右键触发：锚点先记的是鼠标位置，光标锚点要等 DLL
-                    // 补发。先等一等再摆浮窗，免得先贴鼠标再跳光标；
-                    // 键盘触发锚点随按下就来，照常立刻显示。
-                    self.voice_prompt_anchor_wait =
-                        (source == VoiceTrigger::Mouse).then(Instant::now);
+                    // 锚点先记的可能是鼠标退路位置，光标锚点要等 DLL
+                    // 补发。双触发都先等一等再摆浮窗，免得先贴鼠标再
+                    // 跳光标（真机：键盘路也闪）；超时用退路锚点。
+                    self.voice_prompt_anchor_wait = Some(Instant::now());
                 }
             }
         } else if self.voice.is_active()

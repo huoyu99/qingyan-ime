@@ -158,7 +158,16 @@ impl VoiceSession {
             Phase::Recording { .. } if self.partial.is_empty() => Some("🎙 请开始说话".to_owned()),
             Phase::Finishing { .. } if self.partial.is_empty() => Some("识别中…".to_owned()),
             Phase::Recording { .. } | Phase::Finishing { .. } => {
-                Some(format!("🎙 {}", self.partial))
+                // 长句只显示尾部：浮窗宽度有限，整句塞进去后面的字
+                // 被裁掉，看起来像冻在前面不动（真机）。全文松开上屏。
+                const TAIL_CHARS: usize = 28;
+                let count = self.partial.chars().count();
+                if count > TAIL_CHARS {
+                    let tail: String = self.partial.chars().skip(count - TAIL_CHARS).collect();
+                    Some(format!("🎙 …{tail}"))
+                } else {
+                    Some(format!("🎙 {}", self.partial))
+                }
             }
         }
     }
