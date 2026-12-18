@@ -221,6 +221,25 @@ impl Router {
         }
     }
 
+    /// 另一会话报来可编辑焦点 / 模式变化，说明前台已切到别的应用：
+    /// 鼠标段没有键盘路的失焦松开通知，在这里立刻作废，别继续录、
+    /// 浮窗停旧锚点、文本整份丢弃。键盘段靠 DLL 失焦发松开收尾，
+    /// 不在这里动（双触发连带：两路失焦都收尾，路径不同）。
+    pub(super) fn cancel_mouse_voice_if_focus_moved(&mut self, session: SessionId) {
+        if self.voice_trigger != Some(VoiceTrigger::Mouse) {
+            return;
+        }
+        if let Some(owner) = self.voice.active_session()
+            && owner != session
+        {
+            tracing::info!(?owner, ?session, "前台切到别的应用，鼠标语音段作废");
+            self.cancel_voice_focus_lost(owner);
+            self.voice_trigger = None;
+            self.refresh_voice_prompt();
+            self.sync_mouse_gate();
+        }
+    }
+
     /// 焦点丢失 / 切走输入法：正在录的立刻作废、待上屏的语音文本一并丢，
     /// 绝不延迟落进下一个输入框。组句前缀也不交回（焦点已不在原处）。
     pub(super) fn cancel_voice_focus_lost(&mut self, session: SessionId) {
@@ -575,6 +594,7 @@ impl Router {
                         right: pos.0,
                         bottom: pos.1.saturating_add(20),
                     };
+                    self.voice_mouse_foreground_pid = Some(self.mouse_hook.foreground_pid());
                     self.handle_voice_key_at(
                         session,
                         true,
@@ -589,6 +609,25 @@ impl Router {
                 }
             }
         }
+        // 鼠标段录音中前台切走（Alt+Tab 到别的应用）：立刻作废收浮窗。
+        // 另一应用的 SyncMode / ModeChanged 也会取消，但切到没青简
+        // 会话的应用时没人报消息（真机：第一次切浮窗不消失），靠这里盯。
+        // 本进程窗口（状态条菜单）不算切走；查不到前台（0）不误杀。
+        if self.voice_trigger == Some(VoiceTrigger::Mouse)
+            && let Some(owner) = self.voice.active_session()
+            && let Some(start_pid) = self.voice_mouse_foreground_pid
+            && start_pid != 0
+        {
+            let now_pid = self.mouse_hook.foreground_pid();
+            if now_pid != 0 && now_pid != start_pid && now_pid != std::process::id() {
+                tracing::info!(?owner, start_pid, now_pid, "前台切走，鼠标语音段作废");
+                self.cancel_voice_focus_lost(owner);
+                self.voice_trigger = None;
+                self.voice_mouse_foreground_pid = None;
+                self.refresh_voice_prompt();
+                self.sync_mouse_gate();
+            }
+        }
         let Some(outcome) = self.voice.advance() else {
             // 还在说话 / 等结果：Partial 变了就刷新浮窗。
             self.refresh_voice_prompt();
@@ -596,6 +635,7 @@ impl Router {
         };
         // 这一段结束了（上屏或出错）：先收提示浮窗。
         self.voice_trigger = None;
+        self.voice_mouse_foreground_pid = None;
         self.refresh_voice_prompt();
         match outcome {
             VoiceOutcome::Final { session, text } => {

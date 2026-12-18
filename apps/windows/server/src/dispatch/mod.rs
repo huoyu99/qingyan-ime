@@ -244,6 +244,10 @@ pub struct Router {
     /// `config.voice` 比：热加载先把新配置整份换进 `config` 再调
     /// `configure_voice`，那样永远相等、热更新恒早退。
     applied_voice: Option<VoiceConfig>,
+
+    /// 鼠标段开录时前台应用的进程号：录音中每拍比对，切走就作废
+    /// （切到没青简会话的应用时没有任何消息报来，只能自己盯）。
+    voice_mouse_foreground_pid: Option<u32>,
 }
 
 impl Router {
@@ -311,6 +315,7 @@ impl Router {
             voice_trigger: None,
             voice_retrigger: None,
             applied_voice: None,
+            voice_mouse_foreground_pid: None,
         }
     }
 

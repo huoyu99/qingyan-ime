@@ -127,6 +127,7 @@ impl Router {
                 vietnamese,
             } => {
                 tracing::debug!(?session, english, vietnamese, "输入模式");
+                self.cancel_mouse_voice_if_focus_moved(session);
                 self.handle_mode_changed(session, english, vietnamese);
                 None
             }
@@ -144,6 +145,9 @@ impl Router {
                 // 不能把 mode_session 从真输入框（或语音中的会话）
                 // 手里抢走，否则门控与 Final 落点都跟着错位。
                 // 语音进行中非语音会话的 SyncMode 同样不抢占。
+                if editable {
+                    self.cancel_mouse_voice_if_focus_moved(session);
+                }
                 let voice_owner = self.voice.active_session();
                 if editable && voice_owner.is_none_or(|owner| owner == session) {
                     self.activate_mode(session);

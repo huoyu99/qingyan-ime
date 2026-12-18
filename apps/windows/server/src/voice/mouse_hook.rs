@@ -779,6 +779,19 @@ impl MouseHook {
     pub fn drain(&mut self) -> Vec<MouseVoice> {
         self.events.try_iter().collect()
     }
+
+    /// 当前前台窗口的进程号，查不到为 0。Router 拿它盯鼠标段录音中
+    /// 前台有没有切走（切到没装青简会话的应用时没有任何消息报来）。
+    pub fn foreground_pid(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            windows_imp::foreground_pid()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -798,14 +811,14 @@ mod windows_imp {
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
-    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, HHOOK, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, MsgWaitForMultipleObjects,
-        PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SetWindowsHookExW,
-        UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
-        WM_RBUTTONUP,
+        CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW,
+        QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_MOUSEMOVE,
+        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
     };
 
     use super::{HEARTBEAT_STALE_MS, HookShared, INSTALL_WARN_INTERVAL_MS, WATCHDOG_INTERVAL_MS};
@@ -1106,6 +1119,38 @@ mod windows_imp {
         unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0 }
     }
 
+    /// 当前前台窗口的进程号，查不到为 0。
+    pub(super) fn foreground_pid() -> u32 {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.is_invalid() {
+            return 0;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(foreground, Some(&mut pid)) };
+        pid
+    }
+
+    /// 指针落点窗口与前台窗口是不是同一进程（本进程窗口也算）。
+    fn pointer_over_foreground(pos: (i32, i32)) -> bool {
+        let point = POINT { x: pos.0, y: pos.1 };
+        let under = unsafe { WindowFromPoint(point) };
+        if under.is_invalid() {
+            return false;
+        }
+        let mut under_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(under, Some(&mut under_pid)) };
+        if under_pid == std::process::id() {
+            return true;
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.is_invalid() {
+            return false;
+        }
+        let mut foreground_pid = 0u32;
+        unsafe { GetWindowThreadProcessId(foreground, Some(&mut foreground_pid)) };
+        under_pid != 0 && under_pid == foreground_pid
+    }
+
     /// 处理一个鼠标事件，返回要不要吞掉。自己注入的与别人注入的一律放行。
     fn handle_event(shared: &Arc<HookShared>, message: u32, lparam: LPARAM) -> bool {
         if !matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE) {
@@ -1127,6 +1172,16 @@ mod windows_imp {
             return false;
         }
         let pos = (info.pt.x, info.pt.y);
+        // 门控只认焦点会话，指针落点也得在前台应用上：光标在 A 输入框、
+        // 鼠标却在 B 窗口 / 桌面上右键长按，不接管，放行给 B 出菜单，
+        // 别为 A 开录、文本落回 A。本进程窗口（候选窗 / 状态条）放行接管。
+        // 查不到落点窗口时按不接管处理（菜单照常，宁可不录不误录）。
+        if message == WM_RBUTTONDOWN
+            && !shared.active.load(Ordering::Relaxed)
+            && !pointer_over_foreground(pos)
+        {
+            return false;
+        }
         let now_ms = shared.now_ms();
         let action = shared.with_machine(|machine| match message {
             WM_RBUTTONDOWN => machine.on_right_down(shared.gate.current(), pos, now_ms),
