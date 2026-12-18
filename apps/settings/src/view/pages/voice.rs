@@ -6,8 +6,8 @@
 
 use bamboo_slip::taffy::{FlexDirection, NodeId, Style};
 use bamboo_slip::{
-    Button, ProgressBar, RenderError, SettingRow, TextField, Ui, Visual, group, paragraph,
-    section_title,
+    Button, KeyRecorder, ProgressBar, RenderError, SettingRow, TextField, Ui, Visual, group,
+    paragraph, section_title,
 };
 use qingjian_platform::VoiceProvider;
 
@@ -16,6 +16,7 @@ use crate::jobs::voice_model::{
     FailReason, MODEL_BYTES, ModelInstall, VoiceModelState, install_state, model_dir,
 };
 use crate::message::{FieldId, Message};
+use crate::shortcut::Shortcut;
 use crate::view::Page;
 use crate::view::parts::actions::with_notice;
 use crate::view::parts::controls::{switch, toggle_info};
@@ -30,23 +31,36 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     let off = !config.enabled;
     let mut out = Vec::new();
 
-    // 触发：总开关永远可拨，鼠标与热键随总开关一起禁用
-    let hotkey_current = config
-        .hotkey
-        .map(|hotkey| hotkey.label())
-        .unwrap_or_else(|| tr("voice.hotkey_unset").to_owned());
-    let hotkey_info = tr_args("voice.hotkey_info", &[("current", &hotkey_current)]);
-    // 先把输入框行建好再套 with_notice：两个调用都要 &mut ui，嵌套写会双借用
-    let hotkey_row = field_row(
-        ui,
-        page,
-        FieldId::VoiceHotkey,
-        tr("voice.hotkey"),
-        Some(&hotkey_info),
-        "control+shift+space",
-        false,
-        off,
-    )?;
+    // 触发：总开关永远可拨，鼠标与热键随总开关一起禁用。
+    // 热键点一下按键盘录入（Esc 取消、Delete 清空禁用），不再手写文本
+    let hotkey_current = Shortcut::Voice.current(&page.settings.config);
+    let recorder = KeyRecorder::new(&hotkey_current)
+        .prompt(Shortcut::Voice.prompt())
+        .width(FIELD_WIDTH)
+        .disabled(off)
+        .recording(page.settings.recording == Some(Shortcut::Voice))
+        .build(
+            ui,
+            theme,
+            ("recorder", Shortcut::Voice),
+            Message::Record(Shortcut::Voice),
+            |press| Message::Recorded(Shortcut::Voice, press.clone()),
+            Message::StopRecording,
+        )?;
+    let clear = Button::new(tr("voice.hotkey_clear"))
+        .disabled(off || config.hotkey.is_none())
+        .build(
+            ui,
+            theme,
+            "voice-hotkey-clear",
+            Message::set("voice", "hotkey", ""),
+        )?;
+    let hotkey_controls = button_row(ui, page, &[recorder, clear])?;
+    // 先把行建好再套 with_notice：两个调用都要 &mut ui，嵌套写会双借用；
+    // notice 槽与 Shortcut::title 一致，录制报错才显示在这行下
+    let hotkey_row = SettingRow::new(tr("voice.hotkey"))
+        .info(tr("voice.hotkey_info"))
+        .control(hotkey_controls);
     let rows = vec![
         toggle_info(
             ui,
@@ -66,7 +80,7 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
             config.mouse_trigger,
             off,
         )?,
-        with_notice(ui, page, hotkey_row, "voice")?,
+        with_notice(ui, page, hotkey_row, Shortcut::Voice.title())?,
     ];
     out.push(section_title(ui, theme, tr("voice.section_trigger"))?);
     out.push(group(ui, theme, &rows)?);

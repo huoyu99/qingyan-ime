@@ -26,6 +26,8 @@ pub const TOKENS_FILE: &str = "tokens.txt";
 pub const MODEL_BYTES: u64 = 239_233_841;
 
 /// 下载包大小的约数（字节），只用于确认态与进度总量的显示。
+// 下载源未接（托管未定），以下为下载接线预留，暂时未用。
+#[allow(dead_code)]
 pub const DOWNLOAD_BYTES: u64 = 163_000_000;
 
 /// 离线模型在 `UserDirs::models()` 下的子目录名，与 Server 侧一致。
@@ -75,12 +77,16 @@ pub enum VoiceModelState {
 
 impl VoiceModelState {
     /// 正在下或正在校验：这时按钮是「取消」，不能再开新的一趟。
+    // 下载源未接，预留。
+    #[allow(dead_code)]
     pub fn busy(&self) -> bool {
         matches!(self, Self::Downloading { .. } | Self::Verifying)
     }
 }
 
 /// 下载失败的原因，界面按它翻成人话。
+// 下载源未接，Checksum/Network/Io 为接线预留。
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailReason {
     /// 下载源还没配置（托管未定），不是用户的网络问题。
@@ -96,6 +102,8 @@ pub enum FailReason {
 }
 
 /// 状态机的事件。转移规则在 [`transition`]，纯逻辑，单测覆盖。
+// 下载源未接，Progress/Verify 为接线预留。
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceModelEvent {
     /// 点「下载模型」/「重试」：先进确认态，不直接下。
@@ -196,6 +204,8 @@ pub fn install_state(dir: &Path) -> ModelInstall {
 
 /// 核对下载包的 SHA256：期望值没配是「下载源未配置」，对不上整包作废。
 /// 实际算哈希在传输层（源定下来后接），这里只管判定，方便单测。
+// 下载源未接，预留。
+#[allow(dead_code)]
 pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<(), FailReason> {
     if expected_hex.trim().is_empty() {
         return Err(FailReason::NotConfigured);

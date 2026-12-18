@@ -1,7 +1,9 @@
 //! 录快捷键：哪几项能录、按下的键能不能用（缺修饰键、跟别的撞了），以及各平台给人看的写法。
 
 use bamboo_slip::{KeyCode, KeyPress};
-use qingjian_platform::{CommitKey, Config, KeyCombo, Modifiers, QuickSelectKeys};
+use qingjian_platform::{
+    CommitKey, Config, KeyCombo, Modifiers, QuickSelectKeys, VoiceHotkey, VoiceKey,
+};
 
 use crate::i18n::{tr, tr_args};
 use crate::support::Feature;
@@ -36,11 +38,13 @@ pub enum Shortcut {
     NextWord,
     /// 组句时以词定字：按一下取高亮候选的第一个字，带 Shift 取最后一个字。
     PickChar,
+    /// 语音页键盘触发键（`[voice] hotkey`）：修饰键 + 空格 / 字母 / 数字 / 句号，录制中按 Delete 清空禁用。
+    Voice,
 }
 
 impl Shortcut {
     #[cfg(test)]
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Translation,
         Self::TranslationSecond,
         Self::TranslateSelection,
@@ -57,6 +61,7 @@ impl Shortcut {
         Self::SingleChars,
         Self::NextWord,
         Self::PickChar,
+        Self::Voice,
     ];
 
     pub fn title(self) -> &'static str {
@@ -77,6 +82,7 @@ impl Shortcut {
             Self::SingleChars => tr("shortcut.single_chars"),
             Self::NextWord => tr("shortcut.next_word"),
             Self::PickChar => tr("shortcut.pick_char"),
+            Self::Voice => tr("voice.hotkey"),
         }
     }
 
@@ -99,6 +105,7 @@ impl Shortcut {
             Self::SingleChars => ("shortcut", "single_chars"),
             Self::NextWord => ("shortcut", "next_word"),
             Self::PickChar => ("shortcut", "pick_char"),
+            Self::Voice => ("voice", "hotkey"),
         }
     }
 
@@ -118,6 +125,7 @@ impl Shortcut {
                 tr("shortcut.prompt_symbol")
             }
             Self::CommitCandidate | Self::CommitRaw => tr("shortcut.prompt_commit"),
+            Self::Voice => tr("voice.hotkey_prompt"),
         }
     }
 
@@ -158,6 +166,11 @@ impl Shortcut {
                 .pick_char
                 .map(combo_label)
                 .unwrap_or_else(|| tr("shortcuts.unset").to_owned()),
+            Self::Voice => config
+                .voice
+                .hotkey
+                .map(voice_label)
+                .unwrap_or_else(|| tr("voice.hotkey_unset").to_owned()),
         }
     }
 
@@ -460,6 +473,29 @@ impl Shortcut {
                 }
                 Ok(combo.key_string())
             }
+            Self::Voice => {
+                // 录制中按 Delete / Backspace：清空，禁用键盘触发（只剩鼠标长按）
+                if matches!(press.key, KeyCode::Delete | KeyCode::Backspace) {
+                    return Ok(String::new());
+                }
+                if modifiers.is_empty() {
+                    return Err(tr("shortcut.need_modifier").to_owned());
+                }
+                // 带 Alt / Win 进不了 Windows 击键 sink，录了也不会触发，直接不收
+                if modifiers.option || modifiers.command {
+                    return Err(tr("voice.hotkey_alt_win").to_owned());
+                }
+                let key = match &press.key {
+                    KeyCode::Space => VoiceKey::Space,
+                    KeyCode::Character(text) => single(text)
+                        .map(|key| key.to_ascii_lowercase())
+                        .filter(|key| key.is_ascii_alphanumeric() || *key == '.')
+                        .map(VoiceKey::Char)
+                        .ok_or(tr("voice.hotkey_bad"))?,
+                    _ => return Err(tr("voice.hotkey_bad").to_owned()),
+                };
+                Ok(VoiceHotkey { modifiers, key }.key_string())
+            }
             Self::Translation | Self::TranslationSecond => {
                 if modifiers.is_empty() {
                     return Err(tr("shortcut.hold_modifier").to_owned());
@@ -526,6 +562,31 @@ fn digits(modifiers: Modifiers) -> String {
         "shortcut.digits",
         &[("modifiers", &modifiers_label(modifiers))],
     )
+}
+
+/// 语音触发键给人看的写法：`ctrl+num1` / `ctrl+shift+space`，不用符号（yu 2026-12-18）。
+/// 数字写 `numN`，句号写 `period`，字母小写。只改显示，配置写法不变。
+fn voice_label(hotkey: VoiceHotkey) -> String {
+    let mut names = Vec::new();
+    if hotkey.modifiers.control {
+        names.push("ctrl".to_owned());
+    }
+    if hotkey.modifiers.shift {
+        names.push("shift".to_owned());
+    }
+    if hotkey.modifiers.option {
+        names.push("alt".to_owned());
+    }
+    if hotkey.modifiers.command {
+        names.push("win".to_owned());
+    }
+    names.push(match hotkey.key {
+        VoiceKey::Space => "space".to_owned(),
+        VoiceKey::Char(key) if key.is_ascii_digit() => format!("num{key}"),
+        VoiceKey::Char('.') => "period".to_owned(),
+        VoiceKey::Char(key) => key.to_ascii_lowercase().to_string(),
+    });
+    names.join("+")
 }
 
 fn combo_label(combo: KeyCombo) -> String {
@@ -778,5 +839,48 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn voice_recorder_takes_combo_space_and_delete_clears() {
+        let config = Config::default();
+        let ctrl_shift = Held {
+            control: true,
+            shift: true,
+            ..Held::default()
+        };
+        assert_eq!(Shortcut::Voice.config_key(), ("voice", "hotkey"));
+        assert_eq!(
+            Shortcut::Voice.accept(&KeyPress::new(KeyCode::Space, ctrl_shift), &config),
+            Ok("control+shift+space".to_owned())
+        );
+        assert_eq!(
+            Shortcut::Voice.accept(&press("V", ctrl_shift), &config),
+            Ok("control+shift+v".to_owned())
+        );
+        // Delete 清空禁用；Esc 由录键控件拦截取消，不到这里
+        assert_eq!(
+            Shortcut::Voice.accept(&KeyPress::new(KeyCode::Delete, Held::default()), &config),
+            Ok(String::new())
+        );
+        // 无修饰键、带 Alt 都不收，录制接着等
+        assert!(
+            Shortcut::Voice
+                .accept(&KeyPress::new(KeyCode::Space, Held::default()), &config)
+                .is_err()
+        );
+        assert!(Shortcut::Voice.accept(&press("v", alt()), &config).is_err());
+    }
+
+    #[test]
+    fn voice_label_uses_text_not_symbols() {
+        let parse = |text: &str| text.parse::<VoiceHotkey>().unwrap();
+        assert_eq!(voice_label(parse("control+1")), "ctrl+num1");
+        assert_eq!(
+            voice_label(parse("control+shift+space")),
+            "ctrl+shift+space"
+        );
+        assert_eq!(voice_label(parse("control+v")), "ctrl+v");
+        assert_eq!(voice_label(parse("shift+.")), "shift+period");
     }
 }

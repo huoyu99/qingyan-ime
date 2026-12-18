@@ -2,7 +2,6 @@
 
 use bamboo_slip::TextEdit;
 use qingjian_core::CustomRule;
-use qingjian_platform::VoiceHotkey;
 
 use super::Settings;
 use crate::i18n::{tr, tr_args};
@@ -28,13 +27,6 @@ impl Settings {
             FieldId::VocabularySearch => String::new(),
             // 屏蔽词输入框每次都是空的，等这一条敲完再提交
             FieldId::BlockedWord => String::new(),
-            // 语音触发键显示配置里的写法，没设置（空串禁用）就是空的
-            FieldId::VoiceHotkey => self
-                .config
-                .voice
-                .hotkey
-                .map(|hotkey| hotkey.key_string())
-                .unwrap_or_default(),
             // 云端密钥和云服务页的密钥一样不回显
             FieldId::VoiceApiKey => String::new(),
             FieldId::PhraseCode | FieldId::PhraseWeight | FieldId::PhraseText => return,
@@ -90,7 +82,6 @@ impl Settings {
                 self.write("predict", id.key(), text);
                 self.notice = Some(("cloud", tr("cloud.key_saved").to_owned()));
             }
-            FieldId::VoiceHotkey => self.commit_voice_hotkey(&text),
             FieldId::VoiceApiKey if text.is_empty() => {}
             FieldId::VoiceApiKey if text.chars().any(|c| !c.is_ascii_graphic()) => {
                 self.notice = Some(("voice-cloud", tr("voice.bad_key").to_owned()));
@@ -104,36 +95,6 @@ impl Settings {
             }
         }
         self.reset_field(id);
-    }
-
-    /// 存语音触发键：空串禁用键盘触发（只剩鼠标长按）；认得出的按规范写法存；
-    /// 认不出的提示一句、不存，输入框换回配置里的值。带 Alt / Win 的组合在
-    /// Windows 上进不了击键 sink、实际不会触发，存是存，额外提醒一句。
-    fn commit_voice_hotkey(&mut self, text: &str) {
-        match parse_voice_hotkey(text) {
-            Ok(value) => {
-                let current = self
-                    .config
-                    .voice
-                    .hotkey
-                    .map(|hotkey| hotkey.key_string())
-                    .unwrap_or_default();
-                let changed = value != current;
-                if changed {
-                    self.write("voice", FieldId::VoiceHotkey.key(), value.clone());
-                }
-                // 只在刚改成这种组合时提醒：换页补存会把每个输入框都 commit 一遍
-                if changed
-                    && let Ok(hotkey) = value.parse::<VoiceHotkey>()
-                    && !hotkey.usable_on_windows()
-                {
-                    self.notice = Some(("voice", tr("voice.hotkey_alt_win").to_owned()));
-                }
-            }
-            Err(()) => {
-                self.notice = Some(("voice", tr("voice.hotkey_bad").to_owned()));
-            }
-        }
     }
 
     /// 加一条或删一条屏蔽词：`add` 为真加、为假删。列表变了才写配置。
@@ -186,18 +147,6 @@ impl Settings {
     }
 }
 
-/// 语音触发键输入框的校验：空串是禁用（存空串），其余要能解析成
-/// [`VoiceHotkey`]，存规范写法（`ctrl+space` 存成 `control+space`）。
-fn parse_voice_hotkey(text: &str) -> Result<String, ()> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(String::new());
-    }
-    text.parse::<VoiceHotkey>()
-        .map(|hotkey| hotkey.key_string())
-        .map_err(|_| ())
-}
-
 /// 输入框里的几条规则：认得出的（规范写法、去重）与认不出的原文。等号两边的空格、全角等号都认，
 /// 规则之间空格、逗号、顿号、分号隔开都行。
 fn parse_custom_rules(text: &str) -> (Vec<String>, Vec<String>) {
@@ -222,30 +171,12 @@ fn parse_custom_rules(text: &str) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_custom_rules, parse_voice_hotkey};
+    use super::parse_custom_rules;
 
     #[test]
     fn custom_rules_are_normalized_and_bad_ones_reported() {
         let (rules, bad) = parse_custom_rules("ian = iang，FA=hua  ian＝iang zh=ang");
         assert_eq!(rules, ["ian=iang", "fa=hua"]);
         assert_eq!(bad, ["zh=ang"]);
-    }
-
-    #[test]
-    fn voice_hotkey_empty_disables_and_valid_is_canonicalized() {
-        assert_eq!(parse_voice_hotkey(""), Ok(String::new()));
-        assert_eq!(parse_voice_hotkey("   "), Ok(String::new()));
-        assert_eq!(
-            parse_voice_hotkey("ctrl+shift+space"),
-            Ok("control+shift+space".to_owned())
-        );
-        assert_eq!(parse_voice_hotkey(" Ctrl+V "), Ok("control+v".to_owned()));
-    }
-
-    #[test]
-    fn voice_hotkey_rejects_garbage() {
-        for text in ["space", "ctrl+enter", "ctrl+-", "hyper+space", "ctrl+"] {
-            assert_eq!(parse_voice_hotkey(text), Err(()), "{text}");
-        }
     }
 }
