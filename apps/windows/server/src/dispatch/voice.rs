@@ -889,6 +889,20 @@ mod tests {
 
     // ---- batch35 自动测试补齐：门控 / 迟滞 / 双触发判定（纯逻辑） ----
 
+    struct AvailableTranscriber;
+    impl qingjian_core::voice::Transcriber for AvailableTranscriber {
+        fn available(&self) -> bool {
+            true
+        }
+        fn start(&mut self, _sample_rate: u32) {}
+        fn feed(&mut self, _samples: &[i16]) {}
+        fn finish(&mut self) {}
+        fn cancel(&mut self) {}
+        fn poll(&mut self) -> Option<qingjian_core::voice::TranscriptEvent> {
+            None
+        }
+    }
+
     fn router_with(app: &str) -> (Router, SessionId) {
         let mut router = Router::new(
             qingjian_core::Engine::new(qingjian_dictionary::Dictionary::default()),
@@ -911,6 +925,8 @@ mod tests {
         router.ime_active = true;
         router.config.voice.enabled = true;
         router.config.voice.mouse_trigger = true;
+        // 门控含识别可用性（batch45）：测试路由器装可用识别方
+        router.voice.set_transcriber(Box::new(AvailableTranscriber));
         (router, session)
     }
 
