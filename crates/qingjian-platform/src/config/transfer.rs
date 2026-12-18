@@ -84,7 +84,13 @@ mod tests {
         let exported = export_settings(HERE).unwrap();
         assert!(exported.contains("# 我的注释"));
         assert!(exported.contains("page_size = 5"));
-        for gone in ["sk-here", "sk-voice-here", "x = 10", "custom_phrases", "地址"] {
+        for gone in [
+            "sk-here",
+            "sk-voice-here",
+            "x = 10",
+            "custom_phrases",
+            "地址",
+        ] {
             assert!(!exported.contains(gone), "{gone}");
         }
     }

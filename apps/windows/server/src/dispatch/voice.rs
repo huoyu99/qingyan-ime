@@ -63,9 +63,7 @@ impl Router {
         // 识别方、不卸装钩子、不作废正在进行的一段（热加载每秒看
         // 配置，无关字段变化不该把录音掐掉）。首次装配 applied_voice
         // 为 None，不早退。
-        if self.applied_voice.as_ref() == Some(config)
-            && self.voice_user_dirs.as_ref() == user
-        {
+        if self.applied_voice.as_ref() == Some(config) && self.voice_user_dirs.as_ref() == user {
             return;
         }
         self.applied_voice = Some(config.clone());
