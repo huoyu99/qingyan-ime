@@ -248,6 +248,10 @@ pub struct Router {
     /// 鼠标段开录时前台应用的进程号：录音中每拍比对，切走就作废
     /// （切到没青简会话的应用时没有任何消息报来，只能自己盯）。
     voice_mouse_foreground_pid: Option<u32>,
+
+    /// 语音不可用 / 没开始成时浮窗短暂显示的原因（文字、显示到何时）：
+    /// 键盘触发没反馈用户只会以为坏了；右键路靠门控关着出菜单反馈。
+    voice_notice: Option<(String, Instant)>,
 }
 
 impl Router {
@@ -316,6 +320,7 @@ impl Router {
             voice_retrigger: None,
             applied_voice: None,
             voice_mouse_foreground_pid: None,
+            voice_notice: None,
         }
     }
 

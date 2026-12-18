@@ -124,6 +124,9 @@ impl Router {
             && self.ime_active
             && self.config.voice.enabled
             && self.config.voice.mouse_trigger
+            // 识别方不可用（模型没下载等）不接管右键：长按照常出菜单，
+            // 别吞了菜单又零反馈（默认配置模型未下载正是这个状态）。
+            && self.voice.available()
             && self.sessions.get(&session).is_some_and(|info| {
                 !info.private
                     && !app_excluded_from_voice(info.app.as_deref())
@@ -333,7 +336,12 @@ impl Router {
                     active = self.voice.is_active_for(session),
                     "语音浮窗锚点补发"
                 );
-                if self.voice.is_active_for(session) {
+                if self.voice.is_active_for(session)
+                    || self
+                        .voice_notice
+                        .as_ref()
+                        .is_some_and(|(_, until)| Instant::now() < *until)
+                {
                     // 锚点补发到了（像样与否都算 DLL 量完了）：结束等待，
                     // 浮窗立刻显示——像样贴光标，不像样 / 没量到用鼠标兜底。
                     self.voice_prompt_anchor_wait = None;
@@ -407,7 +415,16 @@ impl Router {
     /// 文字没变不重画；不在语音中收起。没有锚点（老 DLL 没报 rect 且没组句过）
     /// 就不摆，语音本身不受影响。
     fn refresh_voice_prompt(&mut self) {
-        let text = self.voice.prompt_text();
+        let text = self
+            .voice
+            .prompt_text()
+            .or_else(|| match &self.voice_notice {
+                Some((notice, until)) if Instant::now() < *until => Some(notice.clone()),
+                _ => None,
+            });
+        if text.is_none() {
+            self.voice_notice = None;
+        }
         // 右键触发等光标锚点中：浮窗先不摆，录音照常。锚点补发到会清
         // 等待并走到这里立刻显示；超时未到清等待，用鼠标位置兜底显示。
         // 这一段已结束（text 为空）也清等待，别留给下一段。
@@ -421,6 +438,7 @@ impl Router {
             tracing::info!("语音浮窗光标锚点超时未到，用鼠标位置兜底显示");
         }
         // 文字没变但锚点变了（贴光标的补发）也要重摆；都没变才跳过。
+        // 原因提示同样靠锚点补发贴光标：没开始成时 DLL 也补发。
         let anchor = self.voice_prompt_rect.or(self.last_rect);
         // 文字与锚点都没变也定期重摆：候选窗被别处收掉 / 画失败时
         // 记录还以为显示着，不重摆浮窗就一直消失（真机：刚说话就没了）。
@@ -544,7 +562,11 @@ impl Router {
             if let Some(reason) =
                 unavailable_reason(&self.config.voice, self.voice_user_dirs.as_ref(), false)
             {
-                self.voice.set_status(reason);
+                self.voice.set_status(reason.clone());
+                self.voice_notice = Some((reason, Instant::now() + Duration::from_secs(3)));
+                // 先等光标锚点补发再显示，免得先贴鼠标再跳光标（真机）；
+                // 超时没补发用退路锚点显示，同右键浮窗等待。
+                self.voice_prompt_anchor_wait = Some(Instant::now());
             }
             return;
         }
@@ -558,11 +580,20 @@ impl Router {
             None
         };
         if self.voice.key_down(session) {
+            self.voice_notice = None;
             self.voice_prefix = prefix.map(|text| (session, text));
             self.ensure_focus(session);
-        } else if let Some(text) = prefix {
-            // 没开始成（录音开不起来）：落定的拼音照样交回，别丢字。
-            self.deliver_voice_text(session, text);
+        } else {
+            // 没开始成（录音开不起来等）：原因浮窗短暂显示，别零反馈。
+            if let Some(status) = self.voice.status() {
+                let status = status.to_owned();
+                self.voice_notice = Some((status, Instant::now() + Duration::from_secs(3)));
+                self.voice_prompt_anchor_wait = Some(Instant::now());
+            }
+            if let Some(text) = prefix {
+                // 没开始成（录音开不起来）：落定的拼音照样交回，别丢字。
+                self.deliver_voice_text(session, text);
+            }
         }
     }
 

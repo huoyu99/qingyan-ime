@@ -155,8 +155,11 @@ impl ITfEditSession_Impl for VoiceAnchorSession_Impl {
             if let Some(private) = private {
                 apply_privacy(&self.shared, &self.engine, private);
             }
-            if !self.shared.voice_active() || self.shared.is_private() {
-                log("voice anchor session: voice ended or private, skipped");
+            // 不再要求语音进行中：模型缺失等没开始成时 Server 浮窗显示
+            // 原因提示，同样要贴光标（真机：提示跟鼠标）。迟到的补发
+            // Server 只在语音中 / 提示显示中才收，不会重开录音。
+            if self.shared.is_private() {
+                log("voice anchor session: private, skipped");
                 return;
             }
             let Some(rect) = caret_rect(&self.context, ec) else {
