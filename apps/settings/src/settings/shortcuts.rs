@@ -61,7 +61,9 @@ impl Settings {
             );
         }
         if Feature::ExtraPageKeys.here() {
-            self.write_list("shortcut", "extra_page_keys", &[]);
+            // 恢复默认与配置缺省一致：主翻页 - =（上面 PAGE_KEY_OPTIONS[0]），
+            // 额外翻页键 [] 开着。
+            self.write_list("shortcut", "extra_page_keys", &["[]".to_owned()]);
         }
         if Feature::TogglePunctuation.here() {
             self.write("shortcut", "toggle_punctuation", "");

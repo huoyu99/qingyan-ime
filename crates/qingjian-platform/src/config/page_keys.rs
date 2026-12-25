@@ -1,4 +1,4 @@
-//! 可同时启用的额外翻页键；只接受已提供的三组符号，不改变主翻页键设置。
+//! 可同时启用的额外翻页键；只接受已提供的三组符号，与主翻页键并存。
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +7,31 @@ use super::PAGE_KEY_OPTIONS;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<String>", into = "Vec<String>")]
 pub struct PageKeys(u8);
+
+/// 缺省额外翻页键：`[ ]`。主翻页键缺省改 `-` `=` 后，老习惯的方括号
+/// 靠这一组继续翻页；配置里显式写 `extra_page_keys = []` 的存量用户
+/// 不受影响（显式值优先，不会被缺省覆盖）。
+/// 位下标与 [`PAGE_KEY_OPTIONS`] 里 `"[]"` 的位置（第 2 项）对应，
+/// 重排选项时同步改这里，下面的测试会拦住对不上的情况。
+pub const DEFAULT_EXTRA_PAGE_KEYS: PageKeys = PageKeys(1 << 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_extra_is_brackets_only() {
+        assert!(DEFAULT_EXTRA_PAGE_KEYS.contains("[]"));
+        assert!(!DEFAULT_EXTRA_PAGE_KEYS.contains("-="));
+        assert!(!DEFAULT_EXTRA_PAGE_KEYS.contains(",."));
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('['), Some(-1));
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step(']'), Some(1));
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('-'), None);
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('='), None);
+        let written: Vec<String> = DEFAULT_EXTRA_PAGE_KEYS.into();
+        assert_eq!(written, ["[]"]);
+    }
+}
 
 impl PageKeys {
     pub fn contains(self, pair: &str) -> bool {
