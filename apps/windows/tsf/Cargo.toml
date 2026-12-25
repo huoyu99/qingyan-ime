@@ -50,7 +50,8 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
-    # 冒烟测试用 PrintWindow 给候选窗截个图（这个绑定在 windows crate 里归在 Storage::Xps 下）；
-    # 只有 `#[cfg(test)]` 的代码用，不进 DLL。
+    # 真 IPC 单测建假 Named Pipe server 用 PIPE_ACCESS_DUPLEX（归 Storage::FileSystem）；
+    # 冒烟测试用 PrintWindow 给候选窗截个图（归 Storage::Xps）。都只有测试代码用。
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
 ] }

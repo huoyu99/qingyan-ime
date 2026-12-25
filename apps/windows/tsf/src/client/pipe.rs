@@ -51,6 +51,20 @@ impl Write for PipeStream {
         let deadline = Instant::now() + IO_TIMEOUT;
         loop {
             match self.file.write(buf) {
+                // NOWAIT 字节管道写满时可能报 ERROR_NO_DATA，也可能短写到 0，
+                // 两种都按「暂时写不进」等到截止，与读路径同判。
+                Err(error)
+                    if !buf.is_empty()
+                        && error.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "pipe write timeout",
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 Ok(0) if !buf.is_empty() => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(
@@ -86,7 +100,12 @@ pub fn connect_default() -> io::Result<PipeStream> {
             "the pipe server is not our qingjian-server",
         ));
     }
-    // 切非阻塞：读写带截止时间，Server 卡住不冻宿主 UI 线程。
+    into_nonblocking(file)
+}
+
+/// 切非阻塞：读写带截止时间，Server 卡住不冻宿主 UI 线程。
+/// 单独拆出来给真 IPC 单测用假 server 走同一条路径（含权限兼容）。
+fn into_nonblocking(file: File) -> io::Result<PipeStream> {
     let mode: NAMED_PIPE_MODE = PIPE_READMODE_BYTE | PIPE_NOWAIT;
     unsafe { SetNamedPipeHandleState(HANDLE(file.as_raw_handle()), Some(&mode), None, None) }
         .map_err(io::Error::other)?;
@@ -112,5 +131,90 @@ pub fn connect(name: &str) -> io::Result<File> {
             }
             result => return result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::io::FromRawHandle;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+
+    use super::*;
+
+    /// 假 Named Pipe server + 按产品路径连上的客户端（CLIENT_ACCESS 权限、
+    /// 切 PIPE_NOWAIT）。权限不兼容时 into_nonblocking 在这里就红，
+    /// 不用等真机连不上才发现。
+    fn fake_pair(tag: &str) -> (File, PipeStream) {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            r"\\.\pipe\qingyan-acceptance-{tag}-{}-{seq}",
+            std::process::id()
+        );
+        let handle = unsafe {
+            CreateNamedPipeW(
+                &HSTRING::from(name.as_str()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(!handle.is_invalid(), "建假管道失败");
+        let server = unsafe { File::from_raw_handle(handle.0) };
+        let client = into_nonblocking(connect(&name).expect("按 DLL 权限连假管道"))
+            .expect("切非阻塞（权限兼容）");
+        (server, client)
+    }
+
+    #[test]
+    fn echo_roundtrip_over_real_pipe() {
+        let (mut server, mut client) = fake_pair("echo");
+        let echo = std::thread::spawn(move || {
+            let mut buf = [0u8; 5];
+            server.read_exact(&mut buf).unwrap();
+            server.write_all(&buf).unwrap();
+        });
+        client.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello");
+        echo.join().unwrap();
+    }
+
+    #[test]
+    fn silent_server_read_times_out() {
+        let (_server, mut client) = fake_pair("silent-read");
+        let start = Instant::now();
+        let mut buf = [0u8; 4];
+        let error = client.read_exact(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(start.elapsed() >= Duration::from_millis(1900));
+        assert!(start.elapsed() < Duration::from_secs(6));
+    }
+
+    #[test]
+    fn unread_server_write_times_out() {
+        let (_server, mut client) = fake_pair("silent-write");
+        let start = Instant::now();
+        // 远超管道缓冲：短写进一部分后必须在截止内报错，不挂死宿主线程。
+        let payload = vec![0u8; 256 * 1024];
+        assert!(client.write_all(&payload).is_err());
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn half_frame_then_close_is_error_not_eof() {
+        let (mut server, mut client) = fake_pair("half-frame");
+        server.write_all(&[1, 2]).unwrap();
+        drop(server);
+        let mut buf = [0u8; 4];
+        assert!(client.read_exact(&mut buf).is_err());
     }
 }

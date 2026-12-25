@@ -1033,6 +1033,15 @@ mod tests {
         let (mut router, session) = router_with("Notepad.exe");
         router.handle_voice_key(session, false, None, true, VoiceTrigger::Mouse);
         assert!(!router.voice_active());
+        // 连续两记假值清标记后，键盘与右键都不开录音（batch51 迟滞的关门侧；
+        // 单记假值仍接管的开门侧由鼠标门控单测覆盖，键盘同判据）
+        let (mut router, session) = router_with("Notepad.exe");
+        router.note_editable(session, false);
+        router.note_editable(session, false);
+        for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+            router.handle_voice_key(session, true, None, false, source);
+            assert!(!router.voice_active(), "{source:?}");
+        }
     }
 
     #[test]
