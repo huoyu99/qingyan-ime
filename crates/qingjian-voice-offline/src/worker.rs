@@ -179,7 +179,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             let buffer_secs = current.samples.len() / rate;
             let interval = config.partial_interval * (1 + (buffer_secs / 5).min(1) as u32);
             if grew && long_enough && Instant::now() >= current.next_partial_at {
-                // 解码前先排空命令通道：Finish / Cancel 已经在排队时这次
+                // 解码前先排空命令通道：终局命令已经在排队时这次
                 // Partial 纯属浪费（解码数秒还挡住收尾），跳过、直接处理队列。
                 // 排到的命令进暂存队列按原序处理，一条不丢；队列里已有本段
                 // 的 Finish / Cancel 时（处理排队 Audio 的间隙）同样跳过。
@@ -191,13 +191,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                         Err(_) => break,
                     }
                 }
-                let terminal_queued = pending.iter().any(|command| {
-                    matches!(
-                        command,
-                        Command::Finish { session: id } | Command::Cancel { session: id }
-                            if *id == current.id
-                    )
-                });
+                let terminal_queued = terminal_queued(&pending, current.id);
                 // 跳过时不更新 last_partial_len / next_partial_at：这一段
                 // 马上收尾或作废，Partial 状态没有下一次了。
                 if !terminal_queued {
@@ -248,6 +242,61 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             recognizer = None;
             tracing::debug!("离线语音识别器空闲释放");
         }
+    }
+}
+
+/// 排队命令里有没有让当前段收尾 / 作废的：本段的 `Finish` / `Cancel`，
+/// 以及无条件作废当前段的 `Release` 与新段 `Start`。有就别再为当前段
+/// 做 Partial 解码（数秒 CPU 还挡住收尾命令），直接处理队列。
+/// 旧段的 `Finish` / `Cancel` 不算：它们处理时按 session 号对不上、直接忽略。
+fn terminal_queued(pending: &VecDeque<Command>, current: u64) -> bool {
+    pending.iter().any(|command| match command {
+        Command::Finish { session } | Command::Cancel { session } => *session == current,
+        Command::Release | Command::Start { .. } => true,
+        Command::Audio { .. } | Command::Preload | Command::Shutdown => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_queued_recognizes_session_enders() {
+        assert!(terminal_queued(
+            &VecDeque::from([Command::Finish { session: 3 }]),
+            3
+        ));
+        assert!(terminal_queued(
+            &VecDeque::from([Command::Cancel { session: 3 }]),
+            3
+        ));
+        assert!(terminal_queued(&VecDeque::from([Command::Release]), 3));
+        assert!(terminal_queued(
+            &VecDeque::from([Command::Start {
+                session: 4,
+                sample_rate: 16_000
+            }]),
+            3
+        ));
+    }
+
+    #[test]
+    fn terminal_queued_ignores_other_sessions_and_non_terminal() {
+        // 旧段迟到的 Finish / Cancel 按 session 号会被忽略，不挡 Partial。
+        assert!(!terminal_queued(
+            &VecDeque::from([
+                Command::Finish { session: 2 },
+                Command::Cancel { session: 2 },
+                Command::Audio {
+                    session: 3,
+                    samples: Vec::new()
+                },
+                Command::Preload,
+            ]),
+            3
+        ));
+        assert!(!terminal_queued(&VecDeque::new(), 3));
     }
 }
 
