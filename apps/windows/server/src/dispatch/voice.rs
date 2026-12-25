@@ -130,11 +130,11 @@ impl Router {
             && self.sessions.get(&session).is_some_and(|info| {
                 !info.private
                     && !app_excluded_from_voice(info.app.as_deref())
-                    // 已收到一记 editable=false（迟滞还没清标记）说明
-                    // 焦点正在离开：新长按不再接管，免得记事本失焦后
-                    // 鼠标挪到桌面右键仍触发（真机）。语音 / 组句中豁免，
-                    // 那时 SyncMode 停发、假值不代表离开。
-                    && (info.editable_false_streak == 0
+                    // 单记 editable=false 多是 Electron 应用探针抖动
+                    // （真机日志：Muse/Chrome/ChatGPT 里真假交替上百次），
+                    // 迟滞内仍接管；连续两记才清标记关门控。桌面另有
+                    // 指针目标校验兜底。语音 / 组句中豁免同理。
+                    && (info.editable_false_streak <= 1
                         || self.voice.is_active_for(session)
                         || (self.focused == Some(session) && self.composing()))
                     && info.editable.is_some_and(|at| {
@@ -535,10 +535,9 @@ impl Router {
             self.voice_delivery_allowed(session)
         } else {
             let fresh = EDITABLE_PRESS_FRESH + pressed_ago.unwrap_or_default();
-            // 已收到一记假值（迟滞未清）说明焦点正在离开：键盘触发
-            // 与右键门控同判，不接管（旧逻辑键盘只看新鲜期，失焦后
-            // 500 ms 内桌面按触发键仍开录音）。组句中豁免同右键。
-            (info.editable_false_streak == 0
+            // 单记假值是探针抖动，迟滞内与右键门控同判仍接管；
+            // 连续两记清标记后不接管。组句中豁免同右键。
+            (info.editable_false_streak <= 1
                 && info.editable.is_some_and(|at| at.elapsed() <= fresh))
                 || (self.focused == Some(session) && self.composing())
         };
@@ -978,7 +977,10 @@ mod tests {
     fn mouse_gate_requires_fresh_nonprivate_editable() {
         let (mut router, session) = router_with("Notepad.exe");
         assert!(router.mouse_gate_eligible(session));
-        // 已收到一记假值：新长按不接管（失焦后桌面右键真机问题）
+        // 单记假值是探针抖动（Electron 真假交替），迟滞内仍接管；
+        // 连续两记才关门控
+        router.note_editable(session, false);
+        assert!(router.mouse_gate_eligible(session));
         router.note_editable(session, false);
         assert!(!router.mouse_gate_eligible(session));
         router.note_editable(session, true);
