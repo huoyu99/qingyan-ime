@@ -24,6 +24,14 @@ check() {
   fi
 }
 
+# rust-cache 会恢复上一轮 sherpa-onnx-sys 的 build script 输出：上一轮
+# 归档缺失时链接搜索路径是坏的，cargo 又不因 SHERPA_ONNX_ARCHIVE_DIR
+# 变化重跑 build.rs，Test 链接继续报找不到 sherpa-onnx-c-api
+# （linux-22_04 无 rust-cache 同命令全绿，core/windows 红）。
+# 删掉缓存的 build 输出，强制 build.rs 用已备好的归档重跑。
+rm -rf target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* \
+  target/*/debug/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* 2>/dev/null || true
+
 if check; then
   echo "sherpa archive cached: $asset"
   exit 0
@@ -39,3 +47,4 @@ if ! check; then
   exit 1
 fi
 echo "sherpa archive ready: $asset"
+
