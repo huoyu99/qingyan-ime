@@ -30,7 +30,13 @@ check() {
 # （linux-22_04 无 rust-cache 同命令全绿，core/windows 红）。
 # 删掉缓存的 build 输出，强制 build.rs 用已备好的归档重跑。
 rm -rf target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* \
-  target/*/debug/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* 2>/dev/null || true
+  target/*/debug/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* \
+  target/debug/.fingerprint/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-* \
+  target/*/debug/.fingerprint/sherpa-onnx-sys-* target/*/release/.fingerprint/sherpa-onnx-sys-* \
+  target/debug/deps/libsherpa_onnx_sys-* target/release/deps/libsherpa_onnx_sys-* \
+  target/debug/deps/sherpa_onnx_sys-* target/release/deps/sherpa_onnx_sys-* 2>/dev/null || true
+echo "sherpa archive dir: $dir"
+ls -la "$dir" || true
 
 if check; then
   echo "sherpa archive cached: $asset"
