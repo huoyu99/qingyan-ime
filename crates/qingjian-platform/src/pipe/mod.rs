@@ -10,7 +10,7 @@ mod user_sid;
 use std::io;
 
 use windows::Win32::Storage::FileSystem::{
-    FILE_GENERIC_READ, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
+    FILE_GENERIC_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, SECURITY_IDENTIFICATION,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
@@ -31,9 +31,12 @@ pub fn legacy_pipe_sddl(user: &UserSid) -> io::Result<String> {
     ))
 }
 
-/// DLL 打开管道要的权限：读 + 写数据。不要 `GENERIC_WRITE`，那里面的 `FILE_APPEND_DATA`
-/// 对管道就是「建实例」，安全描述符不给 AppContainer，要了会被拒。
-pub const CLIENT_ACCESS: u32 = FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0;
+/// DLL 打开管道要的权限：读 + 写数据 + 写属性。不要 `GENERIC_WRITE`，那里面的
+/// `FILE_APPEND_DATA` 对管道就是「建实例」，安全描述符不给 AppContainer，要了会被拒。
+/// `FILE_WRITE_ATTRIBUTES` 是切非阻塞模式（`SetNamedPipeHandleState`，batch50
+/// IPC 超时）要的写属性权，不含建实例权。
+pub const CLIENT_ACCESS: u32 =
+    FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0;
 
 /// DLL 打开管道时给 Server 的模拟级别：识别级，Server 能查是谁、不能拿这个身份做事。
 pub const CLIENT_QOS: u32 = SECURITY_IDENTIFICATION.0;
