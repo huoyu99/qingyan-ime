@@ -29,7 +29,10 @@ check() {
 # 变化重跑 build.rs，Test 链接继续报找不到 sherpa-onnx-c-api
 # （linux-22_04 无 rust-cache 同命令全绿，core/windows 红）。
 # 删掉缓存的 build 输出，强制 build.rs 用已备好的归档重跑。
-rm -rf target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* \
+# build.rs 把解压结果放 target/sherpa-onnx-prebuilt/<stem>/lib 且只要目录
+# 存在就直接用：rust-cache 恢复的残缺 lib 目录会让链接找不到静态库。
+rm -rf target/sherpa-onnx-prebuilt target/*/sherpa-onnx-prebuilt \
+  target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* \
   target/*/debug/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* \
   target/debug/.fingerprint/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-* \
   target/*/debug/.fingerprint/sherpa-onnx-sys-* target/*/release/.fingerprint/sherpa-onnx-sys-* \
