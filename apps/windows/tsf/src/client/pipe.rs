@@ -54,8 +54,7 @@ impl Write for PipeStream {
                 // NOWAIT 字节管道写满时可能报 ERROR_NO_DATA，也可能短写到 0，
                 // 两种都按「暂时写不进」等到截止，与读路径同判。
                 Err(error)
-                    if !buf.is_empty()
-                        && error.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) =>
+                    if !buf.is_empty() && error.raw_os_error() == Some(ERROR_NO_DATA.0 as i32) =>
                 {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(
