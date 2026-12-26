@@ -94,10 +94,6 @@ impl FieldTracker {
         self.epoch = self.epoch.wrapping_add(1);
         self.observed = None;
     }
-
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
 }
 
 /// 私密探针的序号门：只认最后一次请求的探针结果。
