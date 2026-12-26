@@ -231,6 +231,14 @@ pub(super) fn editable_focus() -> bool {
     service.is_some_and(|service| service.editable_focus())
 }
 
+pub(super) fn field_grade() -> (qingjian_platform::protocol::FieldGrade, u64) {
+    let service = ACTIVE.with(|active| active.borrow().clone());
+    service.map_or(
+        (qingjian_platform::protocol::FieldGrade::Unknown, 0),
+        |service| service.field_grade(),
+    )
+}
+
 /// 轮询取到了 Server 的全局模式（见 [`super::poll`]）；与当前相同就不动。
 pub(super) fn on_mode_sync(english: bool, vietnamese: Option<bool>) {
     with_active(|service| service.adopt_mode(english, vietnamese));

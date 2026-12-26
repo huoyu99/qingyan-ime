@@ -315,7 +315,12 @@ fn sync_mode(context: &PollContext) {
         super::service::on_reconnect_tick();
         return;
     };
-    let reply = match client.sync_mode(super::service::editable_focus()) {
+    let (grade, generation) = super::service::field_grade();
+    let reply = match client.sync_mode(
+        grade == qingjian_platform::protocol::FieldGrade::Ordinary,
+        grade,
+        generation,
+    ) {
         Ok(reply) => reply,
         Err(error) => {
             log(&format!("同步中英模式失败，断开，下一键重连: {error}"));
