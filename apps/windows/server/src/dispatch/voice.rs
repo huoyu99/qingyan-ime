@@ -1221,6 +1221,45 @@ mod tests {
     }
 
     #[test]
+    fn poll_generation_change_or_private_drops_late_voice_text() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade, ServerMessage};
+
+        // 录音中只走 Poll：切到另一个普通字段（代次变化）或私密框
+        // （转 Private）时这一拍 Poll 必须先作废，待上屏的迟到文本
+        // 不能赶在作废前被同一拍交付出去。
+        for (grade, generation) in [(FieldGrade::Ordinary, 2), (FieldGrade::Private, 1)] {
+            let (mut router, session) = router_with("Notepad.exe");
+            router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+            router.voice_prefix = Some((session, "ni".to_owned()));
+            let reply = router.handle(ClientMessage::Poll {
+                session,
+                grade,
+                generation,
+            });
+            let Some(ServerMessage::Update { commit, .. }) = reply else {
+                panic!("Poll 应回 Update：{reply:?}");
+            };
+            assert_eq!(commit, None, "{grade:?}/{generation} 迟到文本不该交付");
+            assert!(router.voice_pending.is_none());
+            assert!(router.voice_prefix.is_none());
+            let info = router.sessions.get(&session).unwrap();
+            assert_eq!((info.grade, info.generation), (grade, generation));
+        }
+        // 对照：等级 / 代次没变时 Poll 照常交付待上屏文本。
+        let (mut router, session) = router_with("Notepad.exe");
+        router.voice_pending = Some((session, "正常文本".to_owned(), Instant::now()));
+        let reply = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Ordinary,
+            generation: 1,
+        });
+        let Some(ServerMessage::Update { commit, .. }) = reply else {
+            panic!("Poll 应回 Update：{reply:?}");
+        };
+        assert_eq!(commit.as_deref(), Some("正常文本"));
+    }
+
+    #[test]
     fn unknown_field_starts_neither_trigger_and_never_delivers() {
         // 开会话后还没报过可编辑（未知）：双触发都不开、交付不放行
         let (mut router, session) = router_with("Notepad.exe");

@@ -45,6 +45,18 @@ pub enum ClientMessage {
     Poll {
         /// 会话标识。
         session: SessionId,
+
+        /// 当前字段等级（同 [`Self::SyncMode`] 的三级上报）：录音中 DLL
+        /// 只走 `Poll` 不发 `SyncMode`，字段切到私密框靠这一拍送达，
+        /// Server 立即作废这一段。老 DLL 不带读成 `Unknown`。
+        #[serde(default)]
+        grade: FieldGrade,
+
+        /// 字段代次（同 [`Self::SyncMode`]）：录音中切到另一个普通
+        /// 字段时代次变化，Server 立即作废，迟到文本不落进新字段。
+        /// 老 DLL 不带读成 0。
+        #[serde(default)]
+        generation: u64,
     },
 
     /// 组句起始时 DLL 主动送来的应用光标前文，给本地整句模型当前文（对应 macOS 壳在组句第一键读 `surrounding_text`）。
@@ -217,7 +229,7 @@ impl ClientMessage {
             Self::OpenSession { session, .. }
             | Self::Key { session, .. }
             | Self::Commit { session }
-            | Self::Poll { session }
+            | Self::Poll { session, .. }
             | Self::Surrounding { session, .. }
             | Self::Privacy { session, .. }
             | Self::Selection { session, .. }

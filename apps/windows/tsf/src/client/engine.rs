@@ -119,9 +119,15 @@ impl<S: Read + Write> EngineClient<S> {
 
     /// 组句期间定时拉一次云联想的异步结果，回最新一帧，外加鼠标点候选窗口上屏的文本（没点过为 `None`），
     /// 以及语音识别是否还在进行（还在就继续轮询取最终文本；老 Server 不带按结束处理）。
-    pub fn poll(&mut self) -> Result<(Frame, Option<String>, bool), ClientError> {
+    pub fn poll(
+        &mut self,
+        grade: qingjian_platform::protocol::FieldGrade,
+        generation: u64,
+    ) -> Result<(Frame, Option<String>, bool), ClientError> {
         match self.call(&ClientMessage::Poll {
             session: self.session,
+            grade,
+            generation,
         })? {
             ServerMessage::Update {
                 frame,

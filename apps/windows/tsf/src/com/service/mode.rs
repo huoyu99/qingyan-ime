@@ -326,9 +326,16 @@ impl TextService_Impl {
             );
         }
         if self.shared.composing() {
+            // 身份尽量用焦点上下文的裸指针，与非组句时同一套：组句中
+            // 触发语音后组句结束，Poll 报的代次不能因为身份从 0 换成
+            // 上下文指针就跳变，否则 Server 会把刚开始的录音误作废。
+            // 量不到上下文时退回 0（代次跳变只会 fail-closed 作废）。
+            let raw = self
+                .focus_document_context()
+                .map_or(0, |context| context.as_raw() as isize);
             return (
                 FieldGrade::Ordinary,
-                field_generation(0, FieldGrade::Ordinary),
+                field_generation(raw, FieldGrade::Ordinary),
             );
         }
         let Some(context) = self.focus_document_context() else {

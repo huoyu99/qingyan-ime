@@ -100,7 +100,11 @@ fn client_messages() -> Vec<ClientMessage> {
             event: key_event(),
         },
         ClientMessage::Commit { session },
-        ClientMessage::Poll { session },
+        ClientMessage::Poll {
+            session,
+            grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+            generation: 3,
+        },
         ClientMessage::Surrounding {
             session,
             text: "光标前文".to_owned(),
@@ -361,8 +365,11 @@ fn an_unknown_field_is_ignored_rather_than_rejected() {
     let got: Option<ClientMessage> = read_message(&mut cursor).expect("未知字段不该让整条消息失败");
     assert_eq!(
         got,
+        // 老 DLL 的 Poll 不带 grade / generation，读成 Unknown / 0
         Some(ClientMessage::Poll {
-            session: SessionId(9)
+            session: SessionId(9),
+            grade: qingjian_platform::protocol::FieldGrade::Unknown,
+            generation: 0
         })
     );
 }

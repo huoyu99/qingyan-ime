@@ -52,7 +52,8 @@ pub fn connect_default() -> io::Result<PipeStream> {
     Ok(DeadlineStream::new(file, IO_TIMEOUT))
 }
 
-/// 打开管道。只要读 + 写数据的权限，模拟级别只给识别级（见 [`CLIENT_ACCESS`]、[`CLIENT_QOS`]）。
+/// 打开管道。只要读 + 写数据 + 写属性的权限（写属性供 `SetNamedPipeHandleState`
+/// 切非阻塞），模拟级别只给识别级（见 [`CLIENT_ACCESS`]、[`CLIENT_QOS`]）。
 pub fn connect(name: &str) -> io::Result<File> {
     let mut attempts = 0;
     loop {

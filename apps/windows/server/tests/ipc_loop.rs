@@ -254,7 +254,11 @@ fn a_connection_cannot_touch_a_session_it_never_opened() {
     let responses = serve_messages(
         &mut router,
         &[
-            ClientMessage::Poll { session: VICTIM },
+            ClientMessage::Poll {
+                session: VICTIM,
+                grade: qingjian_platform::protocol::FieldGrade::Unknown,
+                generation: 0,
+            },
             ClientMessage::Commit { session: VICTIM },
             ClientMessage::Key {
                 session: VICTIM,
@@ -286,7 +290,11 @@ fn opening_a_colliding_session_number_gets_a_separate_session() {
                 app: None,
                 protocol: PROTOCOL_VERSION,
             },
-            ClientMessage::Poll { session: VICTIM },
+            ClientMessage::Poll {
+                session: VICTIM,
+                grade: qingjian_platform::protocol::FieldGrade::Unknown,
+                generation: 0,
+            },
         ],
     );
 

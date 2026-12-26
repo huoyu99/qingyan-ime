@@ -63,7 +63,30 @@ impl Router {
                 self.note_ime_activity();
                 Some(self.handle_key(session, event))
             }
-            ClientMessage::Poll { session } => {
+            ClientMessage::Poll {
+                session,
+                grade,
+                generation,
+            } => {
+                // 录音中只走 Poll：等级 / 代次随这一拍更新，代次变化
+                // （切到另一个字段）或转私密立即作废，同 SyncMode 逻辑；
+                // 必须在 handle_poll 取待上屏文本之前，迟到文本才不会
+                // 赶在作废前被这一拍交付出去。
+                let (prev_grade, prev_gen) = self
+                    .sessions
+                    .get(&session)
+                    .map(|i| (i.grade, i.generation))
+                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
+                if let Some(info) = self.sessions.get_mut(&session) {
+                    info.grade = grade;
+                    info.generation = generation;
+                }
+                if (prev_gen != 0 && generation != prev_gen)
+                    || (grade == qingjian_platform::protocol::FieldGrade::Private
+                        && prev_grade != grade)
+                {
+                    self.cancel_voice_focus_lost(session);
+                }
                 self.note_ime_activity();
                 Some(self.handle_poll(session))
             }
