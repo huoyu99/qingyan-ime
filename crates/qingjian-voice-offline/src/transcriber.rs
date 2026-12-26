@@ -36,6 +36,14 @@ pub struct OfflineTranscriber {
     audio_buffer: Vec<i16>,
     /// `finish` 已请求但音频 / 命令还没发出去，`poll` 时重试。
     pending_finish: bool,
+    /// 还没发出去的控制命令（Start / Cancel / Release / Preload），按序重试。
+    /// 通道满时控制命令不许丢：Cancel 丢了旧段会在 worker 里继续解码、
+    /// Release 丢了模型内存不放、Start 丢了这一段直接废掉。合并规则见
+    /// `queue_control`，队列因此恒为个位数，不无界积压。
+    pending_control: VecDeque<Command>,
+    /// 当前段的 `Start` 已真正发到 worker；没发出去前音频只攒不发，
+    /// 免得 Audio 抢在 Start 前面被 worker 当无主音频丢掉。
+    started: bool,
     /// 缓冲超限丢掉的采样数（日志计数）。
     dropped_samples: u64,
     /// 当前段的编号，事件只认这一段的，旧段迟到的事件丢弃。
@@ -58,6 +66,8 @@ impl OfflineTranscriber {
             worker: None,
             audio_buffer: Vec::new(),
             pending_finish: false,
+            pending_control: VecDeque::new(),
+            started: false,
             dropped_samples: 0,
             current: None,
             next_session: 1,
@@ -70,6 +80,10 @@ impl OfflineTranscriber {
     /// 开（或重开）后台线程：worker 死了（panic / 通道断）下次
     /// `start` 前调这里重建，不用重启 Server 才恢复语音。
     fn spawn_worker(&mut self) {
+        // 新 worker 是干净的：旧队列里的 Cancel / Release 对它没有意义
+        // （没会话、没加载模型），清掉免得误杀新段；Start 由调用方重新排。
+        self.pending_control.clear();
+        self.started = false;
         let (command_sender, command_receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
         let (event_sender, events) = mpsc::channel();
         let worker_config = self.config.clone();
@@ -90,15 +104,6 @@ impl OfflineTranscriber {
         }
     }
 
-    /// worker 还活着：句柄没结束且命令通道还在。
-    fn worker_alive(&self) -> bool {
-        self.commands.is_some()
-            && self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| !worker.is_finished())
-    }
-
     /// 发一条命令，不阻塞：通道满返回命令本身等重试，
     /// 通道断（worker 死了）记死、等下次 start 重建。
     fn try_send(&mut self, command: Command) -> Option<Command> {
@@ -116,8 +121,98 @@ impl OfflineTranscriber {
         }
     }
 
+    /// 控制命令入队并尽量立刻发；通道满就留队，在后续
+    /// `poll` / `feed` / `finish` / `start` 时按原序重试，绝不丢弃。
+    ///
+    /// 合并规则（保证队列有界、且不改变最终状态）：
+    /// - `Release` 顶掉排队的 `Preload` / `Cancel` / `Start` / 旧 `Release`：
+    ///   释放后这些都没意义；但已发出的命令不受影响，顺序仍由通道保证，
+    ///   `Release` 之后排的 `Start`（关掉又重开）照常在其后发出，不会被误杀。
+    /// - `Cancel` 顶掉同段排队的 `Start`（还没开始就取消，worker 不必知道
+    ///   这一段；但 Cancel 本身仍发：Start 可能已在通道里，靠 session 号对齐）；
+    ///   已有 `Release` 排队时 Cancel 多余，不入队。
+    /// - 新 `Start` 顶掉排队的旧 `Start`（旧段已被新段取代，与 trait 约定一致）。
+    /// - `Preload` 只留一条；已有 `Release` 排队时不入队（刚释放又预加载是浪费，
+    ///   真要再用下次 `Start` 会加载）。
+    fn queue_control(&mut self, command: Command) {
+        match &command {
+            Command::Release => {
+                self.pending_control.retain(|queued| {
+                    !matches!(
+                        queued,
+                        Command::Preload
+                            | Command::Cancel { .. }
+                            | Command::Start { .. }
+                            | Command::Release
+                    )
+                });
+            }
+            Command::Cancel { session } => {
+                if self
+                    .pending_control
+                    .iter()
+                    .any(|queued| matches!(queued, Command::Release))
+                {
+                    return;
+                }
+                self.pending_control.retain(|queued| {
+                    !matches!(
+                        queued,
+                        Command::Start { session: queued_session, .. }
+                        | Command::Cancel { session: queued_session }
+                            if queued_session == session
+                    )
+                });
+            }
+            Command::Start { .. } => {
+                self.pending_control
+                    .retain(|queued| !matches!(queued, Command::Start { .. }));
+            }
+            Command::Preload => {
+                if self
+                    .pending_control
+                    .iter()
+                    .any(|queued| matches!(queued, Command::Preload | Command::Release))
+                {
+                    return;
+                }
+            }
+            Command::Audio { .. } | Command::Finish { .. } | Command::Shutdown => {
+                unreachable!("音频 / Finish / Shutdown 不走控制队列")
+            }
+        }
+        self.pending_control.push_back(command);
+        self.flush_control();
+    }
+
+    /// 把排队的控制命令按序尽量发出去；通道满就停在队首等下次重试，
+    /// 后面的命令不许超车（尤其 `Start` 不许抢到 `Release` 前面）。
+    fn flush_control(&mut self) {
+        while let Some(command) = self.pending_control.pop_front() {
+            let started_session = match &command {
+                Command::Start { session, .. } => Some(*session),
+                _ => None,
+            };
+            match self.try_send(command) {
+                None => {
+                    if started_session.is_some() && started_session == self.current {
+                        self.started = true;
+                    }
+                }
+                Some(command) => {
+                    self.pending_control.push_front(command);
+                    break;
+                }
+            }
+        }
+    }
+
     /// 把合并的音频发出去；通道满就留缓冲（有界）下次重试。
+    /// `Start` 还没发出去时只攒不发（见 `started`）。
     fn flush_audio(&mut self) {
+        if !self.started {
+            return;
+        }
         let Some(session) = self.current else {
             self.audio_buffer.clear();
             return;
@@ -140,7 +235,7 @@ impl OfflineTranscriber {
     /// 音频全发出去后发 Finish；通道满就留 `pending_finish`
     /// 在 `poll` 里重试，不阻塞 Router、也不丢收尾。
     fn try_finish(&mut self) {
-        if !self.pending_finish {
+        if !self.pending_finish || !self.started {
             return;
         }
         self.flush_audio();
@@ -175,23 +270,20 @@ impl OfflineTranscriber {
     /// 提前加载模型（冷加载数秒）。壳在语音入口亮起、或用户刚下完模型时调，
     /// 真正按下说话就不必等。模型不在时静默跳过，触发时再报。
     pub fn preload(&mut self) {
-        self.send(Command::Preload);
+        self.queue_control(Command::Preload);
     }
 
     /// 立刻释放模型占的内存（设置里关掉离线语音时调）。
     /// 正在识别的一段一并作废，之后不再有事件。
     pub fn release(&mut self) {
         self.current = None;
+        self.started = false;
         self.pending.clear();
         self.audio_buffer.clear();
         self.pending_finish = false;
-        self.send(Command::Release);
-    }
-
-    fn send(&mut self, command: Command) {
-        // 控制命令（Preload / Release / Shutdown）发不出去就算了：
-        // 通道满说明 worker 忙，下次触发 / 关闭时状态自然对齐。
-        let _ = self.try_send(command);
+        // 不丢：通道满时排队重试，worker 解码再忙也会在排空后收到；
+        // 本侧 current 已清，旧段迟到的事件按 session 号过滤，不串段。
+        self.queue_control(Command::Release);
     }
 }
 
@@ -202,7 +294,12 @@ impl Transcriber for OfflineTranscriber {
 
     fn start(&mut self, sample_rate: u32) {
         // worker 死了就重建：一次 panic 不该让语音永久不可用。
-        if !self.worker_alive() {
+        let worker_dead = self.commands.is_none()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished());
+        if worker_dead {
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
@@ -211,6 +308,7 @@ impl Transcriber for OfflineTranscriber {
         let session = self.next_session;
         self.next_session = self.next_session.wrapping_add(1).max(1);
         self.current = Some(session);
+        self.started = false;
         self.pending.clear();
         self.audio_buffer.clear();
         self.pending_finish = false;
@@ -219,19 +317,16 @@ impl Transcriber for OfflineTranscriber {
                 .push_back(TranscriptEvent::Error(OfflineVoiceError::Closed.describe()));
             return;
         }
-        if self
-            .try_send(Command::Start {
-                session,
-                sample_rate,
-            })
-            .is_some()
-        {
-            self.pending
-                .push_back(TranscriptEvent::Error(OfflineVoiceError::Closed.describe()));
-        }
+        // 通道满不报错、不丢：排队重试（`poll` / `feed` 时发），
+        // 音频先攒在本侧缓冲，Start 发出去后才跟上。
+        self.queue_control(Command::Start {
+            session,
+            sample_rate,
+        });
     }
 
     fn feed(&mut self, samples: &[i16]) {
+        self.flush_control();
         if self.current.is_none() {
             return;
         }
@@ -243,6 +338,7 @@ impl Transcriber for OfflineTranscriber {
     }
 
     fn finish(&mut self) {
+        self.flush_control();
         if self.current.is_some() {
             self.pending_finish = true;
             self.try_finish();
@@ -251,14 +347,25 @@ impl Transcriber for OfflineTranscriber {
 
     fn cancel(&mut self) {
         if let Some(session) = self.current.take() {
-            self.send(Command::Cancel { session });
+            // 不丢：通道满时排队重试。worker 还在解码旧段时 Cancel 只能
+            // 等它排空通道才生效（线程杀不掉），但本侧已清 current，
+            // 旧段事件按 session 号过滤，新段 Start 排在 Cancel 之后，
+            // 不会串段。
+            self.queue_control(Command::Cancel { session });
         }
+        self.started = false;
         self.pending.clear();
         self.audio_buffer.clear();
         self.pending_finish = false;
     }
 
     fn poll(&mut self) -> Option<TranscriptEvent> {
+        self.flush_control();
+        // Start 刚排队发出去时，把 feed 期间攒够的音频跟上；
+        // 没攒够的继续合并，不因 poll 频繁就切碎音频命令。
+        if self.audio_buffer.len() >= AUDIO_FLUSH_SAMPLES {
+            self.flush_audio();
+        }
         self.try_finish();
         if let Some(event) = self.pending.pop_front() {
             if !matches!(event, TranscriptEvent::Partial(_)) {
@@ -281,8 +388,9 @@ impl Transcriber for OfflineTranscriber {
                 Err(TryRecvError::Empty) => return None,
                 // 线程没交结果就走了（不该发生）：当出错收尾，壳好关面板。
                 Err(TryRecvError::Disconnected) => {
-                    // worker 死了：记死，下次 start 重建。
+                    // worker 死了：记死，下次 start 重建（重建时清控制队列）。
                     self.commands = None;
+                    self.started = false;
                     return self
                         .current
                         .take()
@@ -295,7 +403,10 @@ impl Transcriber for OfflineTranscriber {
 
 impl Drop for OfflineTranscriber {
     fn drop(&mut self) {
-        self.send(Command::Shutdown);
+        // Shutdown 发不出去也无妨：本结构体销毁时命令通道的发送端随之关闭，
+        // worker 排空通道后收到 Disconnected 同样退出。排队的 Cancel /
+        // Release 也在通道排空时先被处理，不会因为 Shutdown 丢了而漏掉。
+        let _ = self.try_send(Command::Shutdown);
     }
 }
 
@@ -350,6 +461,131 @@ mod tests {
         transcriber.cancel();
         thread::sleep(Duration::from_millis(100));
         assert!(transcriber.poll().is_none());
+    }
+
+    /// 假通道转写器：容量可控、不开真 worker，专测控制队列。
+    fn fake_transcriber(capacity: usize) -> (OfflineTranscriber, Receiver<Command>) {
+        let (commands, receiver) = mpsc::sync_channel(capacity);
+        let transcriber = OfflineTranscriber {
+            config: OfflineVoiceConfig::new(missing_model_dir()),
+            commands: Some(commands),
+            // 事件发送端留活：掉了的话 poll 会误判 worker 已死、清掉命令通道。
+            events: {
+                let (sender, receiver) = mpsc::channel();
+                std::mem::forget(sender);
+                receiver
+            },
+            worker: None,
+            audio_buffer: Vec::new(),
+            pending_finish: false,
+            pending_control: VecDeque::new(),
+            started: false,
+            dropped_samples: 0,
+            current: None,
+            next_session: 1,
+            pending: VecDeque::new(),
+        };
+        (transcriber, receiver)
+    }
+
+    #[test]
+    fn cancel_is_not_dropped_when_channel_full() {
+        // 容量 1：Start 占满通道，Cancel 发不出去必须排队，
+        // 通道腾出后 poll 重试发出，session 号对齐。
+        let (mut transcriber, receiver) = fake_transcriber(1);
+        transcriber.start(16_000);
+        transcriber.cancel();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Start { session: 1, .. })
+        ));
+        assert!(receiver.try_recv().is_err(), "Cancel 还在排队");
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Cancel { session: 1 })
+        ));
+    }
+
+    #[test]
+    fn release_supersedes_queued_cancel_and_is_not_dropped() {
+        let (mut transcriber, receiver) = fake_transcriber(1);
+        transcriber.preload();
+        transcriber.current = Some(7);
+        transcriber.cancel();
+        transcriber.release();
+        assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(receiver.try_recv(), Ok(Command::Release)));
+        assert!(receiver.try_recv().is_err(), "被顶掉的 Cancel 不该再发");
+    }
+
+    #[test]
+    fn start_queued_behind_release_keeps_order() {
+        // 关掉又立刻重开：Start 不许抢到 Release 前面被误杀。
+        let (mut transcriber, receiver) = fake_transcriber(1);
+        transcriber.preload();
+        transcriber.release();
+        transcriber.start(16_000);
+        assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(receiver.try_recv(), Ok(Command::Release)));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Start { session: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn start_is_not_dropped_and_audio_waits_for_it() {
+        // 通道满时 Start 排队不报错；feed 的音频先攒着，
+        // Start 发出去后音频才跟上，顺序不乱。
+        let (mut transcriber, receiver) = fake_transcriber(1);
+        transcriber.preload();
+        transcriber.start(16_000);
+        transcriber.feed(&[0; AUDIO_FLUSH_SAMPLES]);
+        assert!(transcriber.pending.is_empty(), "Start 排队不该报 Error");
+        assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Start { session: 1, .. })
+        ));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Audio { session: 1, samples }) if samples.len() == AUDIO_FLUSH_SAMPLES
+        ));
+    }
+
+    #[test]
+    fn cancel_drops_queued_start() {
+        // 还没发出去就取消：Start 不必再发，Cancel 仍发（对齐 session）。
+        let (mut transcriber, receiver) = fake_transcriber(1);
+        transcriber.preload();
+        transcriber.start(16_000);
+        transcriber.cancel();
+        assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::Cancel { session: 1 })
+        ));
+        assert!(receiver.try_recv().is_err(), "被顶掉的 Start 不该再发");
+    }
+
+    #[test]
+    fn preload_coalesces_to_one() {
+        let (mut transcriber, receiver) = fake_transcriber(1);
+        transcriber.preload();
+        transcriber.preload();
+        transcriber.preload();
+        assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
+        assert!(transcriber.poll().is_none());
+        assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
+        assert!(transcriber.poll().is_none());
+        assert!(receiver.try_recv().is_err(), "第三条 Preload 应被合并掉");
     }
 
     #[test]

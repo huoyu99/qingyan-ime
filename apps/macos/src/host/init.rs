@@ -185,7 +185,7 @@ pub fn init(mtm: MainThreadMarker, info: &BundleInfo) -> Result<(), HostError> {
             page_size: 9,
             cloud_slots: 2,
             page_keys: qingjian_platform::DEFAULT_PAGE_KEYS,
-            extra_page_keys: PageKeys::default(),
+            extra_page_keys: qingjian_platform::DEFAULT_EXTRA_PAGE_KEYS,
             punct_commits: false,
             scheme_slot: Default::default(),
             translation_keys: ShortcutConfig::default().translation_keys(),

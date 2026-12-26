@@ -54,6 +54,77 @@ pub(super) enum VoiceTrigger {
     Mouse,
 }
 
+/// 语音门控眼里这个会话当前字段的等级：只有 [`FieldClass::Ordinary`]
+/// 能开录音、能接最终文本；私密与无法确认（未知）一律不放行。
+/// 双触发（键盘 / 右键）与交付守卫共用这一份分级，不各判一套。
+///
+/// 服务端现有信号的边界：`Ordinary` 是「DLL 新鲜报过可编辑、且没报
+/// 私密」，不是「输入作用域查明为普通」——DLL 查不到作用域时仍报
+/// `editable=true`（记事本等），服务端无从区分。真未知要等 DLL 按
+/// 三级上报（协议加字段等级），那之前这里先把服务端能判的未知
+/// （没报过 / 过期 / 被清 / 连续假值 / 排除宿主 / 会话不在）全部
+/// 收进 `Unknown` 不放行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldClass {
+    /// 普通可编辑：可编辑真值新鲜（或交付时标记未被显式清掉）、非私密。
+    Ordinary,
+
+    /// 私密：DLL 报了私密（密码 / PIN / 无痕类作用域），禁止采集与交付。
+    Private,
+
+    /// 未知：无法确认是普通可编辑字段，禁止采集与交付。
+    Unknown,
+}
+
+/// 按会话信息给当前字段分级（纯判定，状态机测试直接测它）。
+///
+/// `fresh` 是开录要求的可编辑真值新鲜期；`None` 是交付 / 再触发
+/// 判定——语音期间 DLL 走 `Poll` 不发 `SyncMode`，上报时刻必然变旧，
+/// 那时只认「标记没被显式清掉」，新鲜期由待上屏时效与显式失焦 /
+/// 私密翻转清标记兜底。
+///
+/// 组句中与语音进行中豁免新鲜期（组句 / 录音本身证明在字段里），
+/// 但不豁免其余判据：从没确认过可编辑（`editable` 为 `None`）、
+/// 私密、排除宿主、连续两记假值，组句中照样是私密 / 未知。
+/// 单记假值仍按探针抖动迟滞（真机日志：Muse / Chrome / ChatGPT
+/// 里真假交替上百次，桌面另有指针目标校验兜底），连续两记清
+/// 标记后即未知；这一拍迟滞是已知残留窗口，收紧要等 DLL 分级
+/// 上报后按字段身份判，不能靠服务端猜抖动还是切字段。
+fn classify_field(
+    info: Option<&super::session::SessionInfo>,
+    fresh: Option<Duration>,
+    composing_here: bool,
+    voice_active_here: bool,
+) -> FieldClass {
+    let Some(info) = info else {
+        return FieldClass::Unknown;
+    };
+    if info.private || info.grade == qingjian_platform::protocol::FieldGrade::Private {
+        return FieldClass::Private;
+    }
+    if info.grade != qingjian_platform::protocol::FieldGrade::Ordinary {
+        return FieldClass::Unknown;
+    }
+    if app_excluded_from_voice(info.app.as_deref()) {
+        return FieldClass::Unknown;
+    }
+    if info.editable_false_streak > 1 {
+        return FieldClass::Unknown;
+    }
+    let Some(at) = info.editable else {
+        return FieldClass::Unknown;
+    };
+    let fresh_enough = match fresh {
+        None => true,
+        Some(window) => at.elapsed() <= window || composing_here || voice_active_here,
+    };
+    if fresh_enough {
+        FieldClass::Ordinary
+    } else {
+        FieldClass::Unknown
+    }
+}
+
 impl Router {
     /// 按 `[voice]` 装配 / 重构造识别方（启动时 main 调、热加载配置变了调，
     /// 仿 `attach_cloud`）。正在进行的一段先作废。右键长按钩子同在这里启停：
@@ -119,6 +190,19 @@ impl Router {
         self.mouse_gate_eligible_within(session, EDITABLE_PRESS_FRESH + pressed_ago)
     }
 
+    /// 这个会话当前字段的等级（见 [`classify_field`]）：组句 / 语音
+    /// 进行中豁免新鲜期，其余判据不豁免。焦点真丢失时 `editable`
+    /// 被显式清掉（SyncMode 连续假值 / Commit / 私密翻转），
+    /// 这里随即变未知，门控与交付立刻关。
+    fn field_class(&self, session: SessionId, fresh: Option<Duration>) -> FieldClass {
+        classify_field(
+            self.sessions.get(&session),
+            fresh,
+            self.focused == Some(session) && self.composing(),
+            self.voice.is_active_for(session),
+        )
+    }
+
     fn mouse_gate_eligible_within(&self, session: SessionId, fresh: Duration) -> bool {
         self.mode_session == Some(session)
             && self.ime_active
@@ -127,28 +211,10 @@ impl Router {
             // 识别方不可用（模型没下载等）不接管右键：长按照常出菜单，
             // 别吞了菜单又零反馈（默认配置模型未下载正是这个状态）。
             && self.voice.available()
-            && self.sessions.get(&session).is_some_and(|info| {
-                !info.private
-                    && !app_excluded_from_voice(info.app.as_deref())
-                    // 已收到一记 editable=false（迟滞还没清标记）说明
-                    // 焦点正在离开：新长按不再接管，免得记事本失焦后
-                    // 鼠标挪到桌面右键仍触发（真机）。语音 / 组句中豁免，
-                    // 那时 SyncMode 停发、假值不代表离开。
-                    && (info.editable_false_streak == 0
-                        || self.voice.is_active_for(session)
-                        || (self.focused == Some(session) && self.composing()))
-                    && info.editable.is_some_and(|at| {
-                        // 语音 / 组句期间 DLL 走 Poll 不发 SyncMode，上报时刻
-                        // 会变旧：这一段还在录就别因变旧关门控把浮窗收掉；
-                        // 焦点真丢失时 editable 被显式清掉（SyncMode 假值 /
-                        // Commit / HideCandidates），这里照样关。
-                        at.elapsed() <= fresh
-                            || self.voice.is_active_for(session)
-                            // 组句期间 DLL 走 Poll 不发 SyncMode，上报必然变旧；
-                            // 正在这个会话组句本身就证明光标在输入框。
-                            || (self.focused == Some(session) && self.composing())
-                    })
-            })
+            // 只有普通可编辑字段接管右键：私密与未知（没确认过 /
+            // 过期 / 连续假值 / 排除宿主）都照常出菜单不开录音。
+            // 单记假值的探针抖动迟滞在分级里（见 classify_field）。
+            && self.field_class(session, Some(fresh)) == FieldClass::Ordinary
     }
 
     /// 记下 DLL 报的可编辑焦点，返回迟滞后的有效值：真值刷新时刻并
@@ -284,16 +350,17 @@ impl Router {
         self.refresh_voice_prompt();
     }
 
-    /// 语音文本现在能不能交回这个会话上屏：会话还在、非私密、可编辑标记
-    /// 没被显式清掉、青简仍是当前输入法且模式会话就是它。Final 与失败时
-    /// 交回组句前缀共用这一道守卫，焦点已离开就丢弃不延迟上屏。
+    /// 语音文本现在能不能交回这个会话上屏：字段仍是普通可编辑
+    /// （非私密、非排除宿主、可编辑标记没被显式清掉）、青简仍是
+    /// 当前输入法且模式会话就是它。Final、失败时交回组句前缀、
+    /// 待上屏取走、Finishing 再触发共用这一道守卫；字段已切到
+    /// 私密 / 未知就丢弃，迟到文本不延迟落进下一个字段。
+    /// 不判新鲜期：语音期间 SyncMode 停发，上报必然变旧，
+    /// 显式失焦 / 私密翻转清标记才是字段已换的信号。
     pub(super) fn voice_delivery_allowed(&self, session: SessionId) -> bool {
         self.ime_active
             && self.mode_session == Some(session)
-            && self
-                .sessions
-                .get(&session)
-                .is_some_and(|info| !info.private && info.editable.is_some())
+            && self.field_class(session, None) == FieldClass::Ordinary
     }
 
     /// 触发按下 / 抬起：DLL 协议 `VoiceKey` 与右键长按钩子共用这一条。
@@ -507,47 +574,37 @@ impl Router {
         pressed_ago: Option<Duration>,
         retrigger: bool,
     ) {
-        // 会话不在了（断连残留）或落在私密 / 密码框：不录音。DLL 侧已拦一道，
-        // 这里是第二道，私密状态以 `Privacy` 消息记下的为准。
-        let Some(info) = self.sessions.get(&session) else {
-            return;
-        };
-        if info.private {
-            tracing::debug!(?session, "私密输入框不触发语音");
+        // 双触发共用这一道分级（右键另有门控先拦，键盘触发键在旧
+        // DLL 里没门控，靠这里）：只有普通可编辑字段开录音，私密与
+        // 未知（会话不在 / 没确认过 / 真值过期 / 连续假值 / 桌面终端
+        // 宿主）一律不采集。DLL 侧已拦一道，这里是第二道，私密状态
+        // 以 `Privacy` 消息记下的为准。不伪造门控真值：旧逻辑触发时
+        // 自己补记 editable / mode_session / ime_active，停报窗口里
+        // 也能在无输入框处开录、Final 还能落进旧字段。
+        // 再触发不判新鲜期（Poll 期真值必然变旧），其余判据相同，
+        // 模式会话与活跃标记在下面一并判。
+        let fresh = (!retrigger).then(|| EDITABLE_PRESS_FRESH + pressed_ago.unwrap_or_default());
+        let class = self.field_class(session, fresh);
+        if class != FieldClass::Ordinary {
+            let app = self
+                .sessions
+                .get(&session)
+                .and_then(|info| info.app.as_deref())
+                .unwrap_or_default();
+            // 私密是预期内的不触发（debug 免刷屏）；未知说明门控真值
+            // 没跟上，记 info 供排查为什么按了没反应。
+            if class == FieldClass::Private {
+                tracing::debug!(?session, app, "私密输入框不触发语音");
+            } else {
+                tracing::info!(?session, ?class, app, "字段未知，不触发语音");
+            }
             return;
         }
-        // 双触发共用这一道：桌面 / 终端宿主键盘与右键都不开录音
-        // （右键另有门控先拦，键盘触发键在旧 DLL 里没门控，靠这里）。
-        if app_excluded_from_voice(info.app.as_deref()) {
-            tracing::info!(
-                ?session,
-                app = info.app.as_deref().unwrap_or_default(),
-                "桌面/终端宿主不触发语音"
-            );
-            return;
-        }
-        // 不伪造门控真值：模式会话不是它、青简不是当前输入法、
-        // 可编辑真值不在按下前 500 ms 内报过（组句中除外，组句本身
-        // 证明在输入框），一律不开录音。旧逻辑触发时自己补记
-        // editable / mode_session / ime_active，停报窗口里也能在
-        // 无输入框处开录、Final 还能落进旧字段。
-        let editable_ok = if retrigger {
-            self.voice_delivery_allowed(session)
-        } else {
-            let fresh = EDITABLE_PRESS_FRESH + pressed_ago.unwrap_or_default();
-            // 已收到一记假值（迟滞未清）说明焦点正在离开：键盘触发
-            // 与右键门控同判，不接管（旧逻辑键盘只看新鲜期，失焦后
-            // 500 ms 内桌面按触发键仍开录音）。组句中豁免同右键。
-            (info.editable_false_streak == 0
-                && info.editable.is_some_and(|at| at.elapsed() <= fresh))
-                || (self.focused == Some(session) && self.composing())
-        };
-        if self.mode_session != Some(session) || !self.ime_active || !editable_ok {
+        if self.mode_session != Some(session) || !self.ime_active {
             tracing::info!(
                 ?session,
                 mode_session = ?self.mode_session,
                 ime_active = self.ime_active,
-                editable_ok,
                 "语音触发时门控真值不成立，不录音"
             );
             return;
@@ -919,6 +976,8 @@ mod tests {
                 editable: Some(Instant::now()),
                 editable_false_streak: 0,
                 protocol: 0,
+                grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+                generation: 1,
             },
         );
         router.mode_session = Some(session);
@@ -978,7 +1037,10 @@ mod tests {
     fn mouse_gate_requires_fresh_nonprivate_editable() {
         let (mut router, session) = router_with("Notepad.exe");
         assert!(router.mouse_gate_eligible(session));
-        // 已收到一记假值：新长按不接管（失焦后桌面右键真机问题）
+        // 单记假值是探针抖动（Electron 真假交替），迟滞内仍接管；
+        // 连续两记才关门控
+        router.note_editable(session, false);
+        assert!(router.mouse_gate_eligible(session));
         router.note_editable(session, false);
         assert!(!router.mouse_gate_eligible(session));
         router.note_editable(session, true);
@@ -1044,6 +1106,172 @@ mod tests {
         assert!(!router.voice_delivery_allowed(session));
         router.mode_session = Some(session);
         router.sessions.get_mut(&session).unwrap().private = true;
+        assert!(!router.voice_delivery_allowed(session));
+    }
+
+    // ---- 隐私分级：普通 / 私密 / 未知，未知不放行（双触发同判） ----
+
+    #[test]
+    fn classify_field_grades_private_unknown_ordinary() {
+        let (router, session) = router_with("Notepad.exe");
+        let base = router.sessions.get(&session).unwrap().clone();
+        let fresh = Some(EDITABLE_PRESS_FRESH);
+        // 新鲜真值 + 非私密 = 普通；单记假值迟滞内仍普通
+        assert_eq!(
+            classify_field(Some(&base), fresh, false, false),
+            FieldClass::Ordinary
+        );
+        let mut jitter = base.clone();
+        jitter.editable_false_streak = 1;
+        assert_eq!(
+            classify_field(Some(&jitter), fresh, false, false),
+            FieldClass::Ordinary
+        );
+        // 私密压过一切：组句中、新鲜真值都不放行
+        let mut private = base.clone();
+        private.private = true;
+        assert_eq!(
+            classify_field(Some(&private), fresh, true, false),
+            FieldClass::Private
+        );
+        // 从没确认过可编辑 = 未知：组句中也不豁免（旧键盘路组句
+        // 直接报真开录，是 fail-open 的一处）
+        let mut unconfirmed = base.clone();
+        unconfirmed.editable = None;
+        assert_eq!(
+            classify_field(Some(&unconfirmed), fresh, true, false),
+            FieldClass::Unknown
+        );
+        assert_eq!(
+            classify_field(Some(&unconfirmed), None, false, false),
+            FieldClass::Unknown
+        );
+        // 连续两记假值 = 未知，组句中同样
+        let mut streak = base.clone();
+        streak.editable_false_streak = 2;
+        assert_eq!(
+            classify_field(Some(&streak), fresh, true, false),
+            FieldClass::Unknown
+        );
+        // 排除宿主 = 未知，新鲜真值也不算普通
+        let mut excluded = base.clone();
+        excluded.app = Some("explorer.exe".to_owned());
+        assert_eq!(
+            classify_field(Some(&excluded), fresh, true, false),
+            FieldClass::Unknown
+        );
+        // 会话不在 = 未知
+        assert_eq!(classify_field(None, fresh, true, true), FieldClass::Unknown);
+        // 真值过期 = 未知；组句 / 语音进行中豁免新鲜期（SyncMode
+        // 停发必然变旧），交付判定不判新鲜期
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(2)) {
+            let mut stale = base.clone();
+            stale.editable = Some(past);
+            assert_eq!(
+                classify_field(Some(&stale), fresh, false, false),
+                FieldClass::Unknown
+            );
+            assert_eq!(
+                classify_field(Some(&stale), fresh, true, false),
+                FieldClass::Ordinary
+            );
+            assert_eq!(
+                classify_field(Some(&stale), fresh, false, true),
+                FieldClass::Ordinary
+            );
+            assert_eq!(
+                classify_field(Some(&stale), None, false, false),
+                FieldClass::Ordinary
+            );
+        }
+    }
+
+    #[test]
+    fn privacy_flip_invalidates_editable_until_reconfirmed() {
+        let (mut router, session) = router_with("Notepad.exe");
+        assert!(router.voice_delivery_allowed(session));
+        assert!(router.mouse_gate_eligible(session));
+        // 同值重报不失效
+        router.set_privacy(session, false);
+        assert!(router.voice_delivery_allowed(session));
+        // 切进私密框：私密等级，门控与交付立刻关
+        router.set_privacy(session, true);
+        assert_eq!(
+            router.field_class(session, Some(EDITABLE_PRESS_FRESH)),
+            FieldClass::Private
+        );
+        assert!(!router.voice_delivery_allowed(session));
+        assert!(!router.mouse_gate_eligible(session));
+        // 切回普通框：旧真值已失效，未知不放行，双触发都不开录，
+        // 迟到文本也不交付；等 DLL 重新报真值才恢复
+        router.set_privacy(session, false);
+        assert_eq!(
+            router.field_class(session, Some(EDITABLE_PRESS_FRESH)),
+            FieldClass::Unknown
+        );
+        assert!(!router.voice_delivery_allowed(session));
+        assert!(!router.mouse_gate_eligible(session));
+        for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+            router.handle_voice_key(session, true, None, false, source);
+            assert!(!router.voice_active(), "{source:?}");
+        }
+        assert!(router.note_editable(session, true));
+        assert!(router.voice_delivery_allowed(session));
+        assert!(router.mouse_gate_eligible(session));
+    }
+
+    #[test]
+    fn poll_generation_change_or_private_drops_late_voice_text() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade, ServerMessage};
+
+        // 录音中只走 Poll：切到另一个普通字段（代次变化）或私密框
+        // （转 Private）时这一拍 Poll 必须先作废，待上屏的迟到文本
+        // 不能赶在作废前被同一拍交付出去。
+        for (grade, generation) in [(FieldGrade::Ordinary, 2), (FieldGrade::Private, 1)] {
+            let (mut router, session) = router_with("Notepad.exe");
+            router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+            router.voice_prefix = Some((session, "ni".to_owned()));
+            let reply = router.handle(ClientMessage::Poll {
+                session,
+                grade,
+                generation,
+            });
+            let Some(ServerMessage::Update { commit, .. }) = reply else {
+                panic!("Poll 应回 Update：{reply:?}");
+            };
+            assert_eq!(commit, None, "{grade:?}/{generation} 迟到文本不该交付");
+            assert!(router.voice_pending.is_none());
+            assert!(router.voice_prefix.is_none());
+            let info = router.sessions.get(&session).unwrap();
+            assert_eq!((info.grade, info.generation), (grade, generation));
+        }
+        // 对照：等级 / 代次没变时 Poll 照常交付待上屏文本。
+        let (mut router, session) = router_with("Notepad.exe");
+        router.voice_pending = Some((session, "正常文本".to_owned(), Instant::now()));
+        let reply = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Ordinary,
+            generation: 1,
+        });
+        let Some(ServerMessage::Update { commit, .. }) = reply else {
+            panic!("Poll 应回 Update：{reply:?}");
+        };
+        assert_eq!(commit.as_deref(), Some("正常文本"));
+    }
+
+    #[test]
+    fn unknown_field_starts_neither_trigger_and_never_delivers() {
+        // 开会话后还没报过可编辑（未知）：双触发都不开、交付不放行
+        let (mut router, session) = router_with("Notepad.exe");
+        router.sessions.get_mut(&session).unwrap().editable = None;
+        assert!(!router.mouse_gate_eligible(session));
+        assert!(!router.voice_delivery_allowed(session));
+        for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+            router.handle_voice_key(session, true, None, false, source);
+            assert!(!router.voice_active(), "{source:?}");
+        }
+        // 排除宿主即使带着新鲜真值，交付也不放行（旧守卫漏了这一项）
+        let (router, session) = router_with("explorer.exe");
         assert!(!router.voice_delivery_allowed(session));
     }
 }

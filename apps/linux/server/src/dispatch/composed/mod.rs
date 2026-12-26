@@ -203,6 +203,13 @@ impl Router {
         }
     }
 
+    /// 往 `step` 方向还有没有页可翻（`-`/`=` 翻不动时落回原字符用）。
+    pub(super) fn can_page(&self, step: isize) -> bool {
+        let page_count = self.candidate_count().div_ceil(self.config.page_size) as isize;
+        let target = (self.highlight / self.config.page_size) as isize + step;
+        (0..page_count).contains(&target)
+    }
+
     pub(super) fn candidate_count(&self) -> usize {
         match &self.composed {
             Some(Composed::Candidates { layout, .. }) => layout.len(),

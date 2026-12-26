@@ -1,13 +1,13 @@
 use qingjian_core::ModeKeys;
 use serde::{Deserialize, Serialize};
 
-use super::PageKeys;
 use super::commit_key::{CommitKey, CommitKeys};
 use super::highlight_keys::HighlightKeys;
 use super::key_combo::KeyCombo;
 use super::modifiers::Modifiers;
 use super::quick_select::QuickSelectKeys;
 use super::switch_key::SwitchKeys;
+use super::{DEFAULT_EXTRA_PAGE_KEYS, PageKeys};
 
 /// 配置文件 `[shortcut]` 分节：前缀模式键（Core 的 [`ModeKeys`]）加壳层的修饰键组合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,8 @@ pub struct ShortcutConfig {
     pub toggle_punctuation: Option<KeyCombo>,
 
     /// 主翻页键以外同时启用的符号键对（macOS、Windows）。
+    /// 缺省开着 `[]`（主翻页键缺省 `-` `=`，方括号习惯保留）；
+    /// 配置里显式写的（含空数组）原样保留。
     pub extra_page_keys: PageKeys,
 
     /// 数字键配这些修饰键：上屏候选的第一个译词。
@@ -121,7 +123,7 @@ impl Default for ShortcutConfig {
             highlight_keys: HighlightKeys::UpDown,
             extra_candidate_navigation: false,
             toggle_punctuation: None,
-            extra_page_keys: PageKeys::default(),
+            extra_page_keys: DEFAULT_EXTRA_PAGE_KEYS,
             translation,
             translation_second,
             enter_translation: false,
@@ -206,7 +208,16 @@ mod tests {
     fn optional_punctuation_and_extra_page_keys_round_trip() {
         let default: ShortcutConfig = toml::from_str("").unwrap();
         assert_eq!(default.toggle_punctuation, None);
+        // 缺省额外翻页键是 []：方括号翻页，- = 是主翻页键不在额外里，,. 没开。
+        assert_eq!(default.extra_page_keys.step('['), Some(-1));
+        assert_eq!(default.extra_page_keys.step(']'), Some(1));
+        assert_eq!(default.extra_page_keys.step('-'), None);
+        assert_eq!(default.extra_page_keys.step('='), None);
         assert_eq!(default.extra_page_keys.step('.'), None);
+        // 存量显式配置保留：写了空数组就是关掉额外翻页键，不被缺省覆盖。
+        let explicit_off: ShortcutConfig = toml::from_str("extra_page_keys = []").unwrap();
+        assert_eq!(explicit_off.extra_page_keys.step('['), None);
+        assert_eq!(explicit_off.extra_page_keys.step(']'), None);
         let config: ShortcutConfig =
             toml::from_str("toggle_punctuation = 'ctrl+.'\nextra_page_keys = ['[]', ',.', '-=']")
                 .unwrap();

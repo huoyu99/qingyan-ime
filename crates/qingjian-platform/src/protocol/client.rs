@@ -45,6 +45,18 @@ pub enum ClientMessage {
     Poll {
         /// 会话标识。
         session: SessionId,
+
+        /// 当前字段等级（同 [`Self::SyncMode`] 的三级上报）：录音中 DLL
+        /// 只走 `Poll` 不发 `SyncMode`，字段切到私密框靠这一拍送达，
+        /// Server 立即作废这一段。老 DLL 不带读成 `Unknown`。
+        #[serde(default)]
+        grade: FieldGrade,
+
+        /// 字段代次（同 [`Self::SyncMode`]）：录音中切到另一个普通
+        /// 字段时代次变化，Server 立即作废，迟到文本不落进新字段。
+        /// 老 DLL 不带读成 0。
+        #[serde(default)]
+        generation: u64,
     },
 
     /// 组句起始时 DLL 主动送来的应用光标前文，给本地整句模型当前文（对应 macOS 壳在组句第一键读 `surrounding_text`）。
@@ -143,6 +155,17 @@ pub enum ClientMessage {
         /// 键盘触发不受影响）。
         #[serde(default)]
         editable: bool,
+
+        /// 字段等级三级上报（v14）：明确普通可编辑 / 私密 / 未知。
+        /// 老 DLL 不带读成 `Unknown`，服务端不放行语音（fail-closed，
+        /// 混版期间旧应用里语音不可用，重启应用加载新 DLL 恢复）。
+        #[serde(default)]
+        grade: FieldGrade,
+
+        /// 字段代次：DLL 在上下文身份或等级变化时递增。服务端录音中
+        /// 见代次变化即作废，迟到文本不落进下一个字段。老 DLL 为 0。
+        #[serde(default)]
+        generation: u64,
     },
 
     /// 宿主线程把输入法切成了别的（微软拼音等）：Server 收起悬浮状态条。应用退出时不发（那时状态条该留着），
@@ -206,7 +229,7 @@ impl ClientMessage {
             Self::OpenSession { session, .. }
             | Self::Key { session, .. }
             | Self::Commit { session }
-            | Self::Poll { session }
+            | Self::Poll { session, .. }
             | Self::Surrounding { session, .. }
             | Self::Privacy { session, .. }
             | Self::Selection { session, .. }
@@ -221,6 +244,19 @@ impl ClientMessage {
             | Self::CloseSession { session } => session,
         }
     }
+}
+
+/// 当前字段等级（DLL 按输入作用域探针分级上报，服务端只有
+/// `Ordinary` 放行语音采集与交付）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FieldGrade {
+    /// 无法确认：没上下文 / 探针未回 / 老 DLL 未上报。不放行。
+    #[default]
+    Unknown,
+    /// 明确普通可编辑：上下文在、键盘未禁、探针未查出私密作用域。
+    Ordinary,
+    /// 私密：密码 / PIN / 无痕作用域或键盘被禁。禁止采集与交付。
+    Private,
 }
 
 /// TSF 进程内候选窗上报的点击目标（[`ClientMessage::CandidateHit`]）。

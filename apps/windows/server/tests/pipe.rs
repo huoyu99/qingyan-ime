@@ -88,7 +88,15 @@ fn two_pipe_connections_with_the_same_session_number_stay_apart() {
     write_message(&mut b, &open).unwrap();
     let opened: ServerMessage = read_message(&mut b).unwrap().expect("B 的 SessionOpened");
     assert!(matches!(opened, ServerMessage::SessionOpened { .. }));
-    write_message(&mut b, &ClientMessage::Poll { session: SESSION }).unwrap();
+    write_message(
+        &mut b,
+        &ClientMessage::Poll {
+            session: SESSION,
+            grade: qingjian_platform::protocol::FieldGrade::Unknown,
+            generation: 0,
+        },
+    )
+    .unwrap();
     let reply: ServerMessage = read_message(&mut b).unwrap().expect("B 的 Update");
     let ServerMessage::Update { frame, .. } = reply else {
         panic!("B 应回 Update");
@@ -117,7 +125,15 @@ fn two_pipe_connections_with_the_same_session_number_stay_apart() {
 
     // 攻击方 C：不开会话就问别人的号，连接被断开，也拿不到回包。
     let mut c = connect(&name);
-    write_message(&mut c, &ClientMessage::Poll { session: SESSION }).unwrap();
+    write_message(
+        &mut c,
+        &ClientMessage::Poll {
+            session: SESSION,
+            grade: qingjian_platform::protocol::FieldGrade::Unknown,
+            generation: 0,
+        },
+    )
+    .unwrap();
     let answer = read_message::<_, ServerMessage>(&mut c);
     assert!(
         !matches!(&answer, Ok(Some(_))),

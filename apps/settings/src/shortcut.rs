@@ -710,7 +710,7 @@ mod tests {
         );
         assert!(
             Shortcut::AuxCodeKey
-                .accept(&press("[", Held::default()), &config)
+                .accept(&press("-", Held::default()), &config)
                 .is_err()
         );
         assert!(

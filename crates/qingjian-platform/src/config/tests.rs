@@ -94,6 +94,7 @@ fn general_and_shortcut_sections_parse() {
     )
     .unwrap();
     assert_eq!(config.general.page_size(), 5);
+    // 存量显式 page_keys = "[]" 原样保留，不被新缺省 "-=" 覆盖。
     assert_eq!(config.general.page_keys(), ('[', ']'));
     // 旧写法：外观写在 theme 里
     assert_eq!(config.general.appearance(), Appearance::Dark);

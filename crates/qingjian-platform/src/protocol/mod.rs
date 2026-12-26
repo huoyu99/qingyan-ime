@@ -26,7 +26,7 @@ mod session;
 /// `InputSettings.server_protocol` 自报 >= 13 时才发锚点补发，老 Server
 /// （忽略未知字段、会把补发误读成普通按下重开录音）收不到补发；
 /// Server 侧也只认协议 >= 13 的会话发的 `anchor_only`。
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// 从哪个协议版本起 DLL 会在 `OpenSession` 后阻塞读一条 [`ServerMessage::SessionOpened`]。
 /// 门槛是固定值而不是当前版本：以后版本再升，没重启的应用里那些旧 DLL 仍在等这条回包，
@@ -41,7 +41,7 @@ pub mod key;
 /// 线上类型不按平台裁掉：Linux Server 在 macOS 上也要编得过（Mac 上的提交钩子对整个 workspace 跑 clippy）。
 pub mod linux;
 
-pub use client::{CandidateHit, ClientMessage};
+pub use client::{CandidateHit, ClientMessage, FieldGrade};
 pub use codec::{CodecError, read_message, write_message};
 pub use frame::{Frame, PreeditKind, PreeditSegment};
 pub use indicator::{IndicatorCommand, IndicatorState};

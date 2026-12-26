@@ -38,6 +38,10 @@ fn page_size_and_keys_are_sanitized() {
     let mut general = GeneralConfig::default();
     // 缺省 9（`DEFAULT_PAGE_SIZE`）：上限 10 是给愿意自己去设置里调的人
     assert_eq!(general.page_size(), DEFAULT_PAGE_SIZE);
+    // 缺省主翻页键 - =（[] 走额外翻页键缺省，见 shortcut 测试）。
+    assert_eq!(general.page_keys(), ('-', '='));
+    // 存量显式配置保留：写了 [] 仍是方括号主翻页。
+    general.page_keys = "[]".to_owned();
     assert_eq!(general.page_keys(), ('[', ']'));
     general.page_size = 0;
     general.page_keys = ",.".to_owned();
@@ -46,9 +50,9 @@ fn page_size_and_keys_are_sanitized() {
     general.page_size = 42;
     general.page_keys = "ab".to_owned();
     assert_eq!(general.page_size(), MAX_PAGE_SIZE);
-    assert_eq!(general.page_keys(), ('[', ']'));
+    assert_eq!(general.page_keys(), ('-', '='));
     general.page_keys = ",,".to_owned();
-    assert_eq!(general.page_keys(), ('[', ']'));
+    assert_eq!(general.page_keys(), ('-', '='));
 }
 
 /// 角标与数字键一致：第 1–9 格写 1–9，第 10 格写 `0`。
@@ -83,7 +87,7 @@ fn aux_code_key_falls_back_to_the_default() {
     assert!(!general.aux_code_show);
     general.aux_code_key = "/".to_owned();
     assert_eq!(general.aux_code_key(), '/');
-    for bad in ["", "ab", "a", "1", "[", "中"] {
+    for bad in ["", "ab", "a", "1", "-", "中"] {
         general.aux_code_key = bad.to_owned();
         assert_eq!(general.aux_code_key(), ';', "{bad}");
     }

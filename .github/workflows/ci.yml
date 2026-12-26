@@ -17,6 +17,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
 
 jobs:
   core:
@@ -34,6 +35,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # sherpa 归档提前下好+校验+缓存，别让 build.rs 在构建时现下载（失败即找不到静态库）
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2-26b2dcc7d07885bf3d0662c656bd6f8bdd24f83dad024fead68b1571aba052ed
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 26b2dcc7d07885bf3d0662c656bd6f8bdd24f83dad024fead68b1571aba052ed
       # runner 的 apt 镜像偶尔只有 100 kB/s，平时 20 秒的这一步会拖到 18 分钟撞上超时。
       # 下载的 .deb 放进缓存，按周换键，镜像慢时也只下这周新出的版本。
       - name: Week for apt cache key
@@ -200,6 +211,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # sherpa 归档提前下好+校验+缓存，别让 build.rs 在构建时现下载（失败即找不到静态库）
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2-26b2dcc7d07885bf3d0662c656bd6f8bdd24f83dad024fead68b1571aba052ed
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 26b2dcc7d07885bf3d0662c656bd6f8bdd24f83dad024fead68b1571aba052ed
       # 与 linux-22_04 job 同一份最小依赖：native-tls 走系统 OpenSSL（libssl-dev），
       # cc 编 C 依赖要 pkg-config 与 build-essential。这里不装 fcitx5，因为
       # C++ 壳不在本 job 范围内。
@@ -292,6 +313,16 @@ jobs:
         with:
           toolchain: 1.100.0
 
+      # sherpa 归档提前下好+校验+缓存，别让 build.rs 在构建时现下载（失败即找不到静态库）
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2-26b2dcc7d07885bf3d0662c656bd6f8bdd24f83dad024fead68b1571aba052ed
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-linux-x64-static-lib.tar.bz2 26b2dcc7d07885bf3d0662c656bd6f8bdd24f83dad024fead68b1571aba052ed
       # install.sh 在 22.04 上装的就是这两个包（见它的 cargo_args），所以先按原样编一遍：
       # 这是「用户装得上」那道关，比跑测试更接近发版路径。
       - name: Build (what install.sh builds)
@@ -359,6 +390,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      # sherpa 归档提前下好+校验+缓存，别让 build.rs 在构建时现下载（失败即找不到静态库）
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2-e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2 e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
       - name: Clippy (Server, TSF DLL, Settings, platform)
         run: cargo clippy -p qingjian-platform -p qingjian-windows-server -p qingjian-windows-tsf -p qingjian-windows-settings -p qingjian-settings -p qingjian-clipboard-app --all-targets --locked -- -D warnings
 

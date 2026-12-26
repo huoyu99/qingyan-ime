@@ -185,7 +185,7 @@ fn poll_reads_display_revision() {
     server.join().expect("假 Server 正常收工");
     let seen = received.lock().expect("取回收到的消息");
     assert!(
-        seen.contains(&json!({"Poll": {"session": session}})),
+        seen.contains(&json!({"Poll": {"session": session, "grade": "Unknown", "generation": 0}})),
         "轮询要发 Poll：{seen:?}"
     );
 }

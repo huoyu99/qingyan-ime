@@ -171,6 +171,7 @@ fn page_keys_follow_config() {
     let mut router = router_with(RouterConfig {
         page_size: 1,
         page_keys: (',', '.'),
+        extra_page_keys: qingjian_platform::PageKeys::default(),
         punct_commits: false,
         ..RouterConfig::default()
     });
@@ -189,7 +190,7 @@ fn page_keys_follow_config() {
     assert_eq!(frame.page, 1, "`.` 应翻到下一页");
     let (_, _, frame) = key(&mut router, ',');
     assert_eq!(frame.page, 0, "`,` 应翻回上一页");
-    // 缺省的 `]` 此时不再翻页，进直输段。
+    // extra 关掉时 `]` 不翻页，进直输段。
     let (_, _, frame) = key(&mut router, ']');
     assert_eq!(frame.page, 0);
     assert!(

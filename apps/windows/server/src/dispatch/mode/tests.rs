@@ -29,6 +29,8 @@ fn sync(router: &mut Router, id: u64) -> bool {
     match router.handle(ClientMessage::SyncMode {
         session: SessionId(id),
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     }) {
         Some(ServerMessage::ModeSync {
             english: Some(english),
@@ -156,6 +158,8 @@ fn non_editable_sync_does_not_steal_mode_session() {
     router.handle(ClientMessage::SyncMode {
         session: SessionId(2),
         editable: false,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     });
     assert_eq!(router.mode_session, Some(SessionId(1)));
 }

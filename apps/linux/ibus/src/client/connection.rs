@@ -161,7 +161,13 @@ impl Connection {
     /// 组句期间取一次最新的帧：本地整句模型的重排结果从这里来（Server 不推送）。
     /// 回的是 `Update`，帧没变时版本号与上次相同。
     pub fn poll(&mut self, session: SessionId) -> Result<Reply, IbusError> {
-        let message = serde_json::to_value(ClientMessage::Poll { session })?;
+        // Linux 壳还没接语音字段分级：等级 / 代次报缺省（Unknown / 0），
+        // 与老 DLL 不带这两个字段时 Server 读到的值一致。
+        let message = serde_json::to_value(ClientMessage::Poll {
+            session,
+            grade: qingjian_platform::protocol::FieldGrade::Unknown,
+            generation: 0,
+        })?;
         Reply::from_value(self.request(&message)?)
     }
 

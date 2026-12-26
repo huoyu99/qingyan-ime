@@ -11,7 +11,7 @@ use windows::Win32::UI::TextServices::{ITfContext, ITfKeystrokeMgr, ITfLangBarIt
 use windows::core::Interface;
 
 use qingjian_platform::SwitchKeys;
-use qingjian_platform::protocol::InputSettings;
+use qingjian_platform::protocol::{FieldGrade, InputSettings};
 
 use super::TextService_Impl;
 use crate::com::key::preserved;
@@ -22,6 +22,26 @@ use crate::com::mode::{self, ModeButton, sink};
 /// 转换模式写回 compartment，应用刚拿到焦点时也可能写回；不忽略的话它会被当成用户操作、改掉全局模式。
 pub(super) const CONVERSION_RESTORE_GUARD: std::time::Duration =
     std::time::Duration::from_millis(1200);
+
+thread_local! {
+    /// 字段代次：(上下文裸指针, 等级, 代次)。身份或等级变就递增，
+    /// 服务端见代次变化作废录音，迟到文本不落进下一个字段。
+    static FIELD_GENERATION: std::cell::Cell<(isize, FieldGrade, u64)> =
+        const { std::cell::Cell::new((0, FieldGrade::Unknown, 0)) };
+}
+
+fn field_generation(context_raw: isize, grade: FieldGrade) -> u64 {
+    FIELD_GENERATION.with(|slot| {
+        let (raw, prev_grade, generation) = slot.get();
+        if raw == context_raw && prev_grade == grade {
+            generation.max(1)
+        } else {
+            let next = generation + 1;
+            slot.set((context_raw, grade, next));
+            next
+        }
+    })
+}
 
 impl TextService_Impl {
     /// 应用中英模式的两项设置：激活时与配置变更时都走这里。
@@ -276,24 +296,59 @@ impl TextService_Impl {
     /// 网页非输入区没有焦点文档或上下文为空，报假，Server 右键门控不开。
     /// 组句中必然在输入框里，直接报真（焦点文档此刻可能量不到）。
     pub(super) fn editable_focus(&self) -> bool {
+        self.field_grade().0 == FieldGrade::Ordinary
+    }
+
+    /// 字段三级 + 代次：私密作用域/禁键盘=Private；上下文在、键盘未禁、
+    /// 探针未查出私密=Ordinary（作用域不支持如记事本，靠禁键盘
+    /// compartment 兜真密码框）；其余 Unknown 不放行。
+    pub(super) fn field_grade(&self) -> (FieldGrade, u64) {
         // 桌面（Explorer）与终端（PowerShell / Windows Terminal 等）也有
         // TSF 上下文、探针查不到作用域会 fail-open 报真，真机表现为
         // 桌面空白 / PowerShell 里右键长按与键盘触发都开录音浮窗。
         // 这些宿主右键是菜单 / 粘贴、没有可上屏的输入框，直接报假。
         if host_excluded_from_voice() {
-            return false;
+            return (
+                FieldGrade::Unknown,
+                field_generation(0, FieldGrade::Unknown),
+            );
         }
-        if !self.shared.foreground() || self.shared.is_private() {
-            return false;
+        if self.shared.is_private() {
+            return (
+                FieldGrade::Private,
+                field_generation(0, FieldGrade::Private),
+            );
+        }
+        if !self.shared.foreground() {
+            return (
+                FieldGrade::Unknown,
+                field_generation(0, FieldGrade::Unknown),
+            );
         }
         if self.shared.composing() {
-            return true;
+            // 身份尽量用焦点上下文的裸指针，与非组句时同一套：组句中
+            // 触发语音后组句结束，Poll 报的代次不能因为身份从 0 换成
+            // 上下文指针就跳变，否则 Server 会把刚开始的录音误作废。
+            // 量不到上下文时退回 0（代次跳变只会 fail-closed 作废）。
+            let raw = self
+                .focus_document_context()
+                .map_or(0, |context| context.as_raw() as isize);
+            return (
+                FieldGrade::Ordinary,
+                field_generation(raw, FieldGrade::Ordinary),
+            );
         }
         let Some(context) = self.focus_document_context() else {
-            return false;
+            return (
+                FieldGrade::Unknown,
+                field_generation(0, FieldGrade::Unknown),
+            );
         };
         if crate::com::context::keyboard_disabled(&context) {
-            return false;
+            return (
+                FieldGrade::Private,
+                field_generation(context.as_raw() as isize, FieldGrade::Private),
+            );
         }
         // 私密判定不能信旧值：同一文档从普通框点进密码 / 无痕框，
         // 起组句时记的 is_private 还是假。现查输入作用域（异步探针），
@@ -320,10 +375,20 @@ impl TextService_Impl {
         {
             log(&format!("requesting the privacy probe failed: {error}"));
         }
+        let raw = context.as_raw() as isize;
         match probe {
-            Some((Some(true), _)) => false,
-            Some(_) => true,
-            None => false,
+            Some((Some(true), _)) => (
+                FieldGrade::Private,
+                field_generation(raw, FieldGrade::Private),
+            ),
+            Some(_) => (
+                FieldGrade::Ordinary,
+                field_generation(raw, FieldGrade::Ordinary),
+            ),
+            None => (
+                FieldGrade::Unknown,
+                field_generation(raw, FieldGrade::Unknown),
+            ),
         }
     }
 
@@ -374,12 +439,13 @@ impl TextService_Impl {
 
     /// 向 Server 取一次全局模式跟上，顺路取回按键行为设置与菜单状态；没连着就什么都不做。
     pub(super) fn sync_mode_from_server(&self) {
-        let editable = self.editable_focus();
+        let (grade, generation) = self.field_grade();
+        let editable = grade == FieldGrade::Ordinary;
         let reply = self
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.sync_mode(editable));
+            .map(|client| client.sync_mode(editable, grade, generation));
         match reply {
             Some(Ok(reply)) => {
                 self.apply_input_settings(reply.input);
