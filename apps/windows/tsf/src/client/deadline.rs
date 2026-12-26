@@ -40,6 +40,10 @@ pub struct DeadlineStream<S, C = fn() -> Instant> {
 }
 
 impl<S> DeadlineStream<S> {
+    /// 生产构造：只有 Windows 管道用（见 [`super::pipe`]）；测试走
+    /// [`Self::with_clock`] 注入假时钟，非 Windows 编入 `new` 只会
+    /// 在 clippy 里报 dead_code。
+    #[cfg(windows)]
     pub fn new(inner: S, timeout: Duration) -> Self {
         Self::with_clock(inner, timeout, Instant::now)
     }
