@@ -226,11 +226,6 @@ pub(crate) fn probe_current_privacy() {
     with_active(TextService_Impl::probe_current_privacy);
 }
 
-pub(super) fn editable_focus() -> bool {
-    let service = ACTIVE.with(|active| active.borrow().clone());
-    service.is_some_and(|service| service.editable_focus())
-}
-
 pub(super) fn field_grade() -> (qingjian_platform::protocol::FieldGrade, u64) {
     let service = ACTIVE.with(|active| active.borrow().clone());
     service.map_or(
