@@ -24,13 +24,15 @@ use crate::com::composition::Shared;
 use crate::com::log::log;
 use crate::com::service::SharedClient;
 
+/// 私密探针缓存条目：(上下文裸指针, 查完时刻, 结果, 作用域指纹)。
+type PrivacyProbeEntry = (isize, Instant, Option<bool>, u64);
+
 thread_local! {
-    /// 最近一次私密探针结果：(上下文裸指针, 查完时刻, 结果, 作用域指纹)。
-    /// 结果 `None` 是查不到输入范围（记事本等），与「查过、不私密」分开记，
-    /// 门控只认新鲜且确知非私密的探针，查不到按未知不放行。
-    /// 指纹进字段身份，同一上下文换字段时作用域变了身份就变。
-    static PRIVACY_PROBE: Cell<Option<(isize, Instant, Option<bool>, u64)>> =
-        const { Cell::new(None) };
+    /// 最近一次私密探针结果。结果 `None` 是查不到输入范围（记事本等），
+    /// 与「查过、不私密」分开记，门控只认新鲜且确知非私密的探针，
+    /// 查不到按未知不放行。指纹进字段身份，同一上下文换字段时
+    /// 作用域变了身份就变。
+    static PRIVACY_PROBE: Cell<Option<PrivacyProbeEntry>> = const { Cell::new(None) };
 
     /// Server 自报的协议版本（`InputSettings.server_protocol`，每拍 SyncMode
     /// 更新）；老 Server 不带读成 0。锚点补发只在 >= 13 时发，见
