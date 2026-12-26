@@ -9,8 +9,8 @@ mod voice_anchor;
 
 pub(crate) use self::anchor::{caret_rect, measured_rect, mouse_screen_rect};
 pub(crate) use self::selection::request_selection;
-pub(crate) use self::surrounding::{InputContext, input_context};
+pub(crate) use self::surrounding::{InputContext, ScopeProbe, input_context};
 pub(crate) use self::update::{request_pair_backspace, request_update};
 pub(crate) use self::voice_anchor::{
-    note_server_protocol, privacy_probe_fresh, request_privacy_probe, request_voice_anchor,
+    note_server_protocol, privacy_probe_snapshot, request_privacy_probe, request_voice_anchor,
 };

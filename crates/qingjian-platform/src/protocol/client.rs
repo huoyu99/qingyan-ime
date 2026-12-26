@@ -250,10 +250,13 @@ impl ClientMessage {
 /// `Ordinary` 放行语音采集与交付）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FieldGrade {
-    /// 无法确认：没上下文 / 探针未回 / 老 DLL 未上报。不放行。
+    /// 无法确认：没上下文 / 没选区 / 探针失败或过期 / 老 DLL
+    /// 未上报。不放行，录音中转未知立即作废。
     #[default]
     Unknown,
-    /// 明确普通可编辑：上下文在、键盘未禁、探针未查出私密作用域。
+    /// 普通可编辑：探针确知作用域无私密类，或应用明确不支持
+    /// 作用域属性时的受控兼容（前台、上下文在、键盘未禁、
+    /// 非已知私密、探针时有选区）。查询失败不算普通。
     Ordinary,
     /// 私密：密码 / PIN / 无痕作用域或键盘被禁。禁止采集与交付。
     Private,

@@ -7,29 +7,32 @@
 //! 补发带 `anchor_only`：这一段已经结束时 Server 直接丢弃，不会重开录音；
 //! 会话里再查一次语音态，已结束就不发，省一记无用消息。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::UI::TextServices::{
-    ITfContext, ITfEditSession, ITfEditSession_Impl, TF_ES_READ,
+    ITfContext, ITfEditSession, ITfEditSession_Impl, ITfRange, TF_ANCHOR_END, TF_ANCHOR_START,
+    TF_ES_READ,
 };
 use windows::core::{Error, Result, implement};
 
 use super::anchor::caret_rect;
-use super::surrounding::context_private;
+use super::surrounding::{ProbeReading, ScopeProbe, context_probe};
 use crate::com::composition::Shared;
 use crate::com::log::log;
 use crate::com::service::SharedClient;
 
 thread_local! {
-    /// 最近一次私密探针结果：(上下文裸指针, 查完时刻, 结果)。
-    /// 结果 `None` 是查不到输入范围（记事本等），与「查过、不私密」分开记，
-    /// 门控只认新鲜的探针，不拿起组句时的旧私密判定放行右键长按。
-    static PRIVACY_PROBE: Cell<Option<(isize, Instant, Option<bool>)>> =
-        const { Cell::new(None) };
+    /// 最近一次私密探针记录。身份（`identity`）在同一上下文内
+    /// 靠输入作用域属性跨度区分字段：跨度变了（普通框点进密码框
+    /// 或另一个普通框）身份递增，`field_grade` 的代次随之变化，
+    /// Server 立刻作废旧字段的录音与迟到文本。两边都拿不到跨度
+    /// 时身份只认上下文——不支持作用域属性且不给跨度的应用里
+    /// 同上下文切字段只能靠禁键盘 / 私密翻转信号，这是已知残留。
+    static PRIVACY_PROBE: RefCell<Option<ProbeRecord>> = const { RefCell::new(None) };
 
     /// Server 自报的协议版本（`InputSettings.server_protocol`，每拍 SyncMode
     /// 更新）；老 Server 不带读成 0。锚点补发只在 >= 13 时发，见
@@ -37,32 +40,91 @@ thread_local! {
     static SERVER_PROTOCOL: Cell<u32> = const { Cell::new(0) };
 }
 
+struct ProbeRecord {
+    context_raw: isize,
+
+    at: Instant,
+
+    outcome: ScopeProbe,
+
+    identity: u64,
+
+    span: Option<ITfRange>,
+}
+
+/// 探针记录的只读快照：结论、字段身份、查完至今时长。
+/// 新鲜期由调用方判（门控 700 ms、组句中信最后一次结论），
+/// 时长还给调用方提前刷新用：只在过期后才重查会让上报在
+/// 真假间按拍抖动，必须过期前就续查。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProbeSnapshot {
+    pub(crate) outcome: ScopeProbe,
+
+    pub(crate) identity: u64,
+
+    pub(crate) age: Duration,
+}
+
 /// 记下 Server 自报的协议版本（`apply_input_settings` 每拍调）。
 pub(crate) fn note_server_protocol(version: u32) {
     SERVER_PROTOCOL.with(|slot| slot.set(version));
 }
 
-/// 这个上下文的私密探针在 `max_age` 内查过：外层 `Some` 是查过，
-/// 内层是（结果, 查完至今时长），结果 `None` 是查不到输入范围。
-/// 没查过 / 太旧 / 换了上下文为 `None`。时长给调用方提前刷新用：
-/// 只在过期后才重查会让上报在真假间按拍抖动（过期那拍报假、
-/// 探针回来下一拍报真、再过期再报假），必须过期前就续查。
-pub(crate) fn privacy_probe_fresh(
-    context: &ITfContext,
-    max_age: Duration,
-) -> Option<(Option<bool>, Duration)> {
+/// 这个上下文最近一次探针的快照；没查过 / 换了上下文为 `None`。
+pub(crate) fn privacy_probe_snapshot(context: &ITfContext) -> Option<ProbeSnapshot> {
     use windows::core::Interface;
-    PRIVACY_PROBE.with(|slot| match slot.get() {
-        Some((raw, at, result)) if raw == context.as_raw() as isize && at.elapsed() <= max_age => {
-            Some((result, at.elapsed()))
-        }
-        _ => None,
+    let raw = context.as_raw() as isize;
+    PRIVACY_PROBE.with(|slot| {
+        slot.borrow().as_ref().and_then(|record| {
+            (record.context_raw == raw).then(|| ProbeSnapshot {
+                outcome: record.outcome,
+                identity: record.identity,
+                age: record.at.elapsed(),
+            })
+        })
     })
 }
 
-fn note_privacy_probe(context: &ITfContext, result: Option<bool>) {
+/// 落一次探针读数并算字段身份：同上下文且作用域跨度两端都
+/// 相等（或两边都拿不到跨度）是同一字段，身份不变；跨度
+/// 不同、比较失败、换上下文都递增身份——迟到探针只要查的是
+/// 新字段，旧身份随即失效，不等结论翻转。
+fn note_privacy_probe(context: &ITfContext, ec: u32, reading: ProbeReading) {
     use windows::core::Interface;
-    PRIVACY_PROBE.with(|slot| slot.set(Some((context.as_raw() as isize, Instant::now(), result))));
+    let raw = context.as_raw() as isize;
+    PRIVACY_PROBE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let identity = match slot.as_ref() {
+            Some(prev) if prev.context_raw == raw && same_span(ec, &prev.span, &reading.span) => {
+                prev.identity
+            }
+            Some(prev) => prev.identity + 1,
+            None => 1,
+        };
+        *slot = Some(ProbeRecord {
+            context_raw: raw,
+            at: Instant::now(),
+            outcome: reading.outcome,
+            identity,
+            span: reading.span,
+        });
+    });
+}
+
+/// 两个作用域跨度是不是同一字段：两端都相等才算；任一比较
+/// 失败按不同处理（身份递增、fail-closed）。两边都拿不到
+/// 跨度时只能认上下文，算同一字段（残留见探针记录注释）。
+fn same_span(ec: u32, prev: &Option<ITfRange>, next: &Option<ITfRange>) -> bool {
+    match (prev, next) {
+        (Some(prev), Some(next)) => {
+            let start = unsafe { prev.IsEqualStart(ec, next, TF_ANCHOR_START) };
+            let end = unsafe { prev.IsEqualEnd(ec, next, TF_ANCHOR_END) };
+            matches!(start, Ok(equal) if equal.as_bool())
+                && matches!(end, Ok(equal) if equal.as_bool())
+        }
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// 把探针查到的私密状态落到共享状态并报 Server（变了才真发，客户端去重）。
@@ -85,9 +147,20 @@ fn apply_privacy(shared: &Shared, engine: &SharedClient, private: bool) {
     }
 }
 
+/// 探针结论落共享私密状态：确知私密置真、确知普通清假；
+/// 不支持 / 未知不改现有判定（查不到不能把已知的私密清掉，
+/// 语音门控另按结论本身 fail-closed，不靠这个布尔放行）。
+fn apply_probe_outcome(shared: &Shared, engine: &SharedClient, outcome: ScopeProbe) {
+    match outcome {
+        ScopeProbe::Private => apply_privacy(shared, engine, true),
+        ScopeProbe::Ordinary => apply_privacy(shared, engine, false),
+        ScopeProbe::Unsupported | ScopeProbe::Unknown => {}
+    }
+}
+
 /// 一次性的只读会话：现查输入作用域私密不私密（`IS_PASSWORD` / `IS_PRIVATE`
 /// 等），刷新共享状态并报 Server。门控上报、触发前、录音中 Poll 都靠它
-/// 把陈旧私密判定刷掉；查不到作用域只记探针时刻，不改现有判定。
+/// 把陈旧私密判定刷掉；不支持 / 未知只记探针结论与身份，不改现有私密判定。
 #[implement(ITfEditSession)]
 pub(crate) struct PrivacyProbeSession {
     context: ITfContext,
@@ -98,12 +171,11 @@ pub(crate) struct PrivacyProbeSession {
 impl ITfEditSession_Impl for PrivacyProbeSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let private = context_private(&self.context, ec);
-            log(&format!("privacy probe: result={private:?}"));
-            note_privacy_probe(&self.context, private);
-            if let Some(private) = private {
-                apply_privacy(&self.shared, &self.engine, private);
-            }
+            let reading = context_probe(&self.context, ec);
+            log(&format!("privacy probe: result={:?}", reading.outcome));
+            let outcome = reading.outcome;
+            note_privacy_probe(&self.context, ec, reading);
+            apply_probe_outcome(&self.shared, &self.engine, outcome);
         }));
         match result {
             Ok(()) => Ok(()),
@@ -150,11 +222,10 @@ impl ITfEditSession_Impl for VoiceAnchorSession_Impl {
         let result = catch_unwind(AssertUnwindSafe(|| {
             // 触发这一刻现查私密：点进密码 / 无痕框后旧判定还是假，
             // 查出私密立刻报 Server 作废刚开的录音，锚点也不补发。
-            let private = context_private(&self.context, ec);
-            note_privacy_probe(&self.context, private);
-            if let Some(private) = private {
-                apply_privacy(&self.shared, &self.engine, private);
-            }
+            let reading = context_probe(&self.context, ec);
+            let outcome = reading.outcome;
+            note_privacy_probe(&self.context, ec, reading);
+            apply_probe_outcome(&self.shared, &self.engine, outcome);
             // 不再要求语音进行中：模型缺失等没开始成时 Server 浮窗显示
             // 原因提示，同样要贴光标（真机：提示跟鼠标）。迟到的补发
             // Server 只在语音中 / 提示显示中才收，不会重开录音。
