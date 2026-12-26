@@ -58,12 +58,11 @@ pub(super) enum VoiceTrigger {
 /// 能开录音、能接最终文本；私密与无法确认（未知）一律不放行。
 /// 双触发（键盘 / 右键）与交付守卫共用这一份分级，不各判一套。
 ///
-/// 服务端现有信号的边界：`Ordinary` 是「DLL 新鲜报过可编辑、且没报
-/// 私密」，不是「输入作用域查明为普通」——DLL 查不到作用域时仍报
-/// `editable=true`（记事本等），服务端无从区分。真未知要等 DLL 按
-/// 三级上报（协议加字段等级），那之前这里先把服务端能判的未知
-/// （没报过 / 过期 / 被清 / 连续假值 / 排除宿主 / 会话不在）全部
-/// 收进 `Unknown` 不放行。
+/// DLL 按探针四分上报三级：确知普通、或明确不支持作用域属性
+/// 时的受控兼容（记事本一类，键盘未禁等条件在 DLL 侧确认）才
+/// 报 `Ordinary`；没选区 / 探针失败 / 过期报 `Unknown`。服务端
+/// 再叠一层自己能判的未知（没报过 / 过期 / 被清 / 连续假值 /
+/// 排除宿主 / 会话不在），全部不放行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FieldClass {
     /// 普通可编辑：可编辑真值新鲜（或交付时标记未被显式清掉）、非私密。
@@ -1224,10 +1223,17 @@ mod tests {
     fn poll_generation_change_or_private_drops_late_voice_text() {
         use qingjian_platform::protocol::{ClientMessage, FieldGrade, ServerMessage};
 
-        // 录音中只走 Poll：切到另一个普通字段（代次变化）或私密框
-        // （转 Private）时这一拍 Poll 必须先作废，待上屏的迟到文本
-        // 不能赶在作废前被同一拍交付出去。
-        for (grade, generation) in [(FieldGrade::Ordinary, 2), (FieldGrade::Private, 1)] {
+        // 录音中只走 Poll：同文档切到另一个普通字段（代次变化）、
+        // 私密框（转 Private）或未知（探针无法确认，同代次也算）
+        // 时这一拍 Poll 必须先作废，待上屏的迟到文本不能赶在
+        // 作废前被同一拍交付出去。
+        for (grade, generation) in [
+            (FieldGrade::Ordinary, 2),
+            (FieldGrade::Private, 1),
+            (FieldGrade::Private, 2),
+            (FieldGrade::Unknown, 1),
+            (FieldGrade::Unknown, 2),
+        ] {
             let (mut router, session) = router_with("Notepad.exe");
             router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
             router.voice_prefix = Some((session, "ni".to_owned()));
@@ -1257,6 +1263,42 @@ mod tests {
             panic!("Poll 应回 Update：{reply:?}");
         };
         assert_eq!(commit.as_deref(), Some("正常文本"));
+    }
+
+    #[test]
+    fn sync_mode_same_document_field_change_drops_late_voice_text() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+
+        // 同文档普通 A（代次 1）录音待上屏时，SyncMode 报来
+        // 密码 B / 未知 B / 普通新字段 C：三种都先作废迟到文本；
+        // 只有普通 C 之后交付守卫重新放行（新一段可以开），
+        // 私密 / 未知下守卫保持关闭。
+        for (grade, generation, editable, delivery_after) in [
+            (FieldGrade::Private, 2, false, false),
+            (FieldGrade::Unknown, 2, false, false),
+            (FieldGrade::Unknown, 1, false, false),
+            (FieldGrade::Ordinary, 2, true, true),
+        ] {
+            let (mut router, session) = router_with("Notepad.exe");
+            router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+            router.voice_prefix = Some((session, "ni".to_owned()));
+            let _ = router.handle(ClientMessage::SyncMode {
+                session,
+                editable,
+                grade,
+                generation,
+            });
+            assert!(
+                router.voice_pending.is_none(),
+                "{grade:?}/{generation} 迟到文本不该留着"
+            );
+            assert!(router.voice_prefix.is_none());
+            assert_eq!(
+                router.voice_delivery_allowed(session),
+                delivery_after,
+                "{grade:?}/{generation} 转移后交付守卫"
+            );
+        }
     }
 
     #[test]

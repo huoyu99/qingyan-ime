@@ -24,23 +24,49 @@ pub(super) const CONVERSION_RESTORE_GUARD: std::time::Duration =
     std::time::Duration::from_millis(1200);
 
 thread_local! {
-    /// 字段代次：(上下文裸指针, 等级, 代次)。身份或等级变就递增，
-    /// 服务端见代次变化作废录音，迟到文本不落进下一个字段。
-    static FIELD_GENERATION: std::cell::Cell<(isize, FieldGrade, u64)> =
-        const { std::cell::Cell::new((0, FieldGrade::Unknown, 0)) };
+    /// 字段代次：(上下文裸指针, 字段身份, 等级, 代次)。上下文、
+    /// 同上下文内的字段身份（探针按作用域跨度算）或等级任一变
+    /// 就递增，服务端见代次变化作废录音，迟到文本不落进下一个
+    /// 字段——普通框切到另一个普通框同样作废，不只切私密框。
+    static FIELD_GENERATION: std::cell::Cell<(isize, u64, FieldGrade, u64)> =
+        const { std::cell::Cell::new((0, 0, FieldGrade::Unknown, 0)) };
 }
 
-fn field_generation(context_raw: isize, grade: FieldGrade) -> u64 {
+fn field_generation(context_raw: isize, identity: u64, grade: FieldGrade) -> u64 {
     FIELD_GENERATION.with(|slot| {
-        let (raw, prev_grade, generation) = slot.get();
-        if raw == context_raw && prev_grade == grade {
+        let (raw, prev_identity, prev_grade, generation) = slot.get();
+        if raw == context_raw && prev_identity == identity && prev_grade == grade {
             generation.max(1)
         } else {
             let next = generation + 1;
-            slot.set((context_raw, grade, next));
+            slot.set((context_raw, identity, grade, next));
             next
         }
     })
+}
+
+/// 探针结论 -> 上报等级（纯判定，测试直接测它）。
+///
+/// 确知普通才报普通；不支持作用域属性只在调用方已确认前台、
+/// 上下文在、键盘未禁、非已知私密、探针时有选区这些受控条件
+/// 下按普通兼容（记事本一类，真密码框有禁键盘 compartment
+/// 在调用方先拦）；未知与没探针一律未知。探针过期非组句时
+/// 同样未知；组句中信最后一次结论——组句不结束字段就换不了，
+/// 但结论本身是未知 / 私密时组句也不放行，不再强制普通。
+fn grade_from_probe(
+    outcome: Option<crate::com::edit::ScopeProbe>,
+    fresh: bool,
+    composing: bool,
+) -> FieldGrade {
+    use crate::com::edit::ScopeProbe;
+    if !fresh && !composing {
+        return FieldGrade::Unknown;
+    }
+    match outcome {
+        Some(ScopeProbe::Private) => FieldGrade::Private,
+        Some(ScopeProbe::Ordinary | ScopeProbe::Unsupported) => FieldGrade::Ordinary,
+        Some(ScopeProbe::Unknown) | None => FieldGrade::Unknown,
+    }
 }
 
 impl TextService_Impl {
@@ -294,77 +320,60 @@ impl TextService_Impl {
     /// 这一刻光标在可编辑输入框里：本线程在前台、焦点文档有顶层上下文、
     /// 上下文没禁键盘（空上下文 / 密码框算禁）、不在私密框。桌面空白与
     /// 网页非输入区没有焦点文档或上下文为空，报假，Server 右键门控不开。
-    /// 组句中必然在输入框里，直接报真（焦点文档此刻可能量不到）。
+    /// 组句中也不例外：探针结论未知时报假，不强制普通。
     pub(super) fn editable_focus(&self) -> bool {
         self.field_grade().0 == FieldGrade::Ordinary
     }
 
-    /// 字段三级 + 代次：私密作用域/禁键盘=Private；上下文在、键盘未禁、
-    /// 探针未查出私密=Ordinary（作用域不支持如记事本，靠禁键盘
-    /// compartment 兜真密码框）；其余 Unknown 不放行。
+    /// 字段三级 + 代次：私密作用域 / 禁键盘 = Private；确知普通
+    /// （作用域列表非空且无私密类）或受控兼容（应用明确不支持
+    /// 作用域属性，且前台、上下文在、键盘未禁、非已知私密、
+    /// 探针时有选区）= Ordinary；其余（没选区、探针失败 / 过期、
+    /// 没上下文、不在前台）= Unknown 不放行。组句中不强制普通：
+    /// 按最后一次探针结论判，结论未知 / 没探过照样未知。
     pub(super) fn field_grade(&self) -> (FieldGrade, u64) {
         // 桌面（Explorer）与终端（PowerShell / Windows Terminal 等）也有
         // TSF 上下文、探针查不到作用域会 fail-open 报真，真机表现为
         // 桌面空白 / PowerShell 里右键长按与键盘触发都开录音浮窗。
         // 这些宿主右键是菜单 / 粘贴、没有可上屏的输入框，直接报假。
-        if host_excluded_from_voice() {
+        if host_excluded_from_voice() || !self.shared.foreground() {
             return (
                 FieldGrade::Unknown,
-                field_generation(0, FieldGrade::Unknown),
-            );
-        }
-        if self.shared.is_private() {
-            return (
-                FieldGrade::Private,
-                field_generation(0, FieldGrade::Private),
-            );
-        }
-        if !self.shared.foreground() {
-            return (
-                FieldGrade::Unknown,
-                field_generation(0, FieldGrade::Unknown),
-            );
-        }
-        if self.shared.composing() {
-            // 身份尽量用焦点上下文的裸指针，与非组句时同一套：组句中
-            // 触发语音后组句结束，Poll 报的代次不能因为身份从 0 换成
-            // 上下文指针就跳变，否则 Server 会把刚开始的录音误作废。
-            // 量不到上下文时退回 0（代次跳变只会 fail-closed 作废）。
-            let raw = self
-                .focus_document_context()
-                .map_or(0, |context| context.as_raw() as isize);
-            return (
-                FieldGrade::Ordinary,
-                field_generation(raw, FieldGrade::Ordinary),
+                field_generation(0, 0, FieldGrade::Unknown),
             );
         }
         let Some(context) = self.focus_document_context() else {
             return (
                 FieldGrade::Unknown,
-                field_generation(0, FieldGrade::Unknown),
+                field_generation(0, 0, FieldGrade::Unknown),
             );
         };
-        if crate::com::context::keyboard_disabled(&context) {
+        let raw = context.as_raw() as isize;
+        let snapshot = crate::com::edit::privacy_probe_snapshot(&context);
+        let identity = snapshot.map_or(0, |snapshot| snapshot.identity);
+        if self.shared.is_private() || crate::com::context::keyboard_disabled(&context) {
             return (
                 FieldGrade::Private,
-                field_generation(context.as_raw() as isize, FieldGrade::Private),
+                field_generation(raw, identity, FieldGrade::Private),
             );
         }
         // 私密判定不能信旧值：同一文档从普通框点进密码 / 无痕框，
         // 起组句时记的 is_private 还是假。现查输入作用域（异步探针），
-        // 只认 700 ms 内查过且没查出私密的上下文；探针没回来这一拍
-        // 先报假，下一拍（320 ms）探针到了再报真，门控晚一拍开、
-        // 不拿陈旧判定在私密框开录音。查不到作用域（记事本）算查过。
+        // 只认 700 ms 内查过的结论；探针没回来这一拍先报未知，
+        // 下一拍（320 ms）探针到了再报，门控晚一拍开、不拿陈旧
+        // 判定在私密框开录音。组句中字段换不了，信最后一次结论，
+        // 但仍续查刷新（组句结束那拍不拿过期结论放行）。
         // 探针必须提前续查：SyncMode 每 320 ms 一拍、探针新鲜期 700 ms，
         // 若只在过期后重查，节奏必然是「过期报假 → 探针回来报真 →
         // 两拍后再过期报假」，editable 每约 370 ms 真假交替，Server
         // 门控反复开关、右键按下正赶上假值就不触发（真机日志实证）。
-        // 查完超过一拍（>300 ms）就续查，本拍仍按现有结果报，探针
+        // 查完超过一拍（>300 ms）就续查，本拍仍按现有结论报，探针
         // 在过期前回来刷新时刻，上报不再抖动；探针真查出私密时
         // apply_privacy 会另发 Privacy，Server 立刻作废，不等下一拍。
-        let probe =
-            crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
-        let stale_soon = probe.is_none_or(|(_, age)| age > std::time::Duration::from_millis(300));
+        // 探针同时算字段身份（作用域跨度）：同上下文切到另一个
+        // 字段时身份递增，代次随之变化，旧字段录音即时作废。
+        let stale_soon =
+            snapshot.is_none_or(|snapshot| snapshot.age > std::time::Duration::from_millis(300));
         if stale_soon
             && let Err(error) = crate::com::edit::request_privacy_probe(
                 &context,
@@ -375,21 +384,14 @@ impl TextService_Impl {
         {
             log(&format!("requesting the privacy probe failed: {error}"));
         }
-        let raw = context.as_raw() as isize;
-        match probe {
-            Some((Some(true), _)) => (
-                FieldGrade::Private,
-                field_generation(raw, FieldGrade::Private),
-            ),
-            Some(_) => (
-                FieldGrade::Ordinary,
-                field_generation(raw, FieldGrade::Ordinary),
-            ),
-            None => (
-                FieldGrade::Unknown,
-                field_generation(raw, FieldGrade::Unknown),
-            ),
-        }
+        let fresh =
+            snapshot.is_some_and(|snapshot| snapshot.age <= std::time::Duration::from_millis(700));
+        let grade = grade_from_probe(
+            snapshot.map(|snapshot| snapshot.outcome),
+            fresh,
+            self.shared.composing(),
+        );
+        (grade, field_generation(raw, identity, grade))
     }
 
     /// 当前焦点文档的上下文：优先击键 sink 记下的内层上下文（量光标 /
@@ -664,6 +666,8 @@ mod tests {
     use windows::core::ComObject;
 
     use super::super::TextService;
+    use super::{FieldGrade, field_generation, grade_from_probe};
+    use crate::com::edit::ScopeProbe;
 
     /// 组句中被切走（点到命令行这类抢焦点的窗口）而 Server 又连不上：本地组句状态也得清掉。
     /// 不清的话 `would_eat` 一直当在组句、功能键全被吃掉，看着就是「输入法停了」。
@@ -678,5 +682,66 @@ mod tests {
             !service.shared.composing(),
             "失焦后不该还当作在组句，否则功能键一直被吃掉"
         );
+    }
+
+    #[test]
+    fn probe_outcomes_grade_known_ordinary_unsupported_unknown() {
+        // 确知普通与受控兼容（不支持作用域）才报普通；未知、
+        // 没探针、探针过期一律未知，不把查询失败当正常。
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Ordinary), true, false),
+            FieldGrade::Ordinary
+        );
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Unsupported), true, false),
+            FieldGrade::Ordinary
+        );
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Private), true, false),
+            FieldGrade::Private
+        );
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Unknown), true, false),
+            FieldGrade::Unknown
+        );
+        assert_eq!(grade_from_probe(None, true, false), FieldGrade::Unknown);
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Ordinary), false, false),
+            FieldGrade::Unknown,
+            "探针过期非组句时不放行"
+        );
+        // 组句中信最后一次结论，但不强制普通：结论未知 / 没探过
+        // 照样未知，私密照样私密。
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Ordinary), false, true),
+            FieldGrade::Ordinary
+        );
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Unknown), false, true),
+            FieldGrade::Unknown
+        );
+        assert_eq!(grade_from_probe(None, false, true), FieldGrade::Unknown);
+        assert_eq!(
+            grade_from_probe(Some(ScopeProbe::Private), false, true),
+            FieldGrade::Private
+        );
+    }
+
+    #[test]
+    fn same_context_field_identity_change_bumps_generation() {
+        // 同一 ITfContext 内普通 A -> 密码 B -> 未知 B -> 普通 C：
+        // 身份或等级任一变化代次都递增，旧字段迟到文本随之作废；
+        // 同字段同等级代次稳定，不误杀正在录的一段。
+        let context = 0x51ab_isize;
+        let a = field_generation(context, 1, FieldGrade::Ordinary);
+        assert_eq!(field_generation(context, 1, FieldGrade::Ordinary), a);
+        let password = field_generation(context, 2, FieldGrade::Private);
+        assert_ne!(password, a);
+        let unknown = field_generation(context, 2, FieldGrade::Unknown);
+        assert_ne!(unknown, password);
+        let c = field_generation(context, 3, FieldGrade::Ordinary);
+        assert_ne!(c, unknown);
+        assert_ne!(c, a, "回到普通等级也不能复用旧字段代次");
+        assert_eq!(field_generation(context, 3, FieldGrade::Ordinary), c);
     }
 }

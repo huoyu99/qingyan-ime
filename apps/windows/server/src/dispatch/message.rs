@@ -1,7 +1,7 @@
 //! 按消息类型分派：会话开关、按键、轮询、失焦上屏、选区 / 光标矩形 / 中英模式的通知。
 
 use qingjian_platform::protocol::{
-    CandidateHit, ClientMessage, Frame, KeyEvent, KeyOutcome, PROTOCOL_VERSION,
+    CandidateHit, ClientMessage, FieldGrade, Frame, KeyEvent, KeyOutcome, PROTOCOL_VERSION,
     SESSION_OPENED_SINCE, ServerMessage, SessionId,
 };
 
@@ -46,7 +46,7 @@ impl Router {
                         english: None,
                         vietnamese: None,
                         protocol,
-                        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+                        grade: FieldGrade::Unknown,
                         generation: 0,
                     },
                 );
@@ -69,22 +69,20 @@ impl Router {
                 generation,
             } => {
                 // 录音中只走 Poll：等级 / 代次随这一拍更新，代次变化
-                // （切到另一个字段）或转私密立即作废，同 SyncMode 逻辑；
+                // （同文档切到另一个字段，含普通切普通）或等级离开
+                // 普通（转私密 / 转未知）立即作废，同 SyncMode 逻辑；
                 // 必须在 handle_poll 取待上屏文本之前，迟到文本才不会
                 // 赶在作废前被这一拍交付出去。
                 let (prev_grade, prev_gen) = self
                     .sessions
                     .get(&session)
                     .map(|i| (i.grade, i.generation))
-                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
+                    .unwrap_or((FieldGrade::Unknown, 0));
                 if let Some(info) = self.sessions.get_mut(&session) {
                     info.grade = grade;
                     info.generation = generation;
                 }
-                if (prev_gen != 0 && generation != prev_gen)
-                    || (grade == qingjian_platform::protocol::FieldGrade::Private
-                        && prev_grade != grade)
-                {
+                if grade_transition_cancels(prev_grade, prev_gen, grade, generation) {
                     self.cancel_voice_focus_lost(session);
                 }
                 self.note_ime_activity();
@@ -162,22 +160,21 @@ impl Router {
                 grade,
                 generation,
             } => {
-                // 三级上报落会话：代次变化 = 字段已换，录音立即作废；
-                // 私密等级同样立即作废。未知只靠迟滞/新鲜期收门控，
-                // 单拍探针抖动不掐段（双触发共用）。
+                // 三级上报落会话：代次变化 = 字段已换（含同文档
+                // 普通切普通），录音立即作废；等级离开普通（转
+                // 私密 / 转未知）同样立即作废，未知不再只靠迟滞
+                // 慢慢收门控——探针已四分，未知是确知的无法确认，
+                // 不是抖动（双触发共用）。
                 let (prev_grade, prev_gen) = self
                     .sessions
                     .get(&session)
                     .map(|i| (i.grade, i.generation))
-                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
+                    .unwrap_or((FieldGrade::Unknown, 0));
                 if let Some(info) = self.sessions.get_mut(&session) {
                     info.grade = grade;
                     info.generation = generation;
                 }
-                if (prev_gen != 0 && generation != prev_gen)
-                    || (grade == qingjian_platform::protocol::FieldGrade::Private
-                        && prev_grade != grade)
-                {
+                if grade_transition_cancels(prev_grade, prev_gen, grade, generation) {
                     self.cancel_voice_focus_lost(session);
                 }
                 // 迟滞后的有效值：单次假值不作废录音、不关门控，
@@ -427,6 +424,22 @@ impl Router {
             voice_active: self.voice_active_for(session),
         }
     }
+}
+
+/// 字段等级 / 代次这一拍的变化要不要立刻作废语音：代次变化
+/// （字段身份已换，普通切普通也算）、转私密、或从普通转未知
+/// 都作废；未知 / 私密之间互转与回到普通不重复作废（该作废的
+/// 在离开普通那一拍已经作废，回到普通只是重新开门控）。
+/// Poll 与 SyncMode 共用，迟到探针与 Final 都绑这一条。
+fn grade_transition_cancels(
+    prev_grade: FieldGrade,
+    prev_generation: u64,
+    grade: FieldGrade,
+    generation: u64,
+) -> bool {
+    (prev_generation != 0 && generation != prev_generation)
+        || (grade == FieldGrade::Private && prev_grade != grade)
+        || (prev_grade == FieldGrade::Ordinary && grade == FieldGrade::Unknown)
 }
 
 /// 协议里的点击目标换成渲染器的目标：两边值一一对应，选中后走同一条 `handle_click`。
