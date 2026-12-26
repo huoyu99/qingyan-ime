@@ -364,6 +364,12 @@ fn capture_loop(
         thread::sleep(POLL_INTERVAL);
     };
     let _ = client.stop_stream();
+    // 显式按序释放设备对象，不等函数返回的隐式 drop：
+    // 系统麦克风指示跟 stream/client 生命周期走，松键后尽快松手。
+    drop(capture);
+    drop(client);
+    drop(device);
+    drop(enumerator);
     let (requested, last_sample, last_sample_count) = timing_snapshot(timing);
     tracing::info!(
         exit_reason,
