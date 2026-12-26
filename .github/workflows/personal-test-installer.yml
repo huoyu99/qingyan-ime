@@ -1,0 +1,123 @@
+# 个人自用测试安装包（非公开发布）：只在专用测试分支 push 时构建 Windows x64 安装包，
+# 产物只传到未发布的 draft Release（仅仓库维护者可见），不建正式版本标签、不发布、
+# 不更新官网、不合并 main。基线为本分支的父提交（main 5e3eb4c），本文件是唯一改动。
+name: personal-test-installer
+
+on:
+  push:
+    branches: [test/personal-installer-20261226]
+    paths: ['.github/workflows/personal-test-installer.yml']
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      QINGJIAN_UIACCESS: '0'
+      PYTHON: python
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify baseline parent is main 5e3eb4c
+        run: |
+          parent="$(git rev-parse HEAD^)"
+          echo "HEAD=$GITHUB_SHA parent=$parent"
+          test "$parent" = "5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+          targets: i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2-e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2 e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+
+      - name: Fetch product data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tools/release/data-fetch.sh --platform windows
+          ls -la data/generated
+
+      - name: Install Inno Setup 7.1.0 (pinned hash, same as release.yml)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe'
+          $expected = '0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f'
+          $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          $actual = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Inno Setup SHA-256 mismatch: $actual" }
+          Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait
+          & "${env:ProgramFiles}\Inno Setup 7\ISCC.exe" --version
+
+      - name: Build installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File apps\windows\installer\build.ps1
+
+      - name: Package notes and checksums
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem target\installer\*.exe | Select-Object -First 1
+          if (-not $exe) { throw 'installer exe not found' }
+          $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)" | Out-File -Encoding ascii target\installer\SHA256SUMS.txt
+          @"
+          Qingyan personal test installer (development build, unsigned, NOT a public release)
+          Source baseline: main 5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96 (parent of the workflow-only test-branch commit)
+          Build commit: $env:GITHUB_SHA
+          File: $($exe.Name)
+          SHA256: $hash
+          Size bytes: $($exe.Length)
+          Actions run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+
+          WARNINGS
+          - Shares AppId {A7E3C1F2-5B94-4D6A-9C0E-2F8B1D3A6E70}, install dir Program Files\Qingjian and TSF registration with upstream Qingjian: installing overwrites/replaces an existing Qingjian or Qingyan install. Do not install side-by-side with upstream Qingjian. Back up first.
+          - User data in %APPDATA%\Qingjian is kept by install/uninstall, but back it up before installing anyway.
+          - Unsigned: SmartScreen may warn; choose More info -> Run anyway only if the SHA256 above matches. Do not disable system protection.
+          - uiAccess is off (unsigned build): candidate window may be covered in taskbar search / Settings.
+          - Old input_log default migration is not finished and unknown-field voice privacy is not closed yet: do not use voice input in sensitive/confidential fields during this private test.
+          - Offline voice model is not bundled and first-download is not wired: reuse the existing SenseVoice model under %LOCALAPPDATA%\Qingjian\downloads\models\sensevoice (or the configured model_dir). No model = voice unavailable, typing still works.
+          - After install, log out/in (or restart apps) so the new TSF DLL loads everywhere.
+          - Uninstall: Windows Settings -> Apps -> Qingjian. User data %APPDATA%\Qingjian remains. Rollback: reinstall the previous installer/build; there is no automatic rollback.
+          "@ | Out-File -Encoding utf8 target\installer\INSTALL-NOTES.txt
+          Get-Content target\installer\SHA256SUMS.txt
+          Get-Content target\installer\INSTALL-NOTES.txt
+
+      - name: Upload to unpublished draft (maintainers only, never publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="qingyan-personal-test-5e3eb4c-20261226"
+          title="Qingyan personal test installer 5e3eb4c (draft, do not publish)"
+          notes="Personal-use development test build from main 5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96. Unsigned, not a public release, do not publish. See INSTALL-NOTES.txt. Actions run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" target/installer/*.exe target/installer/SHA256SUMS.txt target/installer/INSTALL-NOTES.txt --clobber
+          else
+            gh release create "$tag" target/installer/*.exe target/installer/SHA256SUMS.txt target/installer/INSTALL-NOTES.txt --draft --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          gh release view "$tag" --json isDraft,tagName,assets --jq '{isDraft,tagName,assets:[.assets[]|{name,size}]}'
