@@ -104,6 +104,30 @@ impl OfflineTranscriber {
         }
     }
 
+    /// worker 还活着吗：通道在、线程没结束。FFI 层崩溃 / 线程
+    /// panic 都会让它变假，`available` 与各入口据此重建，
+    /// 不等用户按了触发键才发现语音已死。
+    fn worker_alive(&self) -> bool {
+        self.commands.is_some()
+            && !self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+    }
+
+    /// worker 死了就重建（join 回收旧线程）：`start` / `preload`
+    /// 共用，一次崩溃不该让语音永久不可用、也不用重启 Server。
+    fn ensure_worker(&mut self) {
+        if self.worker_alive() {
+            return;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        tracing::warn!("离线语音 worker 已死，重建");
+        self.spawn_worker();
+    }
+
     /// 发一条命令，不阻塞：通道满返回命令本身等重试，
     /// 通道断（worker 死了）记死、等下次 start 重建。
     fn try_send(&mut self, command: Command) -> Option<Command> {
@@ -270,6 +294,9 @@ impl OfflineTranscriber {
     /// 提前加载模型（冷加载数秒）。壳在语音入口亮起、或用户刚下完模型时调，
     /// 真正按下说话就不必等。模型不在时静默跳过，触发时再报。
     pub fn preload(&mut self) {
+        // 预加载也是健康恢复点：worker 死了先重建再预加载，
+        // 免得设置页亮起语音入口时还对着死线程排队。
+        self.ensure_worker();
         self.queue_control(Command::Preload);
     }
 
@@ -289,22 +316,14 @@ impl OfflineTranscriber {
 
 impl Transcriber for OfflineTranscriber {
     fn available(&self) -> bool {
-        self.commands.is_some() && self.config.model_ready()
+        // 线程已结束（崩溃）时报不可用：门控不接管触发，
+        // 下次 start / preload 重建后恢复，不假装可用开一段哑录音。
+        self.worker_alive() && self.config.model_ready()
     }
 
     fn start(&mut self, sample_rate: u32) {
         // worker 死了就重建：一次 panic 不该让语音永久不可用。
-        let worker_dead = self.commands.is_none()
-            || self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.is_finished());
-        if worker_dead {
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
-            }
-            self.spawn_worker();
-        }
+        self.ensure_worker();
         let session = self.next_session;
         self.next_session = self.next_session.wrapping_add(1).max(1);
         self.current = Some(session);
@@ -372,6 +391,16 @@ impl Transcriber for OfflineTranscriber {
                 self.current = None;
             }
             return Some(event);
+        }
+        // worker 线程已结束但事件通道还没断开信号时，先收尾本段
+        // 报 Error，不让状态机等到收尾超时才发现识别已死。
+        if !self.worker_alive() && self.current.is_some() {
+            self.commands = None;
+            self.started = false;
+            return self
+                .current
+                .take()
+                .map(|_| TranscriptEvent::Error(OfflineVoiceError::Closed.describe()));
         }
         loop {
             match self.events.try_recv() {
@@ -586,6 +615,24 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Ok(Command::Preload)));
         assert!(transcriber.poll().is_none());
         assert!(receiver.try_recv().is_err(), "第三条 Preload 应被合并掉");
+    }
+
+    #[test]
+    fn dead_worker_reports_unavailable_and_preload_respawns() {
+        // 模拟 worker 崩溃：线程结束、通道还在。available 必须
+        // 报假（门控不接管），preload 必须重建出活线程。
+        let mut transcriber = OfflineTranscriber::new(missing_model_dir());
+        assert!(transcriber.worker_alive());
+        // 杀掉 worker：发 Shutdown 并等它退出，通道故意留着。
+        let _ = transcriber.try_send(Command::Shutdown);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while transcriber.worker_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!transcriber.worker_alive(), "worker 应已退出");
+        assert!(!transcriber.available());
+        transcriber.preload();
+        assert!(transcriber.worker_alive(), "preload 应重建 worker");
     }
 
     #[test]
