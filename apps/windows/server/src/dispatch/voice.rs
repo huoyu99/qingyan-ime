@@ -99,8 +99,11 @@ fn classify_field(
     let Some(info) = info else {
         return FieldClass::Unknown;
     };
-    if info.private {
+    if info.private || info.grade == qingjian_platform::protocol::FieldGrade::Private {
         return FieldClass::Private;
+    }
+    if info.grade != qingjian_platform::protocol::FieldGrade::Ordinary {
+        return FieldClass::Unknown;
     }
     if app_excluded_from_voice(info.app.as_deref()) {
         return FieldClass::Unknown;
@@ -973,6 +976,8 @@ mod tests {
                 editable: Some(Instant::now()),
                 editable_false_streak: 0,
                 protocol: 0,
+                grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+                generation: 1,
             },
         );
         router.mode_session = Some(session);

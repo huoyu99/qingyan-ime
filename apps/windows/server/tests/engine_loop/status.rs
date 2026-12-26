@@ -105,6 +105,8 @@ fn status_bar_and_mode_sync_show_vietnamese() {
     match router.handle(ClientMessage::SyncMode {
         session: SessionId(2),
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     }) {
         Some(ServerMessage::ModeSync {
             english: Some(false),
@@ -278,6 +280,8 @@ fn synced_mode(router: &mut Router, session: SessionId) -> Option<bool> {
     match router.handle(ClientMessage::SyncMode {
         session,
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     }) {
         Some(ServerMessage::ModeSync { english, .. }) => english,
         other => panic!("SyncMode 应回 ModeSync，实际 {other:?}"),

@@ -263,6 +263,8 @@ fn manual_shortcut_is_configurable_and_private_and_english_input_stay_local() {
     match router.handle(ClientMessage::SyncMode {
         session: SESSION,
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     }) {
         Some(ServerMessage::ModeSync { input, .. }) => {
             assert_eq!(input.predict, Some(config.shortcut.predict));

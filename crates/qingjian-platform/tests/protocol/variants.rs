@@ -135,6 +135,8 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::SyncMode {
             session,
             editable: true,
+            grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+            generation: 1,
         },
         ClientMessage::ImeSwitched { session },
         ClientMessage::Indicator {
@@ -318,6 +320,8 @@ fn an_old_dll_sync_mode_without_editable_still_parses() {
         Some(ClientMessage::SyncMode {
             session: SessionId(9),
             editable: false,
+            grade: qingjian_platform::protocol::FieldGrade::Unknown,
+            generation: 0
         })
     );
 }

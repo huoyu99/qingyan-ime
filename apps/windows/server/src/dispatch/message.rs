@@ -46,6 +46,8 @@ impl Router {
                         english: None,
                         vietnamese: None,
                         protocol,
+                        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+                        generation: 0,
                     },
                 );
                 // 按键行为设置回一次，让 DLL 不必自己读配置文件。**只回给会读这条回包的 DLL**：
@@ -131,7 +133,30 @@ impl Router {
                 self.handle_mode_changed(session, english, vietnamese);
                 None
             }
-            ClientMessage::SyncMode { session, editable } => {
+            ClientMessage::SyncMode {
+                session,
+                editable,
+                grade,
+                generation,
+            } => {
+                // 三级上报落会话：代次变化 = 字段已换，录音立即作废；
+                // 私密等级同样立即作废。未知只靠迟滞/新鲜期收门控，
+                // 单拍探针抖动不掐段（双触发共用）。
+                let (prev_grade, prev_gen) = self
+                    .sessions
+                    .get(&session)
+                    .map(|i| (i.grade, i.generation))
+                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
+                if let Some(info) = self.sessions.get_mut(&session) {
+                    info.grade = grade;
+                    info.generation = generation;
+                }
+                if (prev_gen != 0 && generation != prev_gen)
+                    || (grade == qingjian_platform::protocol::FieldGrade::Private
+                        && prev_grade != grade)
+                {
+                    self.cancel_voice_focus_lost(session);
+                }
                 // 迟滞后的有效值：单次假值不作废录音、不关门控，
                 // 连续两次假才算真离开输入框（见 note_editable）。
                 let editable = self.note_editable(session, editable);

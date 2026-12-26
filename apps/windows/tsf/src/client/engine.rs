@@ -207,10 +207,17 @@ impl<S: Read + Write> EngineClient<S> {
     }
 
     /// 问 Server 有没有待处理的目标模式，顺路取回最新的按键行为设置（每一拍都带）。
-    pub fn sync_mode(&mut self, editable: bool) -> Result<ModeSyncReply, ClientError> {
+    pub fn sync_mode(
+        &mut self,
+        editable: bool,
+        grade: qingjian_platform::protocol::FieldGrade,
+        generation: u64,
+    ) -> Result<ModeSyncReply, ClientError> {
         match self.call(&ClientMessage::SyncMode {
             session: self.session,
             editable,
+            grade,
+            generation,
         })? {
             ServerMessage::ModeSync {
                 english,

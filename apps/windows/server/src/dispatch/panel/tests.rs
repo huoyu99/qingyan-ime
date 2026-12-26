@@ -139,6 +139,8 @@ fn menu_opens_without_composition_and_mouse_commits() {
     router.handle(ClientMessage::SyncMode {
         session: SessionId(1),
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     });
     router.handle(ClientMessage::Indicator {
         session: SessionId(1),
@@ -177,6 +179,8 @@ fn close_button_and_escape_without_composition_end_the_frame() {
     router.handle(ClientMessage::SyncMode {
         session: SessionId(1),
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     });
     router.handle(ClientMessage::Indicator {
         session: SessionId(1),
