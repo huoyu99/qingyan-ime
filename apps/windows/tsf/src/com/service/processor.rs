@@ -68,6 +68,10 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             Ok(advice) => *self.focus_sink.borrow_mut() = Some(advice),
             Err(error) => log(&format!("监听线程焦点失败: {error}")),
         }
+        match focus::advise_field_events(&thread_mgr) {
+            Ok(advice) => *self.field_sink.borrow_mut() = Some(advice),
+            Err(error) => log(&format!("监听字段身份变化失败: {error}")),
+        }
         // 激活时线程已有焦点的话，不会再来一次「得到焦点」。
         let focused = unsafe { thread_mgr.IsThreadFocus() }.is_ok_and(|focus| focus.as_bool());
         self.shared
@@ -113,6 +117,12 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         if let Some((source, cookie)) = self.focus_sink.borrow_mut().take() {
             focus::unadvise(&source, cookie);
         }
+        if let Some((source, cookie)) = self.field_sink.borrow_mut().take() {
+            focus::unadvise(&source, cookie);
+        }
+        // 停用即字段失效：在途探针与旧代次不许带到下次激活。
+        crate::com::field::invalidate();
+        crate::com::edit::clear_privacy_probe();
         self.remove_lang_bar_item();
         self.poll_timer.borrow_mut().take();
         // 切走输入法时敲了一半的拼音原样落定，再关会话。

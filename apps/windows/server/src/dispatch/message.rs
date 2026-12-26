@@ -69,24 +69,10 @@ impl Router {
                 generation,
             } => {
                 // 录音中只走 Poll：等级 / 代次随这一拍更新，代次变化
-                // （切到另一个字段）或转私密立即作废，同 SyncMode 逻辑；
-                // 必须在 handle_poll 取待上屏文本之前，迟到文本才不会
-                // 赶在作废前被这一拍交付出去。
-                let (prev_grade, prev_gen) = self
-                    .sessions
-                    .get(&session)
-                    .map(|i| (i.grade, i.generation))
-                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
-                if let Some(info) = self.sessions.get_mut(&session) {
-                    info.grade = grade;
-                    info.generation = generation;
-                }
-                if (prev_gen != 0 && generation != prev_gen)
-                    || (grade == qingjian_platform::protocol::FieldGrade::Private
-                        && prev_grade != grade)
-                {
-                    self.cancel_voice_focus_lost(session);
-                }
+                // （切到另一个字段）或非确知普通（私密 / 未知）立即
+                // 作废，同 SyncMode 逻辑；必须在 handle_poll 取待上屏
+                // 文本之前，迟到文本才不会赶在作废前被这一拍交付出去。
+                self.note_field_report(session, grade, generation);
                 self.note_ime_activity();
                 Some(self.handle_poll(session))
             }
@@ -163,23 +149,9 @@ impl Router {
                 generation,
             } => {
                 // 三级上报落会话：代次变化 = 字段已换，录音立即作废；
-                // 私密等级同样立即作废。未知只靠迟滞/新鲜期收门控，
-                // 单拍探针抖动不掐段（双触发共用）。
-                let (prev_grade, prev_gen) = self
-                    .sessions
-                    .get(&session)
-                    .map(|i| (i.grade, i.generation))
-                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
-                if let Some(info) = self.sessions.get_mut(&session) {
-                    info.grade = grade;
-                    info.generation = generation;
-                }
-                if (prev_gen != 0 && generation != prev_gen)
-                    || (grade == qingjian_platform::protocol::FieldGrade::Private
-                        && prev_grade != grade)
-                {
-                    self.cancel_voice_focus_lost(session);
-                }
+                // 非确知普通（私密 / 未知）同样立即作废，不靠迟滞拖延
+                // （双触发共用，见 note_field_report）。
+                self.note_field_report(session, grade, generation);
                 // 迟滞后的有效值：单次假值不作废录音、不关门控，
                 // 连续两次假才算真离开输入框（见 note_editable）。
                 let editable = self.note_editable(session, editable);

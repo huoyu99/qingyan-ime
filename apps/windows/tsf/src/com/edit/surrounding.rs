@@ -91,14 +91,32 @@ const SECRET_SCOPES: [InputScope; 5] = [
 
 /// 只读会话里现查这个上下文私密不私密（语音触发前 / 录音中 / 门控上报前刷新，
 /// 不信起组句时记下的旧值：同一文档里从普通框点进密码 / 无痕框，旧值还是假）。
-/// `None` 是查不到（没选区 / 应用不支持输入范围属性，如记事本）：调用方按
-/// 「没查出私密」处理，但要记下这次查过，别拿陈旧的私密判定放行。
-pub(crate) fn context_private(context: &ITfContext, ec: u32) -> Option<bool> {
-    let range = selection_start(context, ec)?;
+/// 返回 `(私密判定, 作用域指纹)`：判定 `None` 是查不到（没选区 / 应用
+/// 不支持输入范围属性，如记事本），调用方必须按未知处理、不放行，
+/// 绝不能当「没查出私密 = 普通」。指纹是作用域列表的哈希（查不到为 0），
+/// 进字段身份：同一 `ITfContext` 被不同字段复用时，作用域变了身份就变。
+pub(crate) fn context_private(context: &ITfContext, ec: u32) -> (Option<bool>, u64) {
+    let Some(range) = selection_start(context, ec) else {
+        return (None, 0);
+    };
     match input_scopes(context, ec, &range) {
-        Ok(scopes) => Some(scopes.iter().any(|scope| SECRET_SCOPES.contains(scope))),
-        Err(_) => None,
+        Ok(scopes) => (
+            Some(scopes.iter().any(|scope| SECRET_SCOPES.contains(scope))),
+            scope_fingerprint(&scopes),
+        ),
+        Err(_) => (None, 0),
     }
+}
+
+/// 输入作用域列表指纹：顺序敏感的 FNV-1a，空列表也给非零值
+/// （「查过、作用域为空」与「查不到」在身份上要分开）。
+fn scope_fingerprint(scopes: &[InputScope]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for scope in scopes {
+        hash ^= u64::from(scope.0 as u32);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
 }
 
 /// 输入框声明了私密类输入范围（`GUID_PROP_INPUTSCOPE` 里含 [`SECRET_SCOPES`] 之一）。拿不到属性按不私密。

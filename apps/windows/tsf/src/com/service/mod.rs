@@ -81,6 +81,9 @@ pub struct TextService {
     /// 线程焦点通知（source + cookie），见 [`super::focus`]；停用时撤掉。
     focus_sink: RefCell<Option<(ITfSource, u32)>>,
 
+    /// 字段身份失效通知（source + cookie），见 [`super::focus`]；停用时撤掉。
+    field_sink: RefCell<Option<(ITfSource, u32)>>,
+
     /// 单击中英切换键切中英的判定。
     key_tap: KeyTap,
 
@@ -270,6 +273,7 @@ impl TextService {
             mode_button: RefCell::new(None),
             mode_sinks: RefCell::new(Vec::new()),
             focus_sink: RefCell::new(None),
+            field_sink: RefCell::new(None),
             key_tap: KeyTap::default(),
             profile_cookie: Cell::new(None),
             translate_combo: Cell::new(None),
