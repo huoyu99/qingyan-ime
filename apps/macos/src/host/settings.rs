@@ -321,6 +321,9 @@ impl Host {
                 let defaults = ShortcutConfig::default();
                 self.settings
                     .set_value("general", "page_keys", PAGE_KEY_OPTIONS[0]);
+                // 与配置缺省一致：额外翻页键 [] 开着（主翻页缺省 - =）。
+                self.settings
+                    .set_array("shortcut", "extra_page_keys", &["[]".to_owned()]);
                 self.settings.set_value(
                     "shortcut",
                     "expression",

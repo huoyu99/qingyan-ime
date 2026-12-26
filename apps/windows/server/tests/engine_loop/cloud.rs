@@ -77,7 +77,11 @@ fn prediction(sequence: u64) -> Prediction {
 }
 
 fn poll(router: &mut Router) -> qingjian_platform::protocol::Frame {
-    match router.handle(ClientMessage::Poll { session: SESSION }) {
+    match router.handle(ClientMessage::Poll {
+        session: SESSION,
+        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+        generation: 0,
+    }) {
         Some(ServerMessage::Update { frame, .. }) => frame,
         other => panic!("expected Update, got {other:?}"),
     }
@@ -263,6 +267,8 @@ fn manual_shortcut_is_configurable_and_private_and_english_input_stay_local() {
     match router.handle(ClientMessage::SyncMode {
         session: SESSION,
         editable: true,
+        grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+        generation: 1,
     }) {
         Some(ServerMessage::ModeSync { input, .. }) => {
             assert_eq!(input.predict, Some(config.shortcut.predict));

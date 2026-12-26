@@ -75,7 +75,7 @@ pub use log_level::LogLevel;
 pub use model::{LocalModel, LocalModelConfig, ModelFilesStamp, ZhiyiTier, model_dir_stamp};
 pub use modifiers::Modifiers;
 pub use numpad_digit::NumpadDigit;
-pub use page_keys::PageKeys;
+pub use page_keys::{DEFAULT_EXTRA_PAGE_KEYS, PageKeys};
 pub use phrases::{export_phrases, import_phrases};
 pub use preedit_mode::PreeditMode;
 pub use quick_select::QuickSelectKeys;
@@ -270,9 +270,9 @@ pub const TEMPLATE: &str = concat!(
 learning_language = "off"
 # 每页候选数（1–10，缺省 9）：调到 10 时第 10 个用数字键 0 选
 page_size = 5
-# 翻页键对：前一个上一页、后一个下一页。可选 "[]"、",." 或 "-="
-# 选 ",." 时组句中逗号句号用于翻页而不是上屏加标点；选 "-=" 时中文组句中的 - 用于翻页，不再进入英文直输段
-page_keys = "[]"
+# 翻页键对：前一个上一页、后一个下一页。可选 "-="（缺省）、"[]" 或 ",."
+# 选 ",." 时组句中逗号句号用于翻页而不是上屏加标点；选 "-=" 时组句中能翻页的 - 用于翻页，翻不动时落回原字符；没在组句时 - = 照常输入
+page_keys = "-="
 # 候选窗口外观：system 跟随系统 / light 浅色 / dark 深色
 appearance = "system"
 # 候选窗口主题（主题 id）：qingjian 青简绿 / system-blue 系统蓝 / wechat 微信绿 / sujian 素笺 / sakura 樱花 / dafeiyu 大肥鱼 / miku 初音未来 / bocchi 波奇酱。只对青简渲染器生效
@@ -398,8 +398,8 @@ code = ""
 # 日志级别：info 缺省 / debug 详细（会记录敲的拼音与上屏的文字，配合作者排查问题时再开）。日志在 ~/Library/Logs/Qingjian/
 log_level = "info"
 # 输入日志：每次上屏记一行到数据目录的 input-log.jsonl（敲的键、看到的候选、选了什么），只写在这台电脑上，不上传；
-# 用来离线评测排序和训练个人模型。false 不记；「高级」页可以清空
-input_log = true
+# 用来离线评测排序和训练个人模型。缺省 false 不记，显式改 true 才记；「高级」页可以清空
+input_log = false
 # 学习输入习惯：按你的选择调整候选顺序、记新词与敲错纠正。false 不再学，已学的仍参与排序；学习数据在数据目录，删掉文件即清空
 learning = true
 # 把系统设置「键盘 → 文本替换」里的条目当自定义短语：输入码（小写字母）敲全后出现，排在同权重的自定义短语之后；只有 macOS 用
@@ -434,8 +434,8 @@ single_chars = "ctrl+d"
 next_word = "ctrl+v"
 # macOS、Windows：组句中按 Ctrl + 字母（macOS 为 ⌃ + 字母）把光标跳到对应首字母的音节前，连按循环；已配的快捷键优先，未匹配到音节时交还应用
 syllable_jump = true
-# Windows：主翻页键之外同时启用的键对，可多选，如 ["[]", ",.", "-="]
-extra_page_keys = []
+# 主翻页键之外同时启用的键对，可多选，如 ["[]", ",.", "-="]。缺省开着 "[]"，方括号也能翻页；写 [] 关掉额外翻页键
+extra_page_keys = ["[]"]
 # 前缀模式键，只能是 v / u / i 之一且互不相同（这三个字母不是任何拼音音节的开头）
 # 表达式模式：v1+2 出 3，v123 出中文数字
 expression = "v"

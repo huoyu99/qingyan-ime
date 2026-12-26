@@ -145,7 +145,11 @@ fn poll_once(context: &PollContext) {
     let Some(client) = guard.as_mut() else {
         return;
     };
-    match client.poll() {
+    // 录音中只走 Poll 不发 SyncMode：字段等级 / 代次随这一拍送达，
+    // 切到另一个普通字段（代次变化）或私密框时 Server 立即作废，
+    // 迟到文本不落进新字段。
+    let (grade, generation) = super::service::field_grade();
+    match client.poll(grade, generation) {
         Ok((frame, Some(commit), voice_active)) => {
             // commit 到达前本地还在语音中：这份文本按语音文本复核
             // （私密 / 焦点对不上就丢）；候选点击文本不按私密丢，
@@ -315,7 +319,12 @@ fn sync_mode(context: &PollContext) {
         super::service::on_reconnect_tick();
         return;
     };
-    let reply = match client.sync_mode(super::service::editable_focus()) {
+    let (grade, generation) = super::service::field_grade();
+    let reply = match client.sync_mode(
+        grade == qingjian_platform::protocol::FieldGrade::Ordinary,
+        grade,
+        generation,
+    ) {
         Ok(reply) => reply,
         Err(error) => {
             log(&format!("同步中英模式失败，断开，下一键重连: {error}"));

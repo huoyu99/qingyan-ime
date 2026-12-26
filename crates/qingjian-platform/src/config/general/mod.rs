@@ -24,15 +24,20 @@ pub fn slot_label(position: usize) -> String {
 pub const DEFAULT_PAGE_SIZE: usize = 5;
 
 /// 翻页键对的可选值，第一项是缺省：第一个键向前、第二个向后。
-/// 缺省不用 `,` `.`：组句中敲逗号句号应该把首选上屏再补一个全角标点（`nihao,zaima` 一气打完），
-/// 拿它们翻页就得先按空格再敲标点。选 `-` `=` 时组句中的 `-` 是翻页，不再进英文直输段（#43）。
-pub const PAGE_KEY_OPTIONS: [&str; 3] = ["[]", ",.", "-="];
+/// 缺省 `-` `=`（与搜狗 / 微软拼音一致）：组句中翻不动时落回原字符
+/// （英文 `well-known` 的连字符、算式里的 `=` 不受影响），没在组句时
+/// 本来就正常输入。`[ ]` 作为额外翻页键缺省同时启用（见
+/// [`super::DEFAULT_EXTRA_PAGE_KEYS`]），老用户习惯不断。
+/// 不用 `,` `.` 作缺省：组句中敲逗号句号应该把首选上屏再补一个全角标点
+/// （`nihao,zaima` 一气打完），拿它们翻页就得先按空格再敲标点。
+/// 选 `-` `=` 时组句中能翻页的 `-` 不再进英文直输段（#43）。
+pub const PAGE_KEY_OPTIONS: [&str; 3] = ["-=", "[]", ",."];
 
 /// 内置主题的 id。`system` / `light` / `dark` 是外观的写法，不能当主题 id（旧配置里 `theme` 写的是它们）。
 pub const DEFAULT_THEME: &str = "system-blue";
 
 /// 缺省翻页键对，与 [`PAGE_KEY_OPTIONS`] 第一项一致。
-pub const DEFAULT_PAGE_KEYS: (char, char) = ('[', ']');
+pub const DEFAULT_PAGE_KEYS: (char, char) = ('-', '=');
 
 /// 键位提示窗口缺省的不透明度（百分比）。
 pub const DEFAULT_KEY_HINT_OPACITY: u8 = 85;
@@ -285,7 +290,7 @@ pub struct GeneralConfig {
     pub log_level: LogLevel,
 
     /// 输入日志：每次上屏记一行到数据目录的 `input-log.jsonl`（敲的键、看到的候选、选了什么），只写本机，
-    /// 给离线回归评测与个人模型用。缺省开；关掉就不记，「高级」页可清空。
+    /// 给离线回归评测与个人模型用。缺省关（隐私：记录敲键与上屏内容须用户显式开启）；显式写 true 才记，「高级」页可清空。
     pub input_log: bool,
 
     /// 学习输入习惯：按选择调整候选顺序、记新词与敲错纠正。关掉后不再记，已学的仍参与排序。
@@ -376,7 +381,7 @@ impl Default for GeneralConfig {
             last_traditional: String::new(),
             ui_language: String::new(),
             log_level: LogLevel::default(),
-            input_log: true,
+            input_log: false,
             learning: true,
             system_text_replacements: true,
             menubar_indicator: true,

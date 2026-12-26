@@ -2,13 +2,26 @@
 //!
 //! 先试自动转换（autoconvert）直接拿 16 kHz 单声道 f32，系统音频引擎做重采样与
 //! 声道混合；个别驱动拒绝自动转换时退回设备 mix format 自己混声道 + 重采样
-//! （[`super::recorder`] 的纯函数）。轮询模式读缓冲，`stop` 置标志，线程把尾巴
-//! 读完交回再发 `Stopped`。COM 在录音线程里初始化，WASAPI 对象不出线程。
+//! （[`super::recorder`] 的纯函数）。轮询模式读缓冲，`stop` 置标志；
+//! 初始化各阶段、启流前、每轮读取前都查标志，取消后不开设备流、
+//! 不读新采样，只排空停流前已缓存的尾巴，再发 `Stopped`。
+//! COM 在录音线程里初始化，WASAPI 对象不出线程。
+//!
+//! 注意：Router 的 join 等待上限（500 ms）只是不阻塞 Router，
+//! 超时 detach 不保证旧采集线程 / 设备流已经停止；WASAPI 的
+//! init / read / stop 调用本身可能耗时，采集延迟没有代码层
+//! 可证的上限。真实设备释放与系统麦克风图标时序靠停机日志
+//! 和集中真机测，不凭图标推断根因。
+//!
+//! 停机时序日志（量化松键后麦克风残留多久）：`stop` 请求、最后采样
+//! 交回、`stop_stream` 返回、录音线程退出（设备对象已释放）、join
+//! 结果，各记相对毫秒。只记时间与状态（采样个数、退出原因），
+//! 不记任何音频内容。
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,10 +44,109 @@ const MAX_QUEUE_BYTES: usize = 1 << 20;
 /// 不阻塞 Router（设备卡死时 WASAPI 调用可能久不返回）。
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// 一段录音的停机时序：Router 线程记 `stop` 请求时刻，录音线程
+/// 记最后采样交回时刻，两边共享一份。只存时刻与采样个数，
+/// 不存音频内容。
+#[derive(Default)]
+struct StopTiming {
+    /// `stop` 首次被调用的时刻（重复 `stop` 不覆盖）。
+    requested: Option<Instant>,
+
+    /// 最后一块采样成功交回状态机的时刻与个数。
+    last_sample: Option<Instant>,
+    last_sample_count: usize,
+}
+
+type SharedStopTiming = Arc<Mutex<StopTiming>>;
+
+fn with_timing<R>(timing: &SharedStopTiming, step: impl FnOnce(&mut StopTiming) -> R) -> R {
+    // 锁中毒也照常取（同 mouse_hook）：临界区只有时刻赋值，不 panic。
+    let mut guard = timing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    step(&mut guard)
+}
+
+/// `since` 距今毫秒；没记过为 `None`（日志字段照实报缺失，不编 0）。
+fn elapsed_ms(since: Option<Instant>) -> Option<u64> {
+    since.map(|at| at.elapsed().as_millis() as u64)
+}
+
+/// 记下 `stop` 请求时刻（首次为准），返回这一刻的时序快照供日志。
+fn note_stop_requested(timing: &SharedStopTiming) -> (Option<Instant>, Option<Instant>, usize) {
+    with_timing(timing, |timing| {
+        let requested = *timing.requested.get_or_insert_with(Instant::now);
+        (
+            Some(requested),
+            timing.last_sample,
+            timing.last_sample_count,
+        )
+    })
+}
+
+fn note_sample_sent(timing: &SharedStopTiming, count: usize) {
+    with_timing(timing, |timing| {
+        timing.last_sample = Some(Instant::now());
+        timing.last_sample_count = count;
+    });
+}
+
+fn timing_snapshot(timing: &SharedStopTiming) -> (Option<Instant>, Option<Instant>, usize) {
+    with_timing(timing, |timing| {
+        (
+            timing.requested,
+            timing.last_sample,
+            timing.last_sample_count,
+        )
+    })
+}
+
+/// 取消标志是否已置位。初始化、启流、每轮读取之前都查：
+/// `stop` 置位后不许再开设备流、也不许再读新采样。注意这
+/// 只保证「查到之后不再动作」；WASAPI 调用本身（init / read /
+/// stop）可能耗时，Router 的 join 等待上限不等于采集已停。
+fn is_cancelled(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Relaxed)
+}
+
+/// 初始化阶段的取消检查点：已取消就记日志并返回 `true`，
+/// 调用方直接收尾，设备流从未开启。
+fn cancelled_before_start(stop: &AtomicBool, stage: &'static str) -> bool {
+    if is_cancelled(stop) {
+        tracing::info!(stage, "录音在启流前已取消，不开设备流");
+        true
+    } else {
+        false
+    }
+}
+
+/// 取消门控：未取消才执行 `action`（启流 / 读取），已取消
+/// 返回 `None` 且绝不调用。快速松键、初始化慢时松键都走这道门。
+fn run_unless_cancelled<T>(stop: &AtomicBool, action: impl FnOnce() -> T) -> Option<T> {
+    if is_cancelled(stop) {
+        None
+    } else {
+        Some(action())
+    }
+}
+
+/// 记录 `stop_stream` 结果：失败必须留痕（此前返回值被忽略，
+/// 设备到底停没停无从判断）。返回是否成功。
+fn note_stop_stream<E: std::fmt::Display>(result: Result<(), E>, stage: &'static str) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(stage, %error, "stop_stream 失败，设备可能未停");
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WasapiRecorder {
     stop: Option<Arc<AtomicBool>>,
     thread: Option<thread::JoinHandle<()>>,
+    timing: Option<SharedStopTiming>,
 }
 
 impl Recorder for WasapiRecorder {
@@ -42,10 +154,25 @@ impl Recorder for WasapiRecorder {
         self.stop();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let timing: SharedStopTiming = Arc::default();
+        let thread_timing = Arc::clone(&timing);
         let thread = thread::Builder::new()
             .name("qingjian-voice-record".to_owned())
             .spawn(move || {
-                if let Err(error) = capture_loop(&events, &thread_stop) {
+                let result = capture_loop(&events, &thread_stop, &thread_timing);
+                // capture_loop 返回即 WASAPI 对象（client / capture）
+                // 已在本线程释放：这一记是设备真正松手的时刻。
+                let (requested, last_sample, last_sample_count) = timing_snapshot(&thread_timing);
+                if requested.is_some() || last_sample.is_some() {
+                    tracing::info!(
+                        stop_request_to_release_ms = ?elapsed_ms(requested),
+                        last_sample_age_ms = ?elapsed_ms(last_sample),
+                        last_sample_count,
+                        capture_ok = result.is_ok(),
+                        "录音线程退出，设备已释放"
+                    );
+                }
+                if let Err(error) = result {
                     send_reliable(&events, RecordEvent::Error(error));
                 }
                 send_reliable(&events, RecordEvent::Stopped);
@@ -53,17 +180,35 @@ impl Recorder for WasapiRecorder {
             .map_err(|error| format!("开不了录音线程：{error}"))?;
         self.stop = Some(stop);
         self.thread = Some(thread);
+        self.timing = Some(timing);
         Ok(())
     }
 
     fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
+        let timing = self.timing.take();
+        let stop = self.stop.take();
+        let thread = self.thread.take();
+        if timing.is_none() && stop.is_none() && thread.is_none() {
+            return; // 没在录：空转不记日志（收尾路径会重复调 stop）
+        }
+        // 先记请求时刻再置标志：残留时长从这一刻起算。
+        let (requested, last_sample, last_sample_count) = match &timing {
+            Some(timing) => note_stop_requested(timing),
+            None => (Some(Instant::now()), None, 0),
+        };
+        tracing::info!(
+            last_sample_age_ms = ?elapsed_ms(last_sample),
+            last_sample_count,
+            "录音停止请求"
+        );
+        if let Some(stop) = stop {
             stop.store(true, Ordering::Relaxed);
         }
         // 限时 join：等不到就 detach 到后台 joiner 线程，
         // Router 不被卡死的设备拖住；旧线程已收到停机标志，
         // 共享模式下与新一段短暂并存无碍。
-        if let Some(thread) = self.thread.take() {
+        if let Some(thread) = thread {
+            let join_started = Instant::now();
             let (done_sender, done) = std::sync::mpsc::channel();
             let spawned = thread::Builder::new()
                 .name("qingjian-voice-record-join".to_owned())
@@ -73,12 +218,26 @@ impl Recorder for WasapiRecorder {
                 });
             match spawned {
                 Ok(_) => {
-                    if done.recv_timeout(STOP_JOIN_TIMEOUT).is_err() {
-                        tracing::warn!("录音线程停机超时，后台继续等它退出");
+                    if done.recv_timeout(STOP_JOIN_TIMEOUT).is_ok() {
+                        tracing::info!(
+                            join_wait_ms = join_started.elapsed().as_millis() as u64,
+                            stop_request_to_join_ms = ?elapsed_ms(requested),
+                            "录音线程已 join"
+                        );
+                    } else {
+                        tracing::warn!(
+                            join_wait_ms = join_started.elapsed().as_millis() as u64,
+                            stop_request_to_join_ms = ?elapsed_ms(requested),
+                            "录音线程停机超时，后台继续等它退出"
+                        );
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "开不了录音 join 线程，录音线程 detach");
+                    tracing::warn!(
+                        %error,
+                        stop_request_to_join_ms = ?elapsed_ms(requested),
+                        "开不了录音 join 线程，录音线程 detach"
+                    );
                 }
             }
         }
@@ -106,7 +265,15 @@ fn send_reliable(events: &SyncSender<RecordEvent>, mut event: RecordEvent) {
     }
 }
 
-fn capture_loop(events: &SyncSender<RecordEvent>, stop: &AtomicBool) -> Result<(), String> {
+fn capture_loop(
+    events: &SyncSender<RecordEvent>,
+    stop: &AtomicBool,
+    timing: &SharedStopTiming,
+) -> Result<(), String> {
+    // 线程排队期间就已松键/取消：连设备都不枚举。
+    if cancelled_before_start(stop, "before_enumerate") {
+        return Ok(());
+    }
     // COM 初始化失败（已是别的 apartment 等）也继续试：枚举设备会把真错误报出来。
     let _ = wasapi::initialize_mta();
     let enumerator = DeviceEnumerator::new().map_err(|error| format!("找不到音频设备：{error}"))?;
@@ -119,6 +286,10 @@ fn capture_loop(events: &SyncSender<RecordEvent>, stop: &AtomicBool) -> Result<(
     let (default_period, _) = client
         .get_device_period()
         .map_err(|error| format!("读不到麦克风周期：{error}"))?;
+    // 初始化耗时期间松键：不再往下 initialize / 启流。
+    if cancelled_before_start(stop, "before_initialize") {
+        return Ok(());
+    }
 
     // 先试自动转换拿 16 kHz 单声道 f32；拒绝就退回 mix format 自己转。
     let desired = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 1, None);
@@ -163,24 +334,73 @@ fn capture_loop(events: &SyncSender<RecordEvent>, stop: &AtomicBool) -> Result<(
     }
     tracing::debug!(rate, channels, bits, ?sample_type, "语音录音格式");
 
+    if cancelled_before_start(stop, "before_capture_client") {
+        return Ok(());
+    }
     let capture = client
         .get_audiocaptureclient()
         .map_err(|error| format!("打不开录音通道：{error}"))?;
-    client
-        .start_stream()
-        .map_err(|error| format!("麦克风启动失败：{error}"))?;
+    // 启流前最后一道门：初始化再慢，取消后也绝不开设备流。
+    match run_unless_cancelled(stop, || client.start_stream()) {
+        None => {
+            tracing::info!("录音在启流前已取消，不开设备流");
+            return Ok(());
+        }
+        Some(result) => result.map_err(|error| format!("麦克风启动失败：{error}"))?,
+    }
 
     let bytes_per_sample = usize::from(bits / 8);
     let frame_bytes = channels * bytes_per_sample;
     let mut queue: VecDeque<u8> = VecDeque::new();
     let started = Instant::now();
     let mut dropped_chunks = 0u64;
+    // 停机时序日志的退出原因与尾巴采样数（只记状态，不记内容）。
+    let mut exit_reason = "stop_requested";
+    let mut tail_sample_count = 0usize;
+    let mut tail_dropped = false;
+    let mut stop_stream_ok = false;
+    let mut stream_stop_attempted = false;
     let result = loop {
+        // 读前取消检查：stop 置位后不再读新采样。先 stop_stream
+        // 保证设备不再采新数据，之后只排空停流前已缓存的尾巴
+        // （尾巴的真实采样时间在停流之前）。
+        if is_cancelled(stop) {
+            let stop_observed = Instant::now();
+            stream_stop_attempted = true;
+            stop_stream_ok = note_stop_stream(client.stop_stream(), "stop_requested");
+            if capture.read_from_device_to_deque(&mut queue).is_ok() {
+                let whole = queue.len() / frame_bytes * frame_bytes;
+                if whole > 0 {
+                    let bytes: Vec<u8> = queue.drain(..whole).collect();
+                    let samples = decode(&bytes, channels, bits, sample_type, rate);
+                    if !samples.is_empty() {
+                        tail_sample_count = samples.len();
+                        match events.try_send(RecordEvent::Samples(samples)) {
+                            Ok(()) => note_sample_sent(timing, tail_sample_count),
+                            Err(_) => tail_dropped = true,
+                        }
+                    }
+                }
+            }
+            let (requested, last_sample, _) = timing_snapshot(timing);
+            tracing::info!(
+                stop_request_to_observed_ms = ?elapsed_ms(requested),
+                stop_stream_and_tail_ms = stop_observed.elapsed().as_millis() as u64,
+                stop_stream_ok,
+                last_sample_age_ms = ?elapsed_ms(last_sample),
+                tail_sample_count,
+                tail_dropped,
+                "录音停机标志已处理，尾巴读完"
+            );
+            break Ok(());
+        }
         if started.elapsed() >= MAX_CAPTURE {
             tracing::warn!("录音达到 90 秒上限，线程自停");
+            exit_reason = "max_capture";
             break Ok(());
         }
         if let Err(error) = capture.read_from_device_to_deque(&mut queue) {
+            exit_reason = "read_error";
             break Err(format!("录音中断（麦克风被拔掉？）：{error}"));
         }
         if queue.len() > MAX_QUEUE_BYTES {
@@ -194,8 +414,9 @@ fn capture_loop(events: &SyncSender<RecordEvent>, stop: &AtomicBool) -> Result<(
             let bytes: Vec<u8> = queue.drain(..whole).collect();
             let samples = decode(&bytes, channels, bits, sample_type, rate);
             if !samples.is_empty() {
+                let count = samples.len();
                 match events.try_send(RecordEvent::Samples(samples)) {
-                    Ok(()) => {}
+                    Ok(()) => note_sample_sent(timing, count),
                     // 通道满（状态机推进慢）：丢这一块计数，
                     // 不阻塞录音线程、不无界积压。
                     Err(TrySendError::Full(_)) => {
@@ -205,29 +426,37 @@ fn capture_loop(events: &SyncSender<RecordEvent>, stop: &AtomicBool) -> Result<(
                         }
                     }
                     Err(TrySendError::Disconnected(_)) => {
+                        exit_reason = "receiver_disconnected";
                         break Ok(()); // 状态机已作废这一段，没人收了
                     }
                 }
             }
         }
-        if stop.load(Ordering::Relaxed) {
-            // 停之前再读一轮尾巴：stop_stream 之后缓冲里剩的还读得到。
-            let _ = client.stop_stream();
-            if capture.read_from_device_to_deque(&mut queue).is_ok() {
-                let whole = queue.len() / frame_bytes * frame_bytes;
-                if whole > 0 {
-                    let bytes: Vec<u8> = queue.drain(..whole).collect();
-                    let samples = decode(&bytes, channels, bits, sample_type, rate);
-                    if !samples.is_empty() {
-                        let _ = events.try_send(RecordEvent::Samples(samples));
-                    }
-                }
-            }
-            break Ok(());
-        }
         thread::sleep(POLL_INTERVAL);
     };
-    let _ = client.stop_stream();
+    // 停机路径已 stop_stream 过的不重复停；其余退出（上限 /
+    // 读错 / 接收端没了）在这里停，失败同样留痕。
+    if !stream_stop_attempted {
+        stop_stream_ok = note_stop_stream(client.stop_stream(), exit_reason);
+    }
+    // 显式按序释放设备对象，不等函数返回的隐式 drop：
+    // 系统麦克风指示跟 stream/client 生命周期走，松键后尽快松手。
+    drop(capture);
+    drop(client);
+    drop(device);
+    drop(enumerator);
+    let (requested, last_sample, last_sample_count) = timing_snapshot(timing);
+    tracing::info!(
+        exit_reason,
+        stop_stream_ok,
+        stop_request_to_stream_stopped_ms = ?elapsed_ms(requested),
+        last_sample_age_ms = ?elapsed_ms(last_sample),
+        last_sample_count,
+        tail_sample_count,
+        tail_dropped,
+        dropped_chunks,
+        "录音流已停"
+    );
     result
 }
 
@@ -261,4 +490,91 @@ fn decode(
         _ => return Vec::new(),
     };
     resample_to_16k(&downmix_to_mono_i16(&floats, channels), rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_timing_first_request_wins_and_tracks_last_sample() {
+        let timing: SharedStopTiming = Arc::default();
+        // 还没停过、没交过采样：快照全空，日志照实报缺失
+        assert_eq!(timing_snapshot(&timing), (None, None, 0));
+        note_sample_sent(&timing, 80);
+        let (requested, last_sample, count) = note_stop_requested(&timing);
+        assert!(requested.is_some());
+        assert!(last_sample.is_some());
+        assert_eq!(count, 80);
+        // 重复 stop 不覆盖首次请求时刻（残留从首次起算）
+        let (again, _, _) = note_stop_requested(&timing);
+        assert_eq!(again, requested);
+        // 尾巴采样更新最后采样个数
+        note_sample_sent(&timing, 16);
+        assert_eq!(timing_snapshot(&timing).2, 16);
+    }
+
+    #[test]
+    fn elapsed_ms_none_stays_none() {
+        assert_eq!(elapsed_ms(None), None);
+        assert!(elapsed_ms(Some(Instant::now())).is_some());
+    }
+
+    #[test]
+    fn quick_release_before_start_never_starts_stream() {
+        // 快速松键：线程还没启流 stop 已置位，启流动作不许执行
+        let stop = AtomicBool::new(true);
+        let mut started = 0;
+        let result = run_unless_cancelled(&stop, || {
+            started += 1;
+        });
+        assert_eq!(result, None);
+        assert_eq!(started, 0);
+        assert!(cancelled_before_start(&stop, "test"));
+    }
+
+    #[test]
+    fn cancel_during_slow_init_never_starts_stream() {
+        // 延迟初始化：init 期间松键置位，启流门控必须拦下
+        let stop = AtomicBool::new(false);
+        assert!(!cancelled_before_start(&stop, "test"));
+        // 模拟慢初始化中途收到 stop
+        stop.store(true, Ordering::Relaxed);
+        let mut started = 0;
+        assert_eq!(
+            run_unless_cancelled(&stop, || {
+                started += 1;
+            }),
+            None
+        );
+        assert_eq!(started, 0);
+    }
+
+    #[test]
+    fn cancel_before_read_never_reads_new_samples() {
+        // 读前取消：stop 置位后读取动作不许执行（只排空已缓存尾巴）
+        let stop = AtomicBool::new(false);
+        let mut reads = 0;
+        assert_eq!(
+            run_unless_cancelled(&stop, || {
+                reads += 1;
+            }),
+            Some(())
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(is_cancelled(&stop));
+        assert_eq!(
+            run_unless_cancelled(&stop, || {
+                reads += 1;
+            }),
+            None
+        );
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn stop_stream_failure_is_reported_not_swallowed() {
+        assert!(note_stop_stream(Ok::<(), &str>(()), "test"));
+        assert!(!note_stop_stream(Err("device gone"), "test"));
+    }
 }

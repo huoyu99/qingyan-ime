@@ -5,7 +5,11 @@ use qingjian_render::HitTarget;
 use crate::support::*;
 
 fn poll(router: &mut Router, session: SessionId) -> (Frame, Option<String>) {
-    match router.handle(ClientMessage::Poll { session }) {
+    match router.handle(ClientMessage::Poll {
+        session,
+        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+        generation: 0,
+    }) {
         Some(ServerMessage::Update { frame, commit, .. }) => (frame, commit),
         other => panic!("expected Update, got {other:?}"),
     }

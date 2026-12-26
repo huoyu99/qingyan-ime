@@ -1,8 +1,8 @@
 //! 按键分派用的虚拟键码与字符解析。
 
-use qingjian_platform::MAX_PAGE_SIZE;
 use qingjian_platform::SwitchKeys;
 use qingjian_platform::protocol::KeyEvent;
+use qingjian_platform::{MAX_PAGE_SIZE, PageKeys};
 
 pub(crate) const BACK: u32 = 0x08;
 pub(crate) const DELETE: u32 = 0x2E;
@@ -35,6 +35,15 @@ pub(crate) fn page_key(event: &KeyEvent, page_keys: (char, char)) -> Option<isiz
     } else {
         None
     }
+}
+
+/// 主翻页键对优先，额外翻页键对（缺省 `[]`）兜底，与 Windows 一致。
+pub(crate) fn page_step(
+    event: &KeyEvent,
+    page_keys: (char, char),
+    extra: PageKeys,
+) -> Option<isize> {
+    page_key(event, page_keys).or_else(|| extra.step(event.character?))
 }
 
 /// 敲出来是数字的键（选候选用）：按 `character` 认，Shift 出的 `!@#` 不算。

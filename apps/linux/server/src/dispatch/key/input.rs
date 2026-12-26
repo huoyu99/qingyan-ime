@@ -328,7 +328,11 @@ impl Router {
             self.engine.push(c);
             return Effect::Changed(None);
         }
-        if composing && let Some(step) = codes::page_key(event, self.config.page_keys) {
+        if composing
+            && let Some(step) =
+                codes::page_step(event, self.config.page_keys, self.config.extra_page_keys)
+            && (c != '-' || self.can_page(step))
+        {
             self.page(step);
             return Effect::Navigated;
         }
@@ -392,13 +396,16 @@ impl Router {
             && !self.engine.question_mode()
             && !self.engine.in_aux()
             && !self.engine.is_zhuyin_mode()
-            && codes::page_key(event, self.config.page_keys).is_none()
+            && codes::page_step(event, self.config.page_keys, self.config.extra_page_keys).is_none()
             && let Some(slot) = self.config.quick_select.slot(c)
             && let Some(index) = self.slot_index(slot)
         {
             return Effect::Changed(self.commit_index(index));
         }
-        if let Some(step) = codes::page_key(event, self.config.page_keys) {
+        if let Some(step) =
+            codes::page_step(event, self.config.page_keys, self.config.extra_page_keys)
+            && (!matches!(c, '-' | '=') || self.can_page(step))
+        {
             self.page(step);
             return Effect::Navigated;
         }

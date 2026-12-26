@@ -119,3 +119,25 @@ fn client_trusts_only_the_expected_server_image_and_owner() {
         "所有者不是本用户必须拒"
     );
 }
+
+/// DLL 连上后调 `SetNamedPipeHandleState` 切非阻塞，句柄必须带
+/// `FILE_WRITE_ATTRIBUTES`，缺了 `connect_default` 直接报错；
+/// SDDL 的 AppContainer ACE 用同一个常量拼，授权必须跟上。
+#[test]
+fn client_access_includes_write_attributes_for_pipe_state() {
+    use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES};
+
+    assert_ne!(
+        CLIENT_ACCESS & FILE_WRITE_ATTRIBUTES.0,
+        0,
+        "CLIENT_ACCESS 缺 FILE_WRITE_ATTRIBUTES，SetNamedPipeHandleState 会失败"
+    );
+    // 仍不要建实例权限：FILE_APPEND_DATA 对管道就是建实例。
+    assert_eq!(CLIENT_ACCESS & FILE_APPEND_DATA.0, 0);
+    let me = UserSid::current().unwrap();
+    let sddl = pipe_sddl(&me).unwrap();
+    assert!(
+        sddl.contains(&format!("{CLIENT_ACCESS:#x}")),
+        "SDDL 的 AppContainer ACE 没跟上 CLIENT_ACCESS：{sddl}"
+    );
+}

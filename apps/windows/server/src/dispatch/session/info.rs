@@ -29,4 +29,10 @@ pub(crate) struct SessionInfo {
     /// DLL 报来的协议版本。比 Server 低的（应用还没重启、加载着旧 DLL）要按老协议发帧，
     /// 见 composed 里的 downgrade_for_old_dll。
     pub(crate) protocol: u32,
+
+    /// DLL 三级上报的字段等级（v14）；老 DLL 未上报为 Unknown，不放行语音。
+    pub(crate) grade: qingjian_platform::protocol::FieldGrade,
+
+    /// DLL 字段代次；变化即字段已换，录音作废、迟到文本不交付。
+    pub(crate) generation: u64,
 }

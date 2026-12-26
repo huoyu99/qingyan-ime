@@ -301,7 +301,11 @@ pub fn tick_until_first(router: &mut Router, text: &str, timeout: std::time::Dur
     loop {
         std::thread::sleep(router.next_tick().min(std::time::Duration::from_millis(20)));
         router.tick();
-        let frame = match router.handle(ClientMessage::Poll { session: SESSION }) {
+        let frame = match router.handle(ClientMessage::Poll {
+            session: SESSION,
+            grade: qingjian_platform::protocol::FieldGrade::Ordinary,
+            generation: 1,
+        }) {
             Some(ServerMessage::Update { frame, .. }) => frame,
             other => panic!("expected Update, got {other:?}"),
         };

@@ -42,9 +42,19 @@ impl Router {
     }
 
     /// DLL 报来该会话的输入框私密与否变了：记下；是当前会话就立刻让 Engine 进 / 出私密。
+    ///
+    /// 私密翻转即字段切换（普通 ↔ 私密）：旧字段的可编辑确认立即
+    /// 失效，不等下一拍 SyncMode。否则切回普通框的瞬间，私密前
+    /// 那记新鲜真值还能放行开录 / 交付，迟到文本落进新字段。
+    /// 翻回普通后要等 DLL 重新报可编辑真值才恢复普通等级
+    /// （最多晚一拍 320 ms，fail-closed）。同值重报不失效。
     pub(super) fn set_privacy(&mut self, session: SessionId, private: bool) {
-        if let Some(info) = self.sessions.get_mut(&session) {
+        if let Some(info) = self.sessions.get_mut(&session)
+            && info.private != private
+        {
             info.private = private;
+            info.editable = None;
+            info.editable_false_streak = 0;
         }
         if self.focused == Some(session) {
             self.engine.set_private(private);

@@ -202,19 +202,38 @@ pub(super) fn serve_connection(
                     )
                     .map(|v| localize(v, session))
                 }
-                ClientMessage::Poll { session } | ClientMessage::Commit { session } => {
+                ClientMessage::Poll {
+                    session,
+                    grade,
+                    generation,
+                } => {
                     let Some(mapped) = sessions
                         .get(&session)
                         .filter(|s| s.identity.is_some() && s.capabilities)
                     else {
                         break;
                     };
-                    let name = if matches!(message, ClientMessage::Poll { .. }) {
-                        "Poll"
-                    } else {
-                        "Commit"
+                    // 等级 / 代次原样转发给 dispatch：Linux 壳还没接语音，
+                    // 但协议字段不能在 IPC 边界被丢掉，接语音时服务端
+                    // 才能按代次变化 / 转私密作废（同 Windows）。
+                    dispatch_json(
+                        &sender,
+                        json!({"Poll": {
+                            "session": mapped.global,
+                            "grade": grade,
+                            "generation": generation,
+                        }}),
+                    )
+                    .map(|v| localize(v, session))
+                }
+                ClientMessage::Commit { session } => {
+                    let Some(mapped) = sessions
+                        .get(&session)
+                        .filter(|s| s.identity.is_some() && s.capabilities)
+                    else {
+                        break;
                     };
-                    dispatch_json(&sender, json!({name: {"session": mapped.global}}))
+                    dispatch_json(&sender, json!({"Commit": {"session": mapped.global}}))
                         .map(|v| localize(v, session))
                 }
                 _ => break,

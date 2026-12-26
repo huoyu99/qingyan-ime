@@ -638,6 +638,25 @@ mod tests {
     }
 
     #[test]
+    fn key_up_and_cancel_stop_recorder_synchronously() {
+        // 松键/取消必须当场停采集，不等 advance 推进或识别收尾：
+        // 采集停止与解码解耦，麦克风指示不该等 Final。
+        let recorder = FakeRecorder::default();
+        let stopped = recorder.stopped.clone();
+        let (mut voice, session) = session_with(available_transcriber(vec![]), recorder);
+        assert!(voice.key_down(session));
+        voice.key_up(session);
+        assert_eq!(stopped.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let recorder = FakeRecorder::default();
+        let stopped = recorder.stopped.clone();
+        let (mut voice, session) = session_with(available_transcriber(vec![]), recorder);
+        assert!(voice.key_down(session));
+        voice.cancel();
+        assert_eq!(stopped.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn key_up_without_down_is_ignored() {
         let (mut voice, session) =
             session_with(available_transcriber(vec![]), FakeRecorder::default());
