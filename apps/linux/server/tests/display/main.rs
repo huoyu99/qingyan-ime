@@ -194,6 +194,8 @@ fn unfocused_or_resumed_session_requires_a_new_display_report() {
     });
     router.handle(ClientMessage::Poll {
         session: SessionId(2),
+        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+        generation: 0,
     });
     // 会话恢复不能把失焦前的显示记录带回来。
     key(&mut router, ' ');

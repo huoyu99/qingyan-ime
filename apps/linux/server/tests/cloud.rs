@@ -86,6 +86,8 @@ fn type_ni(router: &mut Router) {
 fn poll(router: &mut Router) -> Frame {
     match router.handle(ClientMessage::Poll {
         session: SessionId(1),
+        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+        generation: 0,
     }) {
         Some(ServerMessage::Update { frame, .. }) => frame,
         _ => panic!("expected update"),

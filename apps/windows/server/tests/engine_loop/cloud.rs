@@ -77,7 +77,11 @@ fn prediction(sequence: u64) -> Prediction {
 }
 
 fn poll(router: &mut Router) -> qingjian_platform::protocol::Frame {
-    match router.handle(ClientMessage::Poll { session: SESSION }) {
+    match router.handle(ClientMessage::Poll {
+        session: SESSION,
+        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+        generation: 0,
+    }) {
         Some(ServerMessage::Update { frame, .. }) => frame,
         other => panic!("expected Update, got {other:?}"),
     }

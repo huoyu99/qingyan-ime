@@ -74,7 +74,11 @@ fn picking_a_single_char_commits_it_and_ends_the_pinyin() {
         id: CandidateAction::FirstChar.id(),
     });
     // 取字用的是这个词的读音：整段拼音结束，上屏的字挂到会话上等下一拍轮询带走
-    let (after, commit) = match router.handle(ClientMessage::Poll { session: SESSION }) {
+    let (after, commit) = match router.handle(ClientMessage::Poll {
+        session: SESSION,
+        grade: qingjian_platform::protocol::FieldGrade::Unknown,
+        generation: 0,
+    }) {
         Some(ServerMessage::Update { frame, commit, .. }) => (frame, commit),
         other => panic!("expected Update, got {other:?}"),
     };
