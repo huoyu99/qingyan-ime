@@ -87,7 +87,7 @@ fn aux_code_key_falls_back_to_the_default() {
     assert!(!general.aux_code_show);
     general.aux_code_key = "/".to_owned();
     assert_eq!(general.aux_code_key(), '/');
-    for bad in ["", "ab", "a", "1", "[", "中"] {
+    for bad in ["", "ab", "a", "1", "-", "中"] {
         general.aux_code_key = bad.to_owned();
         assert_eq!(general.aux_code_key(), ';', "{bad}");
     }

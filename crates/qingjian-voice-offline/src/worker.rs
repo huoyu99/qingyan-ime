@@ -257,49 +257,6 @@ fn terminal_queued(pending: &VecDeque<Command>, current: u64) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_queued_recognizes_session_enders() {
-        assert!(terminal_queued(
-            &VecDeque::from([Command::Finish { session: 3 }]),
-            3
-        ));
-        assert!(terminal_queued(
-            &VecDeque::from([Command::Cancel { session: 3 }]),
-            3
-        ));
-        assert!(terminal_queued(&VecDeque::from([Command::Release]), 3));
-        assert!(terminal_queued(
-            &VecDeque::from([Command::Start {
-                session: 4,
-                sample_rate: 16_000
-            }]),
-            3
-        ));
-    }
-
-    #[test]
-    fn terminal_queued_ignores_other_sessions_and_non_terminal() {
-        // 旧段迟到的 Finish / Cancel 按 session 号会被忽略，不挡 Partial。
-        assert!(!terminal_queued(
-            &VecDeque::from([
-                Command::Finish { session: 2 },
-                Command::Cancel { session: 2 },
-                Command::Audio {
-                    session: 3,
-                    samples: Vec::new()
-                },
-                Command::Preload,
-            ]),
-            3
-        ));
-        assert!(!terminal_queued(&VecDeque::new(), 3));
-    }
-}
-
 /// 识别器不在就加载。先查文件再建，`create()` 失败无详情，文件齐全性是唯一能先排的因。
 fn ensure_recognizer(
     config: &OfflineVoiceConfig,
@@ -360,4 +317,47 @@ fn decode(recognizer: &OfflineRecognizer, sample_rate: u32, samples: &[f32]) -> 
     stream.accept_waveform(sample_rate as i32, samples);
     recognizer.decode(&stream);
     stream.get_result().map(|result| result.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_queued_recognizes_session_enders() {
+        assert!(terminal_queued(
+            &VecDeque::from([Command::Finish { session: 3 }]),
+            3
+        ));
+        assert!(terminal_queued(
+            &VecDeque::from([Command::Cancel { session: 3 }]),
+            3
+        ));
+        assert!(terminal_queued(&VecDeque::from([Command::Release]), 3));
+        assert!(terminal_queued(
+            &VecDeque::from([Command::Start {
+                session: 4,
+                sample_rate: 16_000
+            }]),
+            3
+        ));
+    }
+
+    #[test]
+    fn terminal_queued_ignores_other_sessions_and_non_terminal() {
+        // 旧段迟到的 Finish / Cancel 按 session 号会被忽略，不挡 Partial。
+        assert!(!terminal_queued(
+            &VecDeque::from([
+                Command::Finish { session: 2 },
+                Command::Cancel { session: 2 },
+                Command::Audio {
+                    session: 3,
+                    samples: Vec::new()
+                },
+                Command::Preload,
+            ]),
+            3
+        ));
+        assert!(!terminal_queued(&VecDeque::new(), 3));
+    }
 }

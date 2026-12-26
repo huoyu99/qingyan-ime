@@ -15,24 +15,6 @@ pub struct PageKeys(u8);
 /// 重排选项时同步改这里，下面的测试会拦住对不上的情况。
 pub const DEFAULT_EXTRA_PAGE_KEYS: PageKeys = PageKeys(1 << 1);
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_extra_is_brackets_only() {
-        assert!(DEFAULT_EXTRA_PAGE_KEYS.contains("[]"));
-        assert!(!DEFAULT_EXTRA_PAGE_KEYS.contains("-="));
-        assert!(!DEFAULT_EXTRA_PAGE_KEYS.contains(",."));
-        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('['), Some(-1));
-        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step(']'), Some(1));
-        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('-'), None);
-        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('='), None);
-        let written: Vec<String> = DEFAULT_EXTRA_PAGE_KEYS.into();
-        assert_eq!(written, ["[]"]);
-    }
-}
-
 impl PageKeys {
     pub fn contains(self, pair: &str) -> bool {
         PAGE_KEY_OPTIONS
@@ -91,5 +73,23 @@ impl From<PageKeys> for Vec<String> {
             .filter(|pair| keys.contains(pair))
             .map(|pair| (*pair).to_owned())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_extra_is_brackets_only() {
+        assert!(DEFAULT_EXTRA_PAGE_KEYS.contains("[]"));
+        assert!(!DEFAULT_EXTRA_PAGE_KEYS.contains("-="));
+        assert!(!DEFAULT_EXTRA_PAGE_KEYS.contains(",."));
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('['), Some(-1));
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step(']'), Some(1));
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('-'), None);
+        assert_eq!(DEFAULT_EXTRA_PAGE_KEYS.step('='), None);
+        let written: Vec<String> = DEFAULT_EXTRA_PAGE_KEYS.into();
+        assert_eq!(written, ["[]"]);
     }
 }
