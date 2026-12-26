@@ -88,8 +88,11 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
+    use windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
     use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
-    use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
 
     use super::*;
 
@@ -127,6 +130,15 @@ mod tests {
         let server = fake_server(name);
         let client = into_nonblocking(connect(name).expect("按 DLL 权限连假管道"), timeout)
             .expect("切非阻塞（权限兼容）");
+        // 服务端必须 ConnectNamedPipe 才算连上：只 CreateNamedPipe 时
+        // 实例在 Listening，客户端读直接 EOF（UnexpectedEof），
+        // 不是没数据的 ERROR_NO_DATA，DeadlineStream 无从重试到超时。
+        // 客户端先打开时这里报 ERROR_PIPE_CONNECTED，那是已连上。
+        match unsafe { ConnectNamedPipe(HANDLE(server.as_raw_handle()), None) } {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+            Err(error) => panic!("假 server ConnectNamedPipe 失败：{error}"),
+        }
         (server, client)
     }
 
