@@ -4,14 +4,15 @@
 //! 认不出来按连不上处理（#699）：抢先占了管道名的别的进程拿不到按键与光标前文。
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_PIPE_BUSY, HANDLE};
 use windows::Win32::System::Pipes::{
-    NAMED_PIPE_MODE, PIPE_NOWAIT, PIPE_READMODE_BYTE, SetNamedPipeHandleState, WaitNamedPipeW,
+    NAMED_PIPE_MODE, PIPE_NOWAIT, PIPE_READMODE_BYTE, PeekNamedPipe, SetNamedPipeHandleState,
+    WaitNamedPipeW,
 };
 use windows::core::HSTRING;
 
@@ -27,7 +28,53 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 连好的命名管道（非阻塞模式 + 共享总截止）。对端关闭时读到 EOF；
 /// `flush` 落到 `File` 上是空操作（管道上 `FlushFileBuffers` 会阻塞到对端读完）。
-pub type PipeStream = DeadlineStream<File>;
+pub type PipeStream = DeadlineStream<PipeFile>;
+
+/// 非阻塞管道文件：`PIPE_NOWAIT` 下空读实测返回 `Ok(0)`（不是文档写的
+/// `ERROR_NO_DATA` 错误），与对端关闭的 EOF 长得一模一样。直接把 `File`
+/// 交给 [`DeadlineStream`]，等回包的第一读就会误判 EOF 断开——真管道
+/// 单测 echo/silent/reconnect 三例全挂在此（CI 实测，2026-12-27）。
+/// 这里在 `Ok(0)` 时用 `PeekNamedPipe` 分辨：连接还在（哪怕暂无数据）
+/// 报 `ERROR_NO_DATA` 让上层轮询到截止；peek 失败才是真断开，交回 EOF。
+pub struct PipeFile(File);
+
+impl Read for PipeFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Ok(0) if !buf.is_empty() => {
+                let mut available = 0u32;
+                let peeked = unsafe {
+                    PeekNamedPipe(
+                        HANDLE(self.0.as_raw_handle()),
+                        None,
+                        0,
+                        None,
+                        Some(&raw mut available),
+                        None,
+                    )
+                };
+                match peeked {
+                    // 连接还在：没数据（或数据刚到）都按 would-block，
+                    // DeadlineStream 等一拍重读，截止内必拿到或超时。
+                    Ok(()) => Err(io::Error::from_raw_os_error(232)),
+                    // peek 失败（ERROR_BROKEN_PIPE 等）：对端真关了。
+                    Err(_) => Ok(0),
+                }
+            }
+            result => result,
+        }
+    }
+}
+
+impl Write for PipeFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 
 /// 实例都被占着时等一个可用实例的超时（毫秒）与重试次数。要短：这里在应用 UI 线程上，等久了 TSF 看门狗会切走输入法。
 const BUSY_WAIT_MS: u32 = 300;
@@ -55,7 +102,7 @@ fn into_nonblocking(file: File, timeout: Duration) -> io::Result<PipeStream> {
     let mode: NAMED_PIPE_MODE = PIPE_READMODE_BYTE | PIPE_NOWAIT;
     unsafe { SetNamedPipeHandleState(HANDLE(file.as_raw_handle()), Some(&mode), None, None) }
         .map_err(io::Error::other)?;
-    Ok(DeadlineStream::new(file, timeout))
+    Ok(DeadlineStream::new(PipeFile(file), timeout))
 }
 
 /// 打开管道。只要读 + 写数据 + 写属性的权限（写属性供 `SetNamedPipeHandleState`
@@ -171,7 +218,11 @@ mod tests {
         let mut filled = 0;
         while filled < buf.len() {
             let read = server_retry(|| server.read(&mut buf[filled..])).unwrap();
-            assert!(read > 0, "假 server 提前 EOF");
+            if read == 0 {
+                // NOWAIT 空读返回 0 不等于 EOF，等数据到。
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
             filled += read;
         }
     }
@@ -246,7 +297,10 @@ mod tests {
             let mut chunk = [0u8; 1024];
             while received.len() < expected.len() {
                 let read = server_retry(|| server.read(&mut chunk)).unwrap();
-                assert!(read > 0, "server 提前 EOF");
+                if read == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
                 received.extend_from_slice(&chunk[..read]);
                 std::thread::sleep(Duration::from_millis(1));
             }
