@@ -175,6 +175,28 @@ fn toggling_input_log_stamps_migration_marker() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// 配置写坏（语法错 / 已知键类型错）时改写不碰文件：迁移面向每一份没标记的旧配置，
+/// 不能在用户修好坏配置之前先把重置与标记写进去；设置程序按缺省打开、文件原样不动。
+#[test]
+fn rewriting_broken_config_leaves_file_untouched() {
+    for (name, text) in [
+        (
+            "qingjian-config-input-log-broken-syntax-test.toml",
+            "[general\ninput_log = true\n",
+        ),
+        (
+            "qingjian-config-input-log-broken-type-test.toml",
+            "[general]\npage_size = \"五\"\ninput_log = true\n",
+        ),
+    ] {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, text).unwrap();
+        assert!(!Config::rewrite_retired_values(&path).unwrap(), "{name}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{name}");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 #[test]
 fn emoji_reads_counts_and_old_switch() {
     let emoji = |value: &str| {

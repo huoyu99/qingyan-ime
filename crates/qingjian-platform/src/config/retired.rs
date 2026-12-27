@@ -21,6 +21,8 @@ impl Config {
     /// 的旧配置把 `input_log` 重置为 `false` 并补上标记——旧版本模板自动写 `true`，不能当用户
     /// 主动同意（读取侧 [`Config::load`] 已先按关处理，这里把文件也改成一致）。迁移只做一次：
     /// 标记在文件里之后，用户再打开 `input_log` 就照常保留，不会再被重置。
+    /// 配置本身读不进（语法错、已知键类型错）时不碰文件：设置程序按缺省值打开并提示，
+    /// 等用户修好再迁，不能在坏文件上先落一笔改写。
     pub fn rewrite_retired_values(path: &Path) -> Result<bool, ConfigError> {
         let source = match std::fs::read_to_string(path) {
             Ok(source) => source,
@@ -32,6 +34,9 @@ impl Config {
                 });
             }
         };
+        if toml::from_str::<Config>(&source).is_err() {
+            return Ok(false);
+        }
         let mut document: DocumentMut = source.parse().map_err(|source| ConfigError::Edit {
             path: path.to_owned(),
             source: Box::new(source),
