@@ -13,7 +13,7 @@ impl TextService_Impl {
     pub(super) fn show_indicator_menu(&self, point: POINT) {
         // 菜单与菜单触发的设置窗都由 Server 进程弹出；把前台权让出去，菜单才能正确获焦并在点外部时关闭。
         // 返回值丢弃时无从判断菜单点外部不收起是让渡失败还是 Server 侧设前台失败，记一笔。
-        if !unsafe { AllowSetForegroundWindow(ASFW_ANY) }.as_bool() {
+        if unsafe { AllowSetForegroundWindow(ASFW_ANY) }.is_err() {
             log(
                 "AllowSetForegroundWindow failed before indicator menu; outside click may not dismiss it",
             );
