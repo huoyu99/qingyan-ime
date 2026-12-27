@@ -19,9 +19,6 @@ pub enum StatusEvent {
     /// 菜单里点了「设置…」。
     OpenSettings,
 
-    /// 菜单里点了「旧版设置…」。
-    OpenLegacySettings,
-
     /// 菜单里点了「有新版本，前往下载…」。
     OpenDownload,
 

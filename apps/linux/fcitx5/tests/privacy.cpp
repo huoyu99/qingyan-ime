@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
     assert(mkdtemp(directory));
     const auto userDirectory = std::filesystem::path(directory) / "qingjian";
     std::filesystem::create_directories(userDirectory);
-    std::ofstream(userDirectory / "config.toml") << "[general]\ninput_log = true\nlearning = true\n";
+    std::ofstream(userDirectory / "config.toml") << "[general]\ninput_log = true\ninput_log_migrated = true\nlearning = true\n";
     const std::string socketPath = std::string(directory) + "/server.sock";
     const std::string dictionary = std::string(argv[2]) + "/assets/sample/dict.tsv";
     setenv("QINGJIAN_SOCKET", socketPath.c_str(), 1);

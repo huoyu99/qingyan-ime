@@ -45,6 +45,8 @@ fn samples_are_present() {
 }
 
 /// 原样读：每一份都读得进，繁体输出是缺省的简体。
+/// 历代模板都自动写 `input_log = true`，升级后必须按关读（B03 旧配置日志迁移），
+/// 不能把模板自动写入当用户主动同意。
 #[test]
 fn every_released_template_loads() {
     for path in samples() {
@@ -54,6 +56,10 @@ fn every_released_template_loads() {
             config.general.traditional(),
             TraditionalVariant::Off,
             "{name}"
+        );
+        assert!(
+            !config.general.input_log,
+            "{name}：旧模板自动写的 input_log = true 升级后必须按关读"
         );
     }
 }
