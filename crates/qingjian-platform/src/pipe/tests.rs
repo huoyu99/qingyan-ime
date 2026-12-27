@@ -120,17 +120,17 @@ fn client_trusts_only_the_expected_server_image_and_owner() {
     );
 }
 
-/// DLL 连上后调 `SetNamedPipeHandleState` 切非阻塞，句柄必须带
-/// `FILE_WRITE_ATTRIBUTES`，缺了 `connect_default` 直接报错；
+/// 客户端权限保持最小：保留 `FILE_WRITE_ATTRIBUTES`（老 DLL 与既有 SDDL），
+/// 但不含建实例权限；新 DLL 靠重叠 I/O 非阻塞，不靠扩权切 `PIPE_NOWAIT`。
 /// SDDL 的 AppContainer ACE 用同一个常量拼，授权必须跟上。
 #[test]
-fn client_access_includes_write_attributes_for_pipe_state() {
+fn client_access_keeps_write_attributes_without_create_instance() {
     use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES};
 
     assert_ne!(
         CLIENT_ACCESS & FILE_WRITE_ATTRIBUTES.0,
         0,
-        "CLIENT_ACCESS 缺 FILE_WRITE_ATTRIBUTES，SetNamedPipeHandleState 会失败"
+        "CLIENT_ACCESS 缺 FILE_WRITE_ATTRIBUTES，老 DLL 与既有 SDDL 会对不上"
     );
     // 仍不要建实例权限：FILE_APPEND_DATA 对管道就是建实例。
     assert_eq!(CLIENT_ACCESS & FILE_APPEND_DATA.0, 0);
