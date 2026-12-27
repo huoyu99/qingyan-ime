@@ -128,18 +128,59 @@ mod tests {
     /// `into_nonblocking` 在这里就红，不用等真机连不上才发现。
     fn fake_pair(name: &str, timeout: Duration) -> (File, PipeStream) {
         let server = fake_server(name);
-        let client = into_nonblocking(connect(name).expect("按 DLL 权限连假管道"), timeout)
-            .expect("切非阻塞（权限兼容）");
-        // 服务端必须 ConnectNamedPipe 才算连上：只 CreateNamedPipe 时
-        // 实例在 Listening，客户端读直接 EOF（UnexpectedEof），
-        // 不是没数据的 ERROR_NO_DATA，DeadlineStream 无从重试到超时。
-        // 客户端先打开时这里报 ERROR_PIPE_CONNECTED，那是已连上。
+        let raw_client = connect(name).expect("按 DLL 权限连假管道");
+        // 顺序不能反：先 ConnectNamedPipe 再切 PIPE_NOWAIT。
+        // PIPE_NOWAIT 是管道实例级模式、两端共享；客户端在服务端
+        // Connect 之前就切非阻塞时，实例还没真正连上，客户端读
+        // 直接拿到 EOF（UnexpectedEof）而不是没数据的
+        // ERROR_NO_DATA，DeadlineStream 无从重试到超时，echo /
+        // silent / reconnect 三个用例全挂在 EOF 上（CI 实测）。
+        // 客户端先打开时 Connect 报 ERROR_PIPE_CONNECTED，那是已连上。
         match unsafe { ConnectNamedPipe(HANDLE(server.as_raw_handle()), None) } {
             Ok(()) => {}
             Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
             Err(error) => panic!("假 server ConnectNamedPipe 失败：{error}"),
         }
+        let client = into_nonblocking(raw_client, timeout).expect("切非阻塞（权限兼容）");
         (server, client)
+    }
+
+    /// 假 server 端读写：PIPE_NOWAIT 实例级共享，客户端切非阻塞后
+    /// server 端也非阻塞，没数据 / 缓冲满报 ERROR_NO_DATA(232) /
+    /// WouldBlock。直接 read_exact/write_all 会在数据到之前就报错、
+    /// 线程 panic 关掉 server，客户端随即 EOF——正是 echo 用例的
+    /// 挂法。这里按阻塞语义重试到成功或真错误，带总时限防挂死。
+    fn server_retry<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match op() {
+                Err(error)
+                    if (error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::Interrupted
+                        || error.raw_os_error() == Some(232))
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn server_read_exact(server: &mut File, buf: &mut [u8]) {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let read = server_retry(|| server.read(&mut buf[filled..])).unwrap();
+            assert!(read > 0, "假 server 提前 EOF");
+            filled += read;
+        }
+    }
+
+    fn server_write_all(server: &mut File, data: &[u8]) {
+        let mut written = 0;
+        while written < data.len() {
+            written += server_retry(|| server.write(&data[written..])).unwrap();
+        }
     }
 
     #[test]
@@ -147,8 +188,8 @@ mod tests {
         let (mut server, mut client) = fake_pair(&unique_name("echo"), IO_TIMEOUT);
         let echo = std::thread::spawn(move || {
             let mut buf = [0u8; 5];
-            server.read_exact(&mut buf).unwrap();
-            server.write_all(&buf).unwrap();
+            server_read_exact(&mut server, &mut buf);
+            server_write_all(&mut server, &buf);
         });
         client.write_all(b"hello").unwrap();
         let mut buf = [0u8; 5];
@@ -204,7 +245,7 @@ mod tests {
             let mut received = Vec::new();
             let mut chunk = [0u8; 1024];
             while received.len() < expected.len() {
-                let read = server.read(&mut chunk).unwrap();
+                let read = server_retry(|| server.read(&mut chunk)).unwrap();
                 assert!(read > 0, "server 提前 EOF");
                 received.extend_from_slice(&chunk[..read]);
                 std::thread::sleep(Duration::from_millis(1));
@@ -218,7 +259,7 @@ mod tests {
     #[test]
     fn half_frame_then_close_is_error_not_eof() {
         let (mut server, mut client) = fake_pair(&unique_name("half-frame"), IO_TIMEOUT);
-        server.write_all(&[1, 2]).unwrap();
+        server_write_all(&mut server, &[1, 2]);
         drop(server);
         let error = client.read_exact(&mut [0u8; 4]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}");
@@ -231,7 +272,7 @@ mod tests {
         let (mut server, mut client) = fake_pair(&name, IO_TIMEOUT);
         client.write_all(b"one").unwrap();
         let mut buf = [0u8; 3];
-        server.read_exact(&mut buf).unwrap();
+        server_read_exact(&mut server, &mut buf);
         assert_eq!(&buf, b"one");
         drop(client);
         drop(server);
@@ -239,8 +280,8 @@ mod tests {
         let (mut server, mut client) = fake_pair(&name, IO_TIMEOUT);
         let echo = std::thread::spawn(move || {
             let mut buf = [0u8; 3];
-            server.read_exact(&mut buf).unwrap();
-            server.write_all(&buf).unwrap();
+            server_read_exact(&mut server, &mut buf);
+            server_write_all(&mut server, &buf);
         });
         client.write_all(b"two").unwrap();
         let mut buf = [0u8; 3];
