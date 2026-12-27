@@ -400,6 +400,9 @@ log_level = "info"
 # 输入日志：每次上屏记一行到数据目录的 input-log.jsonl（敲的键、看到的候选、选了什么），只写在这台电脑上，不上传；
 # 用来离线评测排序和训练个人模型。缺省 false 不记，显式改 true 才记；「高级」页可以清空
 input_log = false
+# 输入日志迁移标记：旧版本模板自动写入的 input_log = true 升级时会被重置为 false 并补上这一行，
+# 之后再改 input_log 照常保留；不要删这一行，删了会再触发一次迁移、把 input_log 重置为 false
+input_log_migrated = true
 # 学习输入习惯：按你的选择调整候选顺序、记新词与敲错纠正。false 不再学，已学的仍参与排序；学习数据在数据目录，删掉文件即清空
 learning = true
 # 把系统设置「键盘 → 文本替换」里的条目当自定义短语：输入码（小写字母）敲全后出现，排在同权重的自定义短语之后；只有 macOS 用
@@ -617,10 +620,16 @@ impl Config {
                 });
             }
         };
-        let config: Self = toml::from_str(&source).map_err(|source| ConfigError::Parse {
+        let mut config: Self = toml::from_str(&source).map_err(|source| ConfigError::Parse {
             path: path.to_owned(),
             source: Box::new(source),
         })?;
+        // 旧版本模板自动写 input_log = true，不能当主动同意：没有迁移标记的旧配置一律按关读，
+        // 免得升级后在用户打开设置之前就继续记。文件本身由设置程序启动时改写
+        // （rewrite_retired_values）；输入法进程只读配置、不写。
+        if !config.general.input_log_migrated {
+            config.general.input_log = false;
+        }
         // 配置或环境变量里的密钥登记给日志掩码；各进程都从这里加载配置，登记在这一处就够
         if let Some(key) = config.predict.resolve_api_key() {
             crate::logs::secrets::register(&key);
@@ -676,6 +685,11 @@ impl Config {
             .then(|| legacy_appearance(&document))
             .flatten();
         section_table(&mut document, section)[key] = toml_edit::value(value);
+        // 在设置里改 input_log 是用户当下的明确选择：顺手补迁移标记，
+        // 免得下次读取被旧配置迁移按关处理（旧版设置也走这里）。
+        if section == "general" && key == "input_log" {
+            section_table(&mut document, section)["input_log_migrated"] = toml_edit::value(true);
+        }
         if let Some(old) = legacy {
             migrate_legacy_theme(&mut document, old);
         }

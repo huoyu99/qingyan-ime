@@ -61,6 +61,120 @@ fn retired_zhiwei_is_rewritten_to_tongbian() {
     assert!(!missing.exists());
 }
 
+/// B03 旧配置日志迁移（读取侧）：旧版本模板自动写 `input_log = true`（历代模板样本全是如此），
+/// 不能当用户主动同意。没有迁移标记的旧配置不管写没写、写 true 还是 false，一律按关读；
+/// 迁移之后（标记在文件里）用户再打开才保留。新配置（缺省与模板）本来就是关。
+#[test]
+fn legacy_input_log_without_migration_marker_reads_as_off() {
+    let load = |name: &str, text: &str| {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, text).unwrap();
+        let general = Config::load(&path).unwrap().general;
+        let _ = std::fs::remove_file(&path);
+        general
+    };
+    // 旧配置没写这一项
+    assert!(
+        !load(
+            "qingjian-config-input-log-missing-test.toml",
+            "[general]\nlayout = \"vertical\"\n"
+        )
+        .input_log
+    );
+    // 旧配置写着 true（旧模板自动写入，与用户自己打开的无法区分）：按关读
+    let legacy_on = load(
+        "qingjian-config-input-log-legacy-true-test.toml",
+        "[general]\ninput_log = true\n",
+    );
+    assert!(!legacy_on.input_log);
+    assert!(!legacy_on.input_log_migrated);
+    // 旧配置显式写 false：照旧关
+    assert!(
+        !load(
+            "qingjian-config-input-log-legacy-false-test.toml",
+            "[general]\ninput_log = false\n"
+        )
+        .input_log
+    );
+    // 迁移之后用户再打开：保留
+    let opted_in = load(
+        "qingjian-config-input-log-opted-in-test.toml",
+        "[general]\ninput_log = true\ninput_log_migrated = true\n",
+    );
+    assert!(opted_in.input_log);
+    assert!(opted_in.input_log_migrated);
+    // 新配置：缺省关且已带迁移标记（模板与缺省一致由 template_parses_to_defaults 锁着）
+    assert!(!Config::default().general.input_log);
+    assert!(Config::default().general.input_log_migrated);
+}
+
+/// B03 旧配置日志迁移（改写侧）：设置程序启动时把旧 `true` 重置为 `false` 并补标记，
+/// 只做一次；注释与别的键原样留着。迁移后用户重新打开，读取照常保留。
+#[test]
+fn legacy_input_log_is_rewritten_once_and_can_be_reenabled() {
+    let path = std::env::temp_dir().join("qingjian-config-input-log-rewrite-test.toml");
+    std::fs::write(
+        &path,
+        "[general]\n# 我的注释\ninput_log = true\nlearning = true\n",
+    )
+    .unwrap();
+    assert!(Config::rewrite_retired_values(&path).unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# 我的注释"), "{text}");
+    assert!(text.contains("input_log = false"), "{text}");
+    assert!(text.contains("input_log_migrated = true"), "{text}");
+    assert!(text.contains("learning = true"), "{text}");
+    assert!(!Config::load(&path).unwrap().general.input_log);
+    // 只迁一次：再跑不改文件
+    assert!(!Config::rewrite_retired_values(&path).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    // 用户重新打开：保留，不再被重置
+    Config::set_bool(&path, "general", "input_log", true).unwrap();
+    assert!(Config::load(&path).unwrap().general.input_log);
+    assert!(!Config::rewrite_retired_values(&path).unwrap());
+    assert!(Config::load(&path).unwrap().general.input_log);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 旧配置没写 `input_log` 或显式写 `false`：改写只补迁移标记，取值仍是关。
+#[test]
+fn rewriting_legacy_config_without_input_log_stamps_marker() {
+    for (name, text) in [
+        (
+            "qingjian-config-input-log-stamp-missing-test.toml",
+            "[general]\nlayout = \"vertical\"\n",
+        ),
+        (
+            "qingjian-config-input-log-stamp-false-test.toml",
+            "[general]\ninput_log = false\n",
+        ),
+    ] {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, text).unwrap();
+        assert!(Config::rewrite_retired_values(&path).unwrap());
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            rewritten.contains("input_log_migrated = true"),
+            "{rewritten}"
+        );
+        assert!(!Config::load(&path).unwrap().general.input_log);
+        assert!(!Config::rewrite_retired_values(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// 旧版设置（不跑改写）里直接打开输入日志：写键时顺手补标记，下次读取不被迁移按关处理。
+#[test]
+fn toggling_input_log_stamps_migration_marker() {
+    let path = std::env::temp_dir().join("qingjian-config-input-log-toggle-test.toml");
+    std::fs::write(&path, "[general]\ninput_log = true\n").unwrap();
+    Config::set_bool(&path, "general", "input_log", true).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("input_log_migrated = true"), "{text}");
+    assert!(Config::load(&path).unwrap().general.input_log);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn emoji_reads_counts_and_old_switch() {
     let emoji = |value: &str| {
