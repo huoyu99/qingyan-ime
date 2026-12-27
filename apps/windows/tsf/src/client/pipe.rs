@@ -3,7 +3,7 @@
 //! 管道名按用户与登录会话算（[`qingjian_platform::pipe`]）；连上先认对面是不是我们的 Server，
 //! 认不出来按连不上处理（#699）：抢先占了管道名的别的进程拿不到按键与光标前文。
 //!
-//! 非阻塞靠重叠 I/O，不靠 `SetNamedPipeHandleState(PIPE_NOWAIT)`：微软文档要求
+//! 非阻塞靠重叠 I/O（overlapped，勿改回 PIPE_NOWAIT），不靠 `SetNamedPipeHandleState(PIPE_NOWAIT)`：微软文档要求
 //! 双工管道上那个调用的句柄有 `GENERIC_WRITE`，里面含 `FILE_APPEND_DATA`
 //! （对管道即建实例权限），安全描述符不能给 AppContainer、客户端也不该要；
 //! 只给最小权限时该调用的实际结果由本模块的诊断测试在 Windows 上记录
