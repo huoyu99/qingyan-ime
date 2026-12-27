@@ -90,19 +90,45 @@ $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName,
     [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
 $pipe.Connect(15000)
 Send-Frame $pipe '{"OpenSession":{"session":4242,"app":"smoke.exe","protocol":14}}'
-$opened = Read-Frame $pipe
-Assert ($opened -match 'SessionOpened') 'OpenSession round-trip'
+$opened = (Read-Frame $pipe) | ConvertFrom-Json
+Assert ($null -ne $opened.SessionOpened) 'OpenSession round-trip is SessionOpened'
+Assert ($opened.SessionOpened.session -eq 4242) 'SessionOpened session id echoes 4242'
 Start-Sleep -Seconds 2
 Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
-$sync = Read-Frame $pipe
-Assert ($sync -match 'ModeSync') 'second request after 2s idle'
+$sync = (Read-Frame $pipe) | ConvertFrom-Json
+Assert ($null -ne $sync.ModeSync) 'second request after 2s idle is ModeSync'
+Assert ($sync.ModeSync.session -eq 4242) 'ModeSync session id echoes 4242'
+$expectPreedit = @{ 'n' = 'n'; 'i' = 'ni' }
+$firstCandidate = $null
 foreach ($k in @(@(0x4E,'n'), @(0x49,'i'))) {
     Send-Frame $pipe ('{"Key":{"session":4242,"event":{"virtual_key":' + $k[0] +
         ',"character":"' + $k[1] + '","modifiers":{}}}}')
-    $res = Read-Frame $pipe
-    Assert ($res -match 'KeyResult') "pinyin key '$($k[1])' KeyResult"
-    Write-Host "SMOKE INFO: key $($k[1]) reply bytes $($res.Length)"
+    $res = (Read-Frame $pipe) | ConvertFrom-Json
+    $kr = $res.KeyResult
+    Assert ($null -ne $kr) "pinyin key '$($k[1])' reply is KeyResult"
+    Assert ($kr.session -eq 4242) "pinyin key '$($k[1])' session id echoes 4242"
+    Assert ($kr.outcome -eq 'Consumed') "pinyin key '$($k[1])' consumed (got $($kr.outcome))"
+    $preedit = ($kr.frame.preedit | ForEach-Object { $_.text }) -join ''
+    Assert ($preedit -match $expectPreedit[$k[1]]) `
+        "pinyin key '$($k[1])' preedit '$preedit' contains '$($expectPreedit[$k[1]])'"
+    $items = @($kr.frame.candidates.items)
+    Assert ($items.Count -ge 1) "pinyin key '$($k[1])' candidates non-empty (got $($items.Count))"
+    Assert (-not [string]::IsNullOrEmpty($items[0].text)) `
+        "pinyin key '$($k[1])' first candidate text non-empty"
+    $firstCandidate = $items[0].text
+    Write-Host "SMOKE INFO: key $($k[1]) preedit='$preedit' candidates=$($items.Count) first='$firstCandidate'"
 }
+# Space commits the highlighted candidate: commit text must come back and
+# the composition frame must clear. This is the input-to-commit assertion,
+# not just a reply-type check.
+Send-Frame $pipe '{"Key":{"session":4242,"event":{"virtual_key":32,"character":" ","modifiers":{}}}}'
+$space = ((Read-Frame $pipe) | ConvertFrom-Json).KeyResult
+Assert ($null -ne $space) 'space reply is KeyResult'
+Assert ($space.outcome -eq 'Consumed') "space consumed (got $($space.outcome))"
+Assert (-not [string]::IsNullOrEmpty($space.commit)) "space commit non-empty (got '$($space.commit)')"
+Write-Host "SMOKE INFO: space commit='$($space.commit)' first candidate was '$firstCandidate'"
+$preeditAfter = ($space.frame.preedit | ForEach-Object { $_.text }) -join ''
+Assert ([string]::IsNullOrEmpty($preeditAfter)) "preedit cleared after commit (got '$preeditAfter')"
 $pipe.Dispose()
 Assert ($null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)) `
     'server alive after IPC (no voice model on runner, typing unaffected)'
@@ -113,6 +139,9 @@ Start-Sleep -Seconds 5
 $set.Refresh()
 Write-Host "SMOKE INFO: settings exited=$($set.HasExited) windowHandle=$($set.MainWindowHandle) title='$($set.MainWindowTitle)'"
 Assert (-not $set.HasExited) 'settings process stays alive 5s'
+if ($set.MainWindowHandle -eq 0) {
+    Write-Host 'SMOKE UNVERIFIED: settings window not observed (non-interactive runner desktop); process-alive is NOT window success'
+}
 Stop-Process -Id $set.Id -Force -ErrorAction SilentlyContinue
 
 # 7) Silent uninstall removes registration, files and the Server process.
@@ -124,4 +153,7 @@ Start-Sleep -Seconds 2
 Assert (-not (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32")) '64-bit registration removed'
 Assert (-not (Test-Path "$InstallDir\qingjian-server.exe")) 'server exe removed'
 Assert ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) 'server process gone'
-Write-Host 'SMOKE PASS: install/register/server/IPC/pinyin/settings/uninstall'
+Write-Host 'SMOKE UNVERIFIED: installed TSF DLL typing inside Notepad (needs interactive desktop + IME activation)'
+Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
+Write-Host 'SMOKE UNVERIFIED: missing-model voice feedback UI (no mic/model on runner; only typing-unaffected checked)'
+Write-Host 'SMOKE PASS: install/register/server/IPC/pinyin-preedit-candidates-commit/settings-process/uninstall'
