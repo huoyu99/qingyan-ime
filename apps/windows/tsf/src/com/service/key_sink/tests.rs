@@ -2,10 +2,11 @@
 
 use qingjian_platform::KeyCombo;
 use qingjian_platform::protocol::{KeyEvent, KeyModifiers};
+use windows::Win32::Foundation::LPARAM;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_RETURN, VK_SPACE};
 
 use super::{
-    digit_passthrough_native, eats_key, eats_without_server, guard_backspace,
+    digit_passthrough_native, eats_key, eats_without_server, guard_backspace, is_extended,
     passthrough_digit_to_app, pronounce_key, should_preflight_passthrough,
     should_preflight_syllable_jump,
 };
@@ -341,4 +342,16 @@ fn passthrough_context_keys_preflight_outside_composition() {
     assert!(!should_preflight_passthrough(&english_upper));
     assert!(!should_preflight_passthrough(&ctrl_space));
     assert!(!should_preflight_passthrough(&left));
+}
+
+#[test]
+fn extended_flag_is_lparam_bit_24() {
+    // B05：专用导航键带扩展标志、小键盘数字键不带，语音触发靠它区分。
+    // 扫描码（bit 16..23）、重复位（bit 30）、抬起位（bit 31）都不算。
+    assert!(!is_extended(LPARAM(0)));
+    assert!(is_extended(LPARAM(1 << 24)));
+    assert!(!is_extended(LPARAM(0x4F << 16))); // 小键盘1 / End 同扫描码
+    assert!(is_extended(LPARAM((0x4F << 16) | (1 << 24)))); // 专用 End
+    assert!(!is_extended(LPARAM(1 << 30))); // 自动重复
+    assert!(is_extended(LPARAM((1 << 24) | (1 << 30) | (1 << 31))));
 }

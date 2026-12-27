@@ -155,7 +155,10 @@ pub struct TextService {
     voice_hotkey_snapshot: Cell<Option<VoiceHotkey>>,
     /// 修饰键先松开后，主键还按着：抑制主键的自动重复与抬起，
     /// 直到主键物理抬起，免得重复漏进应用（空格切输入法 / 字母串）。
-    voice_suppress_vk: Cell<Option<u32>>,
+    /// 存整个触发键而不是单个虚拟键：小键盘主键的报法随 NumLock /
+    /// 修饰键状态在数字键与导航键之间变，抑制要认全部物理报法，
+    /// 又不能误吃专用导航键（见 `VoiceHotkey::is_main_key`）。
+    voice_suppress: Cell<Option<VoiceHotkey>>,
 }
 
 thread_local! {
@@ -295,7 +298,7 @@ impl TextService {
             last_passthrough_key: Cell::new(None),
             voice_key_down: Cell::new(false),
             voice_hotkey_snapshot: Cell::new(None),
-            voice_suppress_vk: Cell::new(None),
+            voice_suppress: Cell::new(None),
         }
     }
 }
