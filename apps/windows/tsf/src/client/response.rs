@@ -1,6 +1,7 @@
 use qingjian_platform::protocol::{CaretEdit, Frame, IndicatorState, InputSettings, KeyOutcome};
 
 /// Server 对一次「同步中英模式」轮询的答复。
+#[derive(Debug)]
 pub struct ModeSyncReply {
     /// `Some(true)` 切英文、`Some(false)` 切中文；`None` 没有待处理的切换。
     pub english: Option<bool>,
