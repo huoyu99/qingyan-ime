@@ -41,7 +41,9 @@ impl OverlappedPipe {
 
     /// 发起一次重叠读写并等它完成 / 短等超时。`start` 只负责调
     /// `ReadFile` / `WriteFile` 把操作挂上，缓冲的借用活到本函数返回
-    /// （取消后也等到操作真正结束才返回，内核不会再碰缓冲）。
+    /// （取消后也等到操作真正结束才返回，内核不会再碰缓冲）。注意：
+    /// 取消后等完成这一步不受 `DeadlineStream` 总截止约束（保缓冲安全
+    /// 优先，通常立即结束），所以不宣称严格的总时长上限。
     fn transfer(
         &mut self,
         start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> windows::core::Result<()>,

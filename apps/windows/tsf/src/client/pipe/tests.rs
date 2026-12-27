@@ -8,7 +8,7 @@
 //! [`EngineClient::open`]（`OpenSession`）+ 空闲后第二请求。
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
@@ -31,7 +31,7 @@ use windows::Win32::System::Pipes::{
 use windows::core::{HRESULT, HSTRING};
 
 use qingjian_platform::pipe::{CLIENT_ACCESS, CLIENT_QOS, UserSid, pipe_sddl};
-use qingjian_platform::protocol::{ClientMessage, FieldGrade, SessionId, read_message};
+use qingjian_platform::protocol::{FieldGrade, SessionId};
 use qingjian_windows_server::{AssemblySpec, Router, RouterConfig, assembly, ipc};
 
 use super::super::{DeadlineStream, EngineClient};
@@ -115,8 +115,10 @@ fn sample_router() -> Router {
 }
 
 /// 旧路径诊断：最小权限客户端调 `SetNamedPipeHandleState(PIPE_NOWAIT)`，
-/// Server 端按生产 pump 首读（原 `File`、不重试）。无论签名是哪一种，
-/// 旧路径都不能完成一次会话；细节打进输出供 CI 日志判读，不靠猜。
+/// Server 端走真实 `ipc::serve` + `Router`。`SetState` 失败就记录 Win32
+/// 原码（旧 `connect_default` 到此丢弃句柄）；若成功，必须真走旧
+/// `EngineClient::open` + 空闲后第二请求与修复用例同权限对照，不能只
+/// sleep 后断言没消息。无论签名是哪一种，旧路径都不能完成可用会话。
 #[test]
 fn legacy_nowait_path_cannot_open_a_session_with_production_access() {
     let (name, mut server_file) = production_instance("legacy");
@@ -127,12 +129,9 @@ fn legacy_nowait_path_cannot_open_a_session_with_production_access() {
         connected_tx
             .send(state_before)
             .expect("report server state");
-        let started = Instant::now();
-        // 生产 pump 的首读形状：read_message 直接读原 File，错误即断开、不重试。
-        let outcome = read_message::<_, ClientMessage>(&mut server_file)
-            .map(|message| message.is_some())
-            .map_err(|error| error.to_string());
-        (state_before, started.elapsed(), outcome)
+        let mut router = sample_router();
+        let outcome = ipc::serve(&mut server_file, &mut router).map_err(|e| e.to_string());
+        (state_before, outcome)
     });
 
     // 旧 connect_default 的打开方式：最小权限、非重叠。
@@ -155,37 +154,53 @@ fn legacy_nowait_path_cannot_open_a_session_with_production_access() {
             None,
         )
     };
+    let set_error_code = set_result
+        .as_ref()
+        .err()
+        .map(|error| error.code().0 & 0xffff);
     let client_state_after = pipe_state(HANDLE(client.as_raw_handle()));
     eprintln!(
         "legacy diagnostic: client_access={CLIENT_ACCESS:#x} \
          server_state_before={:#x} client_state_before={:#x} \
-         set_named_pipe_handle_state={set_result:?} client_state_after={:#x}",
+         set_named_pipe_handle_state={set_result:?} set_error_code={set_error_code:?} \
+         client_state_after={:#x}",
         server_state_before.0, client_state_before.0, client_state_after.0
     );
-    match &set_result {
+    let legacy_usable = match set_result {
         // 旧 connect_default：调用失败即丢弃句柄，Server 只看到连接关闭。
-        Err(_) => drop(client),
-        // 调用若成功：Server 已在首读、客户端还没写 OpenSession，
-        // 空闲一小段时间看 Server 首读是否被非阻塞模式打断，再关闭。
-        Ok(()) => {
-            thread::sleep(Duration::from_millis(300));
+        Err(_) => {
             drop(client);
+            false
         }
-    }
-    let (server_state, first_read_elapsed, outcome) = server.join().expect("server thread");
+        // 调用若成功：真走旧 EngineClient::open，空闲后第二请求同修复用例对照。
+        Ok(()) => {
+            match EngineClient::open(DeadlineStream::new(client, IO_TIMEOUT), SessionId(2), None) {
+                Err(error) => {
+                    eprintln!("legacy diagnostic: EngineClient::open failed: {error:?}");
+                    false
+                }
+                Ok((mut legacy_client, _input)) => {
+                    thread::sleep(Duration::from_millis(300));
+                    let sync = legacy_client.sync_mode(true, FieldGrade::Ordinary, 1);
+                    eprintln!("legacy diagnostic: idle second request: {sync:?}");
+                    let usable = sync.is_ok();
+                    if usable {
+                        let _ = legacy_client.close();
+                    }
+                    usable
+                }
+            }
+        }
+    };
+    let (server_state, outcome) = server.join().expect("server thread");
     eprintln!(
-        "legacy diagnostic: server_state={:#x} server_first_read_elapsed={first_read_elapsed:?} \
-         server_first_read_outcome={outcome:?}",
+        "legacy diagnostic: server_state={:#x} server_serve_outcome={outcome:?} \
+         legacy_usable={legacy_usable}",
         server_state.0
     );
-    assert_ne!(
-        outcome,
-        Ok(true),
-        "legacy path must not deliver a session message"
-    );
     assert!(
-        set_result.is_err() || outcome.is_err() || outcome == Ok(false),
-        "legacy path unexpectedly usable: set={set_result:?} outcome={outcome:?}"
+        !legacy_usable,
+        "legacy PIPE_NOWAIT path unexpectedly usable with production access"
     );
 }
 
@@ -228,33 +243,104 @@ fn overlapped_client_opens_session_and_survives_idle() {
 }
 
 /// 无数据不冻：Server 不回话时读在总截止内报超时，而不是无限等。
+/// 20 个样本测 P95（截止 100ms），不只断言 <2s；取消后等操作结束保
+/// 缓冲安全，所以不宣称严格总上限，只要求 P95 不远超截止。
 #[test]
 fn overlapped_read_times_out_when_server_is_silent() {
-    let (name, server_file) = production_instance("silent");
+    let mut samples_ms: Vec<u128> = Vec::new();
+    for _ in 0..20 {
+        let (name, server_file) = production_instance("silent");
+        let server = thread::spawn(move || {
+            wait_client(&server_file);
+            // 拿着连接不读不写，直到客户端断开后首读 EOF。
+            let mut server_file = server_file;
+            let mut byte = [0u8; 1];
+            let _ = server_file.read(&mut byte);
+        });
+        let mut stream = DeadlineStream::new(
+            connect(&name).expect("overlapped connect"),
+            Duration::from_millis(100),
+        );
+        let started = Instant::now();
+        let error = stream
+            .read(&mut [0u8; 16])
+            .expect_err("silent server must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        samples_ms.push(started.elapsed().as_millis());
+        drop(stream);
+        server.join().expect("server thread");
+    }
+    samples_ms.sort_unstable();
+    // 最近秩 P95：ceil(0.95 * 20) = 第 19 个样本。
+    let p95 = samples_ms[18];
+    eprintln!("silent read timeout samples_ms={samples_ms:?} p95={p95}");
+    assert!(p95 < 500, "silent read P95 {p95}ms far beyond 100ms deadline");
+    assert!(
+        *samples_ms.last().expect("samples") < 2000,
+        "silent read max beyond 2s: {samples_ms:?}"
+    );
+}
+
+/// 写侧缓冲满：Server 不读时大写在截止内超时（部分传输后 would-block
+/// 重试到截止、流毒化），断开后新连接仍能开会话（重连路径）。
+#[test]
+fn overlapped_write_times_out_when_buffer_full_then_reconnects() {
+    let (name, server_file) = production_instance("write-full");
     let server = thread::spawn(move || {
         wait_client(&server_file);
-        // 拿着连接不读不写，直到客户端断开后首读 EOF。
+        // 不读，让 64 KiB 管道缓冲填满；客户端超时断开后再读到 EOF 退出。
+        thread::sleep(Duration::from_millis(800));
         let mut server_file = server_file;
-        let mut byte = [0u8; 1];
-        let _ = server_file.read(&mut byte);
+        let mut buf = [0u8; 8192];
+        loop {
+            match server_file.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
     });
-
     let mut stream = DeadlineStream::new(
         connect(&name).expect("overlapped connect"),
-        Duration::from_millis(200),
+        Duration::from_millis(300),
     );
     let started = Instant::now();
     let error = stream
-        .read(&mut [0u8; 16])
-        .expect_err("silent server must time out");
+        .write_all(&vec![b'x'; 4 * 1024 * 1024])
+        .expect_err("full pipe buffer must time out");
+    eprintln!(
+        "write-full diagnostic: error={error:?} elapsed={:?}",
+        started.elapsed()
+    );
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(
         started.elapsed() < Duration::from_secs(2),
-        "read must respect the deadline, took {:?}",
+        "write must respect the deadline, took {:?}",
         started.elapsed()
     );
     drop(stream);
     server.join().expect("server thread");
+
+    // 重连：新实例 + 真实 Server，开会话与空闲后第二请求照常。
+    let (name, mut server_file) = production_instance("reconnect");
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        let mut router = sample_router();
+        ipc::serve(&mut server_file, &mut router).map_err(|e| e.to_string())
+    });
+    let pipe = connect(&name).expect("reconnect overlapped");
+    let (mut client, _input) =
+        EngineClient::open(DeadlineStream::new(pipe, IO_TIMEOUT), SessionId(3), None)
+            .expect("reconnect OpenSession");
+    thread::sleep(Duration::from_millis(300));
+    client
+        .sync_mode(true, FieldGrade::Ordinary, 1)
+        .expect("reconnect second request after idle");
+    client.close().expect("reconnect close");
+    assert_eq!(
+        server.join().expect("server thread"),
+        Ok(()),
+        "reconnect serve loop must end cleanly"
+    );
 }
 
 /// 对端关闭报 EOF（`Ok(0)`），不是错误，帧边界分辨留给 codec。
