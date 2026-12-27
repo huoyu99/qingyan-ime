@@ -32,7 +32,7 @@ pub type PipeStream = DeadlineStream<PipeFile>;
 
 /// 非阻塞管道文件：`PIPE_NOWAIT` 下空读实测返回 `Ok(0)`（不是文档写的
 /// `ERROR_NO_DATA` 错误），与对端关闭的 EOF 长得一模一样。直接把 `File`
-/// 交给 [`DeadlineStream`]，等回包的第一读就会误判 EOF 断开——真管道
+/// 交给 `DeadlineStream`，等回包的第一读就会误判 EOF 断开——真管道
 /// 单测 echo/silent/reconnect 三例全挂在此（CI 实测，2026-12-27）。
 /// 这里在 `Ok(0)` 时用 `PeekNamedPipe` 分辨：连接还在（哪怕暂无数据）
 /// 报 `ERROR_NO_DATA` 让上层轮询到截止；peek 失败才是真断开，交回 EOF。
