@@ -8,10 +8,10 @@ use std::thread;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, PostMessageW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_CANCELMODE, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetForegroundWindow, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_CANCELMODE, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -32,7 +32,7 @@ const ID_STATUS_BAR: u32 = 4;
 const ID_SETTINGS: u32 = 5;
 const ID_DOWNLOAD: u32 = 6;
 const ID_SYMBOL_PANEL: u32 = 7;
-const ID_LEGACY_SETTINGS: u32 = 8;
+// ID 8 曾是「旧版设置…」：B07 起用户菜单只露新版设置，旧版仅保留协议应急路径，ID 不复用。
 
 /// 另起一条短命线程在 `menu.point` 弹出右键菜单；点中的项经 `on_status` 发回 Router 工人线程。
 pub(super) fn show(menu: IndicatorMenu, on_status: StatusEvents) {
@@ -104,7 +104,9 @@ fn track(state: &IndicatorMenu) -> Option<StatusEvent> {
     chosen
 }
 
-fn run_popup(owner: HWND, state: &IndicatorMenu) -> Option<StatusEvent> {
+/// 菜单项清单（`None` 是分隔线）。只露新版「设置…」：旧版设置不再进用户菜单，
+/// 应急回退走协议 `IndicatorCommand::OpenLegacySettings` / 开始菜单，不删旧模块。
+fn menu_items(state: &IndicatorMenu) -> Vec<Option<(u32, &'static str, MENU_ITEM_FLAGS)>> {
     let checked = |on: bool| if on { MF_CHECKED } else { MENU_ITEM_FLAGS(0) };
     let english_flags = if state.english_enabled {
         checked(state.english)
@@ -128,7 +130,11 @@ fn run_popup(owner: HWND, state: &IndicatorMenu) -> Option<StatusEvent> {
         )));
     }
     items.push(Some((ID_SETTINGS, "设置…", MENU_ITEM_FLAGS(0))));
-    items.push(Some((ID_LEGACY_SETTINGS, "旧版设置…", MENU_ITEM_FLAGS(0))));
+    items
+}
+
+fn run_popup(owner: HWND, state: &IndicatorMenu) -> Option<StatusEvent> {
+    let items = menu_items(state);
 
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     for item in items {
@@ -140,7 +146,17 @@ fn run_popup(owner: HWND, state: &IndicatorMenu) -> Option<StatusEvent> {
         };
     }
     // 微软 KB 135788：先设本进程助手窗为前台，再弹菜单，最后投 WM_NULL，确保点菜单外部立即收起。
-    let _ = unsafe { SetForegroundWindow(owner) };
+    // owner 是不可见助手窗，SetForegroundWindow 可能被前台限制拒绝；失败时菜单点外部不收起，
+    // 先把返回值与实际前台窗记进日志再定修法，不新增全局钩子、不抢宿主焦点。
+    let foreground_set = unsafe { SetForegroundWindow(owner) }.as_bool();
+    let owner_is_foreground = unsafe { GetForegroundWindow() } == owner;
+    if !foreground_set || !owner_is_foreground {
+        tracing::warn!(
+            foreground_set,
+            owner_is_foreground,
+            "indicator menu owner is not foreground; outside click may not dismiss the menu"
+        );
+    }
     let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN;
     let id = unsafe { TrackPopupMenuEx(menu, flags.0, state.point.0, state.point.1, owner, None) };
     let _ = unsafe { PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0)) };
@@ -160,7 +176,6 @@ fn map_menu_id(id: u32) -> Option<StatusEvent> {
         ID_PUNCTUATION => Some(StatusEvent::TogglePunctuation),
         ID_STATUS_BAR => Some(StatusEvent::ToggleStatusBar),
         ID_SETTINGS => Some(StatusEvent::OpenSettings),
-        ID_LEGACY_SETTINGS => Some(StatusEvent::OpenLegacySettings),
         ID_DOWNLOAD => Some(StatusEvent::OpenDownload),
         ID_SYMBOL_PANEL => Some(StatusEvent::OpenSymbolPanel),
         _ => None,
@@ -194,11 +209,34 @@ mod tests {
             Some(StatusEvent::OpenSymbolPanel)
         );
         assert_eq!(map_menu_id(ID_SETTINGS), Some(StatusEvent::OpenSettings));
-        assert_eq!(
-            map_menu_id(ID_LEGACY_SETTINGS),
-            Some(StatusEvent::OpenLegacySettings)
-        );
         assert_eq!(map_menu_id(ID_DOWNLOAD), Some(StatusEvent::OpenDownload));
         assert_eq!(map_menu_id(0), None);
+        // 退役的旧版设置 ID 8 不再映射到任何动作。
+        assert_eq!(map_menu_id(8), None);
+    }
+
+    #[test]
+    fn menu_items_expose_only_new_settings() {
+        for update_available in [false, true] {
+            let state = IndicatorMenu {
+                point: (0, 0),
+                english: false,
+                english_enabled: true,
+                full_width: true,
+                status_bar: true,
+                update_available,
+            };
+            let items = menu_items(&state);
+            let labels: Vec<&str> = items.iter().flatten().map(|(_, label, _)| *label).collect();
+            assert!(labels.contains(&"设置…"), "labels: {labels:?}");
+            assert!(
+                !labels.iter().any(|label| label.contains("旧版")),
+                "legacy settings must not reappear in the user menu: {labels:?}"
+            );
+            assert!(
+                items.iter().flatten().all(|(id, _, _)| *id != 8),
+                "retired legacy settings id must not be reused"
+            );
+        }
     }
 }
