@@ -274,7 +274,10 @@ fn overlapped_read_times_out_when_server_is_silent() {
     // 最近秩 P95：ceil(0.95 * 20) = 第 19 个样本。
     let p95 = samples_ms[18];
     eprintln!("silent read timeout samples_ms={samples_ms:?} p95={p95}");
-    assert!(p95 < 500, "silent read P95 {p95}ms far beyond 100ms deadline");
+    assert!(
+        p95 < 500,
+        "silent read P95 {p95}ms far beyond 100ms deadline"
+    );
     assert!(
         *samples_ms.last().expect("samples") < 2000,
         "silent read max beyond 2s: {samples_ms:?}"
