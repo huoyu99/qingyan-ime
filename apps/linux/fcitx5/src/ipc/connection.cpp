@@ -89,10 +89,11 @@ bool Connection::open() {
 #endif
     return true;
 }
-bool Connection::send(const nlohmann::json &message, nlohmann::json *response) {
+bool Connection::send(const nlohmann::json &message, nlohmann::json *response,
+                      std::optional<std::chrono::milliseconds> budget) {
     if (!connected()) return false;
     const auto started = Clock::now();
-    const auto deadline = started + timeout_;
+    const auto deadline = started + budget.value_or(timeout_);
     const char *stage = "write-prefix";
     const char *reason = "unknown";
     int systemError = 0;
