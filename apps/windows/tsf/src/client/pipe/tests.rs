@@ -31,7 +31,9 @@ use windows::Win32::System::Pipes::{
 use windows::core::{HRESULT, HSTRING};
 
 use qingjian_platform::pipe::{CLIENT_ACCESS, CLIENT_QOS, UserSid, pipe_sddl};
-use qingjian_platform::protocol::{FieldGrade, SessionId};
+use qingjian_platform::protocol::{
+    ClientMessage, FieldGrade, InputSettings, ServerMessage, SessionId, read_message, write_message,
+};
 use qingjian_windows_server::{AssemblySpec, Router, RouterConfig, assembly, ipc};
 
 use super::super::{DeadlineStream, EngineClient};
@@ -51,8 +53,15 @@ fn unique_name(tag: &str) -> String {
 
 /// 按生产参数建一个管道实例（名字唯一，免得与真 Server 或并行测试撞）。
 fn production_instance(tag: &str) -> (String, File) {
-    let me = UserSid::current().expect("current user sid");
     let name = unique_name(tag);
+    let file = production_instance_named(&name);
+    (name, file)
+}
+
+/// 按生产参数在指定名字上建实例：Server 终止后同名重建、客户端同名重连
+/// 的恢复用例靠它（生产管道名固定，重启的 Server 占回同一个名字）。
+fn production_instance_named(name: &str) -> File {
+    let me = UserSid::current().expect("current user sid");
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -70,7 +79,7 @@ fn production_instance(tag: &str) -> (String, File) {
     };
     let handle = unsafe {
         CreateNamedPipeW(
-            &HSTRING::from(name.as_str()),
+            &HSTRING::from(name),
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
@@ -81,7 +90,48 @@ fn production_instance(tag: &str) -> (String, File) {
         )
     };
     assert!(!handle.is_invalid(), "create pipe instance failed");
-    (name, unsafe { File::from_raw_handle(handle.0) })
+    unsafe { File::from_raw_handle(handle.0) }
+}
+
+/// 一条 Server 消息的完整帧字节（长度前缀 + JSON），半帧用例拿它切块发。
+fn frame_bytes(message: &ServerMessage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, message).expect("serialize server frame");
+    bytes
+}
+
+fn session_opened_frame(session: u64) -> Vec<u8> {
+    frame_bytes(&ServerMessage::SessionOpened {
+        session: SessionId(session),
+        input: InputSettings::default(),
+    })
+}
+
+/// 旧连接断掉后，在同一管道名上起真实 Server 并走完开会话 + 第二请求 +
+/// 关会话：Server 重启恢复的完整形状（不是换个新名字绕过去）。
+fn reconnect_same_name(name: &str, session: u64) {
+    let mut server_file = production_instance_named(name);
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        let mut router = sample_router();
+        ipc::serve(&mut server_file, &mut router).map_err(|e| e.to_string())
+    });
+    let pipe = connect(name).expect("reconnect on same pipe name");
+    let (mut client, _input) = EngineClient::open(
+        DeadlineStream::new(pipe, IO_TIMEOUT),
+        SessionId(session),
+        None,
+    )
+    .expect("reconnect OpenSession on same pipe name");
+    client
+        .sync_mode(true, FieldGrade::Ordinary, 1)
+        .expect("reconnect second request");
+    client.close().expect("reconnect close");
+    assert_eq!(
+        server.join().expect("server thread"),
+        Ok(()),
+        "reconnect serve loop must end cleanly"
+    );
 }
 
 /// 生产 Server 的等客户端：客户端抢先连上（`ERROR_PIPE_CONNECTED`）也算成功。
@@ -359,4 +409,296 @@ fn overlapped_read_reports_eof_when_peer_closes() {
     let mut buf = [0u8; 16];
     assert_eq!(stream.read(&mut buf).expect("peer close is EOF"), 0);
     server.join().expect("server thread");
+}
+
+/// 取消边界：连续取消的重叠读（每次短等后 `CancelIoEx`）不能吃掉或写坏
+/// 之后才到的数据，同一缓冲跨轮复用也不能串上一轮的残字节。Server 静默
+/// 期间每轮读都应报 would-block（232），放行后两段已知图案逐字节对上。
+#[test]
+fn cancelled_reads_do_not_lose_or_corrupt_late_data() {
+    let (name, server_file) = production_instance("cancel-late");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let first: Vec<u8> = (0..=255u8).collect();
+    let second: Vec<u8> = (0..=255u8).rev().collect();
+    let server = thread::spawn({
+        let first = first.clone();
+        let second = second.clone();
+        move || {
+            wait_client(&server_file);
+            release_rx.recv().expect("release signal");
+            let mut server_file = server_file;
+            server_file.write_all(&first).expect("write first");
+            server_file.write_all(&second).expect("write second");
+            // 等客户端读完断开，再退出，免得写完立刻关把数据截了。
+            let mut byte = [0u8; 1];
+            let _ = server_file.read(&mut byte);
+        }
+    });
+
+    let mut pipe = connect(&name).expect("overlapped connect");
+    let mut buf = [0xAAu8; 256];
+    for round in 0..20 {
+        let error = pipe
+            .read(&mut buf)
+            .expect_err("silent server read must would-block after cancel");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(232),
+            "cancelled read round {round} must report ERROR_NO_DATA, got {error:?}"
+        );
+        assert!(
+            buf.iter().all(|byte| *byte == 0xAA),
+            "cancelled read round {round} touched the buffer"
+        );
+    }
+    release_tx.send(()).expect("release server");
+    for (label, expected) in [("first", &first), ("second", &second)] {
+        buf.fill(0xAA);
+        let mut filled = 0;
+        let started = Instant::now();
+        while filled < buf.len() {
+            match pipe.read(&mut buf[filled..]) {
+                Ok(0) => panic!("{label} pattern hit EOF at {filled} bytes"),
+                Ok(read) => filled += read,
+                Err(error) if error.raw_os_error() == Some(232) => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(2),
+                        "{label} pattern not delivered within 2s"
+                    );
+                }
+                Err(error) => panic!("{label} pattern read failed: {error:?}"),
+            }
+        }
+        assert_eq!(&buf[..], &expected[..], "{label} pattern corrupted");
+    }
+    drop(pipe);
+    server.join().expect("server thread");
+}
+
+/// 半帧重组：回包的长度前缀与帧体被切成小块、块间停顿，生产客户端
+/// （`EngineClient::open` + `DeadlineStream`）仍应拼出完整帧，且下一帧
+/// （关会话）边界对齐、Server 能正常解析。
+#[test]
+fn half_frame_reply_is_reassembled_then_session_continues() {
+    let (name, server_file) = production_instance("half-frame");
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        let mut server_file = server_file;
+        let request: ClientMessage = read_message(&mut server_file)
+            .expect("read OpenSession")
+            .expect("OpenSession present");
+        assert!(
+            matches!(request, ClientMessage::OpenSession { session, .. } if session == SessionId(11)),
+            "unexpected first request: {request:?}"
+        );
+        let frame = session_opened_frame(11);
+        // 长度前缀切 1+2+1，帧体切两半，块间停顿逼客户端多轮取消重试。
+        let body_mid = 4 + (frame.len() - 4) / 2;
+        for chunk in [
+            &frame[..1],
+            &frame[1..3],
+            &frame[3..4],
+            &frame[4..body_mid],
+            &frame[body_mid..],
+        ] {
+            server_file.write_all(chunk).expect("write frame chunk");
+            thread::sleep(Duration::from_millis(30));
+        }
+        let next: ClientMessage = read_message(&mut server_file)
+            .expect("read CloseSession")
+            .expect("CloseSession present");
+        assert!(
+            matches!(next, ClientMessage::CloseSession { session } if session == SessionId(11)),
+            "frame boundary lost after half-frame reply: {next:?}"
+        );
+    });
+
+    let pipe = connect(&name).expect("overlapped connect");
+    let (client, _input) =
+        EngineClient::open(DeadlineStream::new(pipe, IO_TIMEOUT), SessionId(11), None)
+            .expect("OpenSession over half-frame reply");
+    client.close().expect("close after half-frame reply");
+    server.join().expect("server thread");
+}
+
+/// 短写：载荷远大于 64 KiB 管道缓冲、Server 慢读时，生产流的单次写会
+/// 短写返回；逐段续写后 Server 收到的字节必须与发出的一字不差。
+#[test]
+fn short_writes_deliver_large_payload_intact() {
+    let payload: Vec<u8> = (0..1024 * 1024usize).map(|i| (i % 251) as u8).collect();
+    let (name, server_file) = production_instance("short-write");
+    let server = thread::spawn({
+        let expected_len = payload.len();
+        move || {
+            wait_client(&server_file);
+            let mut server_file = server_file;
+            let mut received = Vec::with_capacity(expected_len);
+            let mut chunk = [0u8; 4096];
+            while received.len() < expected_len {
+                let read = server_file.read(&mut chunk).expect("server read");
+                assert!(read > 0, "server hit EOF at {} bytes", received.len());
+                received.extend_from_slice(&chunk[..read]);
+                thread::sleep(Duration::from_millis(1));
+            }
+            received
+        }
+    });
+
+    let mut stream = DeadlineStream::new(connect(&name).expect("overlapped connect"), IO_TIMEOUT);
+    let started = Instant::now();
+    let mut sent = 0;
+    let mut calls = 0;
+    let mut partials = 0;
+    while sent < payload.len() {
+        let written = stream
+            .write(&payload[sent..])
+            .expect("short-write continuation");
+        assert!(written > 0, "write returned 0 at {sent} bytes");
+        calls += 1;
+        if written < payload.len() - sent {
+            partials += 1;
+        }
+        sent += written;
+    }
+    eprintln!(
+        "short-write diagnostic: calls={calls} partials={partials} elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(partials >= 1, "1 MiB over a 64 KiB buffer must short-write");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "short writes exceeded the call deadline: {:?}",
+        started.elapsed()
+    );
+    drop(stream);
+    assert_eq!(
+        server.join().expect("server thread"),
+        payload,
+        "server received corrupted payload"
+    );
+}
+
+/// Server 半帧终止：回包发一半就断，客户端开会话应立刻报半帧错误
+/// （不是干净关闭、不是挂满截止），随后同名新 Server 能正常重连。
+#[test]
+fn server_terminating_mid_frame_errors_then_same_name_recovers() {
+    let (name, server_file) = production_instance("mid-frame-kill");
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        let mut server_file = server_file;
+        let _request: ClientMessage = read_message(&mut server_file)
+            .expect("read OpenSession")
+            .expect("OpenSession present");
+        let frame = session_opened_frame(12);
+        server_file
+            .write_all(&frame[..frame.len() / 2])
+            .expect("write half frame");
+        // 句柄随线程结束 drop：Server 进程终止的等价形状。
+    });
+
+    let pipe = connect(&name).expect("overlapped connect");
+    let started = Instant::now();
+    let error = match EngineClient::open(DeadlineStream::new(pipe, IO_TIMEOUT), SessionId(12), None)
+    {
+        Ok(_) => panic!("half-frame termination must fail the open"),
+        Err(error) => error,
+    };
+    eprintln!("mid-frame kill diagnostic: error={error:?}");
+    assert!(
+        format!("{error:?}").contains("UnexpectedEof"),
+        "half-frame termination must surface UnexpectedEof, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "half-frame termination hung the client: {:?}",
+        started.elapsed()
+    );
+    server.join().expect("server thread");
+    reconnect_same_name(&name, 13);
+}
+
+/// Server 在请求途中终止：已开会话的下一次调用应立刻报关闭（不等满
+/// 截止），随后同名新 Server 能正常重连开会话。
+#[test]
+fn server_terminating_mid_call_errors_then_same_name_recovers() {
+    let (name, server_file) = production_instance("mid-call-kill");
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        let mut server_file = server_file;
+        let _request: ClientMessage = read_message(&mut server_file)
+            .expect("read OpenSession")
+            .expect("OpenSession present");
+        server_file
+            .write_all(&session_opened_frame(14))
+            .expect("write SessionOpened");
+        let _request: ClientMessage = read_message(&mut server_file)
+            .expect("read SyncMode")
+            .expect("SyncMode present");
+        // 不回话直接断：Server 在处理途中终止。
+    });
+
+    let pipe = connect(&name).expect("overlapped connect");
+    let (mut client, _input) =
+        EngineClient::open(DeadlineStream::new(pipe, IO_TIMEOUT), SessionId(14), None)
+            .expect("OpenSession before kill");
+    let started = Instant::now();
+    let error = client
+        .sync_mode(true, FieldGrade::Ordinary, 1)
+        .expect_err("mid-call termination must fail the call");
+    eprintln!("mid-call kill diagnostic: error={error:?}");
+    assert!(
+        format!("{error:?}").contains("Closed"),
+        "frame-boundary termination must surface Closed, got {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "mid-call termination hung the client: {:?}",
+        started.elapsed()
+    );
+    drop(client);
+    server.join().expect("server thread");
+    reconnect_same_name(&name, 15);
+}
+
+/// 超时毒化边界（真实管道）：静默 Server 让读超时后，同一条流的后续
+/// 读 / 写立刻 BrokenPipe、不再碰管道；断开后同名新 Server 正常重连。
+#[test]
+fn timed_out_stream_is_poisoned_then_same_name_recovers() {
+    let (name, server_file) = production_instance("poison-reconnect");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        release_rx.recv().expect("release signal");
+        // drop 句柄：静默 Server 终止。
+    });
+
+    let mut stream = DeadlineStream::new(
+        connect(&name).expect("overlapped connect"),
+        Duration::from_millis(150),
+    );
+    let error = stream
+        .read(&mut [0u8; 16])
+        .expect_err("silent server must time out");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let started = Instant::now();
+    assert_eq!(
+        stream.write_all(b"x").expect_err("poisoned write").kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        stream
+            .read(&mut [0u8; 16])
+            .expect_err("poisoned read")
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "poisoned stream must fail immediately, took {:?}",
+        started.elapsed()
+    );
+    drop(stream);
+    release_tx.send(()).expect("release server");
+    server.join().expect("server thread");
+    reconnect_same_name(&name, 16);
 }
