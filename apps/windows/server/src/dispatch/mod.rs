@@ -234,6 +234,11 @@ pub struct Router {
     /// 正在进行的这一段语音是哪条路触发的（键盘 / 右键）；不在语音中为 `None`。
     voice_trigger: Option<voice::VoiceTrigger>,
 
+    /// 正在进行的这一段语音绑定的字段（会话 + 开录时代次）：
+    /// 交付时当前代次与它对不上（字段已换）就整份丢弃，
+    /// 不靠 Poll / SyncMode 的作废时序兜底。段结束 / 作废时清。
+    voice_field: Option<(SessionId, u64)>,
+
     /// Finishing 期间又按下并仍按住的触发（会话、来源、锚点）：
     /// 这一段交付后若还按住，立刻开新一段，不吞掉用户这句话；
     /// 期间松开就清掉（见 `dispatch::voice`）。
@@ -317,6 +322,7 @@ impl Router {
             voice_prompt_anchor_wait: None,
             mouse_hook: crate::voice::MouseHook::new(),
             voice_trigger: None,
+            voice_field: None,
             voice_retrigger: None,
             applied_voice: None,
             voice_mouse_foreground_pid: None,

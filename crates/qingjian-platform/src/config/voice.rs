@@ -79,18 +79,23 @@ impl VoiceHotkey {
         }
     }
 
-    /// 小键盘数字的虚拟键（VK_NUMPAD0 起）：显示写 numN，小键盘
-    /// 按下也要能触发，不能只有主键盘数字行认。
+    /// 小键盘主键的虚拟键（数字是 `VK_NUMPAD0` 起、句号是 `VK_DECIMAL`）：
+    /// 显示写 numN，小键盘按下也要能触发，不能只有主键盘区认。
+    /// NumLock 开着时小键盘数字 / 句号报这个；NumLock 关着按住 Shift 也报这个
+    /// （Shift 临时反转 NumLock）。
     fn numpad_key(self) -> Option<u32> {
         match self.key {
             VoiceKey::Char(key) if key.is_ascii_digit() => Some(0x60 + u32::from(key as u8 - b'0')),
+            VoiceKey::Char('.') => Some(0x6E), // VK_DECIMAL
             _ => None,
         }
     }
 
-    /// 按住 Ctrl 时小键盘数字在 Windows 上报的是导航键
-    /// （Ctrl+小键盘1 = End、2 = Down、7 = Home……），也要认。
-    fn numpad_ctrl_key(self) -> Option<u32> {
+    /// 小键盘键在 Windows 上报的导航键虚拟键：NumLock 关着时小键盘
+    /// 1 就是 End、7 就是 Home、句号就是 Delete；NumLock 开着按住 Ctrl
+    /// 也报这一套（Ctrl+小键盘1 = End）。光看虚拟键与专用导航区同码，
+    /// 物理区分靠扩展键标志，见 [`Self::is_main_key`]。
+    fn numpad_nav_key(self) -> Option<u32> {
         match self.key {
             VoiceKey::Char('0') => Some(0x2D), // Insert
             VoiceKey::Char('1') => Some(0x23), // End
@@ -102,25 +107,37 @@ impl VoiceHotkey {
             VoiceKey::Char('7') => Some(0x24), // Home
             VoiceKey::Char('8') => Some(0x26), // Up
             VoiceKey::Char('9') => Some(0x21), // PageUp
+            VoiceKey::Char('.') => Some(0x2E), // Delete
             _ => None,
         }
     }
 
-    /// 按键是否命中这个组合：虚拟键 + 物理修饰键（不含 Caps / 中英模式两个状态位）。
-    pub fn matches(self, event: &KeyEvent) -> bool {
-        (event.virtual_key == self.virtual_key()
-            || self.numpad_key() == Some(event.virtual_key)
-            || (self.modifiers.control && self.numpad_ctrl_key() == Some(event.virtual_key)))
+    /// 这个虚拟键是不是触发键的主键的物理按下 / 抬起。`extended` 是
+    /// Windows 击键 `lParam` 的扩展键标志（bit 24）：专用导航区的
+    /// Insert / Delete / Home / End / PageUp / PageDown / 方向键带这个
+    /// 标志，小键盘数字键不带。导航虚拟键只认不带标志的那记——那是
+    /// 小键盘键在 NumLock 关 / 按住 Ctrl 时的报法；带标志的是专用
+    /// 导航键，用户按 Ctrl+End 是要去文末，不能误开录音（B05）。
+    /// 主键盘区与小键盘数字虚拟键本身已能区分物理键，不看标志。
+    pub fn is_main_key(self, virtual_key: u32, extended: bool) -> bool {
+        virtual_key == self.virtual_key()
+            || self.numpad_key() == Some(virtual_key)
+            || (!extended && self.numpad_nav_key() == Some(virtual_key))
+    }
+
+    /// 按键是否命中这个组合：主键（[`Self::is_main_key`]，含小键盘
+    /// 物理区分）+ 物理修饰键（不含 Caps / 中英模式两个状态位）。
+    pub fn matches(self, event: &KeyEvent, extended: bool) -> bool {
+        self.is_main_key(event.virtual_key, extended)
             && event.modifiers.chord() == KeyModifiers::from(self.modifiers)
     }
 
-    /// 抬起这个虚拟键算不算松开触发键：主键抬起算，任一修饰键抬起也算
+    /// 抬起这个键算不算松开触发键：主键抬起算（小键盘抬起时报的
+    /// 虚拟键随当时 NumLock / Ctrl 状态在数字键与导航键之间变，
+    /// 两种报法都认，专用导航键的抬起不算），任一修饰键抬起也算
     /// （先松 Ctrl 再松空格一样是说完了）。左右修饰键都认。
-    pub fn is_release_key(self, virtual_key: u32) -> bool {
-        if virtual_key == self.virtual_key()
-            || self.numpad_key() == Some(virtual_key)
-            || (self.modifiers.control && self.numpad_ctrl_key() == Some(virtual_key))
-        {
+    pub fn is_release_key(self, virtual_key: u32, extended: bool) -> bool {
+        if self.is_main_key(virtual_key, extended) {
             return true;
         }
         // VK_SHIFT / VK_CONTROL / VK_MENU / VK_LWIN 与各自的左右变体。
@@ -320,11 +337,104 @@ mod tests {
     #[test]
     fn release_key_covers_main_and_modifiers() {
         let hotkey = VoiceHotkey::DEFAULT;
-        assert!(hotkey.is_release_key(0x20)); // 空格
-        assert!(hotkey.is_release_key(0x11)); // Ctrl
-        assert!(hotkey.is_release_key(0xA3)); // 右 Ctrl
-        assert!(hotkey.is_release_key(0x10)); // Shift 在缺省组合里
-        assert!(!hotkey.is_release_key(b'A' as u32));
+        assert!(hotkey.is_release_key(0x20, false)); // 空格
+        assert!(hotkey.is_release_key(0x11, false)); // Ctrl
+        assert!(hotkey.is_release_key(0xA3, true)); // 右 Ctrl（扩展键）
+        assert!(hotkey.is_release_key(0x10, false)); // Shift 在缺省组合里
+        assert!(!hotkey.is_release_key(b'A' as u32, false));
+    }
+
+    fn key_event(virtual_key: u32, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(virtual_key, None, modifiers)
+    }
+
+    /// B05：小键盘数字与专用导航键物理区分。同一导航虚拟键，
+    /// 不带扩展标志的是小键盘键（NumLock 关 / 按住 Ctrl 时的报法），
+    /// 带标志的是专用导航区，不能误触发、误松开。
+    #[test]
+    fn numpad_digit_is_distinguished_from_dedicated_nav_key() {
+        // (数字, 小键盘导航报法的虚拟键)：Insert/End/Down/PageDown/Left/
+        // Clear/Right/Home/Up/PageUp
+        let nav = [0x2D, 0x23, 0x28, 0x22, 0x25, 0x0C, 0x27, 0x24, 0x26, 0x21];
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        for (digit, nav_vk) in nav.iter().enumerate() {
+            let hotkey: VoiceHotkey = format!("ctrl+{digit}").parse().unwrap();
+            // 主键盘数字行、NumLock 开的小键盘、Ctrl / NumLock 关时
+            // 小键盘的导航报法（不带扩展标志）：都触发。
+            for vk in [0x30 + digit as u32, 0x60 + digit as u32, *nav_vk] {
+                assert!(
+                    hotkey.matches(&key_event(vk, ctrl), false),
+                    "ctrl+{digit} vk={vk:#x}"
+                );
+                assert!(hotkey.is_main_key(vk, false), "ctrl+{digit} vk={vk:#x}");
+                assert!(hotkey.is_release_key(vk, false), "ctrl+{digit} vk={vk:#x}");
+            }
+            // 专用导航键（带扩展标志）：Ctrl+End / Ctrl+Home 等不触发，
+            // 录音中按下 / 抬起它也不算松开触发键。
+            assert!(
+                !hotkey.matches(&key_event(*nav_vk, ctrl), true),
+                "ctrl+{digit} 专用导航键 vk={nav_vk:#x}"
+            );
+            assert!(!hotkey.is_main_key(*nav_vk, true));
+            assert!(!hotkey.is_release_key(*nav_vk, true));
+        }
+    }
+
+    #[test]
+    fn numpad_forms_follow_numlock_and_modifiers() {
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            ctrl: true,
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        let shift = KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        };
+        let ctrl1: VoiceHotkey = "ctrl+1".parse().unwrap();
+        // NumLock 关着单按小键盘1（End 报法、无修饰键）不触发：组合对不上。
+        assert!(!ctrl1.matches(&key_event(0x23, KeyModifiers::default()), false));
+        // Ctrl+Shift+小键盘1 无论报数字键还是导航键都触发，专用 End 不触发。
+        let ctrl_shift1: VoiceHotkey = "ctrl+shift+1".parse().unwrap();
+        assert!(ctrl_shift1.matches(&key_event(0x61, ctrl_shift), false));
+        assert!(ctrl_shift1.matches(&key_event(0x23, ctrl_shift), false));
+        assert!(!ctrl_shift1.matches(&key_event(0x23, ctrl_shift), true));
+        // Shift+小键盘1（NumLock 开、或关着被 Shift 反转）报数字键，触发；
+        // Shift+专用 End 不触发。
+        let shift1: VoiceHotkey = "shift+1".parse().unwrap();
+        assert!(shift1.matches(&key_event(0x61, shift), false));
+        assert!(!shift1.matches(&key_event(0x23, shift), true));
+        // 修饰键先松开后小键盘1 还按着：重复报法随 NumLock 变
+        // （数字键 / 导航键），抑制判定两种都认，专用 End 不认。
+        assert!(ctrl1.is_main_key(0x61, false));
+        assert!(ctrl1.is_main_key(0x23, false));
+        assert!(!ctrl1.is_main_key(0x23, true));
+        assert!(ctrl1.matches(&key_event(0x31, ctrl), false)); // 主键盘 1 照常
+    }
+
+    #[test]
+    fn numpad_period_is_distinguished_from_dedicated_delete() {
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        };
+        let hotkey: VoiceHotkey = "ctrl+.".parse().unwrap();
+        // 主键盘句号、小键盘句号（VK_DECIMAL）、小键盘句号的
+        // Delete 报法（不带扩展标志）：都触发。
+        for vk in [0xBE, 0x6E, 0x2E] {
+            assert!(hotkey.matches(&key_event(vk, ctrl), false), "vk={vk:#x}");
+            assert!(hotkey.is_release_key(vk, false), "vk={vk:#x}");
+        }
+        // 专用 Delete（带扩展标志）不触发、也不算松开。
+        assert!(!hotkey.matches(&key_event(0x2E, ctrl), true));
+        assert!(!hotkey.is_release_key(0x2E, true));
     }
 
     #[test]

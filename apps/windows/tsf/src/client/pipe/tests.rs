@@ -6,6 +6,8 @@
 //! 「`SetNamedPipeHandleState` 因权限不足失败」与「模式切到实例级、
 //! Server 空闲读被 232 断开」两种签名；修复用例走真实
 //! [`EngineClient::open`]（`OpenSession`）+ 空闲后第二请求。
+//! B02 多轮压力用例在同一管道名上反复重建，把背压、取消、部分
+//! 传输与精确字节叠在同一轮里，预算仍用生产 `IO_TIMEOUT` 不放宽。
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -107,12 +109,11 @@ fn session_opened_frame(session: u64) -> Vec<u8> {
     })
 }
 
-/// 旧连接断掉后，在同一管道名上起真实 Server 并走完开会话 + 第二请求 +
-/// 关会话：Server 重启恢复的完整形状（不是换个新名字绕过去）。
-fn reconnect_same_name(name: &str, session: u64) {
-    // 旧 Server 句柄 drop 后实例拆除是异步的：同名立刻重建+连接时，客户端
-    // 可能连上正在拆除的旧实例，hello 写/读到 PipeClosed。先排空旧实例
-    // （连上就断、直到名字无人监听），再建新实例，消除拆除竞态。
+/// 同名重建前排空正在拆除的旧实例：旧 Server 句柄 drop 后实例拆除是
+/// 异步的，同名立刻重建+连接时，客户端可能连上正在拆除的旧实例，
+/// hello 写/读到 PipeClosed。连上就断、直到名字无人监听，再建新实例，
+/// 消除拆除竞态。多轮同名压力用例每轮之间也靠它。
+fn drain_same_name(name: &str) {
     let drain_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < drain_deadline {
         match connect(name) {
@@ -123,6 +124,12 @@ fn reconnect_same_name(name: &str, session: u64) {
             Err(_) => break,
         }
     }
+}
+
+/// 旧连接断掉后，在同一管道名上起真实 Server 并走完开会话 + 第二请求 +
+/// 关会话：Server 重启恢复的完整形状（不是换个新名字绕过去）。
+fn reconnect_same_name(name: &str, session: u64) {
+    drain_same_name(name);
     let mut server_file = production_instance_named(name);
     let server = thread::spawn(move || {
         wait_client(&server_file);
@@ -145,6 +152,92 @@ fn reconnect_same_name(name: &str, session: u64) {
         Ok(()),
         "reconnect serve loop must end cleanly"
     );
+}
+
+/// 确定性伪随机图案：种子与长度都进状态，重复 / 错位 / 截断任何一段
+/// 都会让逐字节比对在具体偏移上失败，而不是只对上长度或校验和。
+fn stress_payload(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed ^ (len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (0..len)
+        .map(|index| {
+            // xorshift64*：无外部依赖、跨轮可复现。
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let mixed = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((mixed >> 56) as u8) ^ (index as u8) ^ ((index >> 8) as u8)
+        })
+        .collect()
+}
+
+/// 精确字节断言：长度先对齐，再报第一个不一致的偏移与两边的值，
+/// 避免 `assert_eq!` 把几百 KiB 图案整段打进失败日志。
+fn assert_exact_bytes(label: &str, expected: &[u8], actual: &[u8]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: length mismatch, expected {} bytes, got {}",
+        expected.len(),
+        actual.len()
+    );
+    if let Some(offset) = expected
+        .iter()
+        .zip(actual.iter())
+        .position(|(want, got)| want != got)
+    {
+        panic!(
+            "{label}: first mismatch at offset {offset}: expected {:#04x}, got {:#04x}",
+            expected[offset], actual[offset]
+        );
+    }
+}
+
+/// 逐段写完整段并统计短写：返回（调用次数，短写次数，单次最大字节）。
+/// 单次上限断言锁住重叠写的切段不变量（见 `overlapped` 的
+/// `MAX_WRITE_CHUNK`）：段大于管道缓冲时取消可能部分入缓冲却报未写，
+/// 重发即重复字节，精确比对之外这里先把形状钉死。
+fn write_counting(stream: &mut impl Write, payload: &[u8], label: &str) -> (usize, usize, usize) {
+    let mut sent = 0;
+    let mut calls = 0;
+    let mut partials = 0;
+    let mut max_written = 0;
+    while sent < payload.len() {
+        let written = stream
+            .write(&payload[sent..])
+            .unwrap_or_else(|error| panic!("{label}: write failed at {sent} bytes: {error:?}"));
+        assert!(written > 0, "{label}: write returned 0 at {sent} bytes");
+        assert!(
+            written <= 8192,
+            "{label}: single write of {written} bytes exceeds the 8192 chunk cap"
+        );
+        calls += 1;
+        if written < payload.len() - sent {
+            partials += 1;
+        }
+        max_written = max_written.max(written);
+        sent += written;
+    }
+    (calls, partials, max_written)
+}
+
+/// 逐段读满缓冲并统计部分读：返回（调用次数，部分读次数）。
+/// EOF 提前到达直接失败并报已读字节数，不把截断当成功。
+fn read_counting(stream: &mut impl Read, buf: &mut [u8], label: &str) -> (usize, usize) {
+    let mut filled = 0;
+    let mut calls = 0;
+    let mut partials = 0;
+    while filled < buf.len() {
+        let read = stream
+            .read(&mut buf[filled..])
+            .unwrap_or_else(|error| panic!("{label}: read failed at {filled} bytes: {error:?}"));
+        assert!(read > 0, "{label}: EOF at {filled} of {} bytes", buf.len());
+        calls += 1;
+        if read < buf.len() - filled {
+            partials += 1;
+        }
+        filled += read;
+    }
+    (calls, partials)
 }
 
 /// 生产 Server 的等客户端：客户端抢先连上（`ERROR_PIPE_CONNECTED`）也算成功。
@@ -719,4 +812,365 @@ fn timed_out_stream_is_poisoned_then_same_name_recovers() {
     release_tx.send(()).expect("release server");
     server.join().expect("server thread");
     reconnect_same_name(&name, 16);
+}
+
+/// 多轮组合压力（B02）：同一管道名连续 6 轮重建，每轮把背压、取消、
+/// 部分传输、精确字节叠在一起走，而不是只放大负载或放宽预算——
+/// 写 + 回读仍共用生产 `IO_TIMEOUT`（2 秒）一个窗口，逐轮断言不超。
+/// 每轮形状都不同：载荷 / 回包长度跨 64 KiB 缓冲的整数倍 ±1 与
+/// 切段边界、图案种子、Server 慢读尺寸表、回包切块与停顿节奏、
+/// 是否先让缓冲填满再排空，全部随轮次轮换。任一轮取消吃字节、
+/// 短写重复、部分读错位或同名重建串到旧实例，精确比对都会在
+/// 具体轮次 / 偏移上失败。最后一轮后同名起真实 Server 开会话，
+/// 证明压力轮次之后生产路径仍通。
+#[test]
+fn backpressure_cancel_partial_exact_bytes_same_name_rounds() {
+    let name = unique_name("stress-rounds");
+    // （上行载荷，回包）长度表：都大于 64 KiB 缓冲逼出背压，
+    // 且逐轮落在缓冲 / 切段边界的不同侧。
+    let rounds = [
+        (128 * 1024 + 1, 96 * 1024 + 13),
+        (192 * 1024 - 1, 64 * 1024 + 1),
+        (160 * 1024 + 8191, 128 * 1024 - 1),
+        (128 * 1024 - 8191, 80 * 1024 + 4093),
+        (224 * 1024 + 1, 96 * 1024 - 13),
+        (192 * 1024 + 13, 112 * 1024 + 1),
+    ];
+    for (round, (payload_len, reply_len)) in rounds.into_iter().enumerate() {
+        if round > 0 {
+            drain_same_name(&name);
+        }
+        let payload = stress_payload(0xB02_0001 ^ round as u64, payload_len);
+        let reply = stress_payload(0xB02_8001 ^ round as u64, reply_len);
+        let server_file = production_instance_named(&name);
+        let server = thread::spawn({
+            let reply = reply.clone();
+            move || {
+                wait_client(&server_file);
+                // 奇数轮先不读，让上行缓冲真正填满再排空（背压峰值）；
+                // 偶数轮立刻慢读，背压与排空交叠。
+                if round % 2 == 1 {
+                    thread::sleep(Duration::from_millis(60));
+                }
+                let mut server_file = server_file;
+                // 慢读：尺寸表含 1 字节读，轮换起点随轮次移，
+                // 部分传输的切分点每轮都不同。
+                let read_sizes = [4093usize, 1, 8191, 997];
+                let mut received = Vec::with_capacity(payload_len);
+                let mut reads = 0usize;
+                while received.len() < payload_len {
+                    let want = read_sizes[(round + reads) % read_sizes.len()]
+                        .min(payload_len - received.len());
+                    let mut chunk = vec![0u8; want];
+                    let read = server_file.read(&mut chunk).expect("server slow read");
+                    assert!(
+                        read > 0,
+                        "round {round}: server EOF at {} of {payload_len} bytes",
+                        received.len()
+                    );
+                    received.extend_from_slice(&chunk[..read]);
+                    reads += 1;
+                    if reads % 4 == 0 {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                // 回包切小块发，块间停顿超过单次重叠读的短等（10ms），
+                // 逼客户端读侧反复取消重试；停顿节奏随轮次轮换。
+                let reply_sizes = [1usize, 3, 4093, 8191, 997];
+                let mut sent = 0usize;
+                let mut writes = 0usize;
+                while sent < reply.len() {
+                    let want =
+                        reply_sizes[(round + writes) % reply_sizes.len()].min(reply.len() - sent);
+                    server_file
+                        .write_all(&reply[sent..sent + want])
+                        .expect("server reply chunk");
+                    sent += want;
+                    writes += 1;
+                    if writes % 8 == 0 {
+                        thread::sleep(Duration::from_millis(30));
+                    } else if writes % 4 == 0 {
+                        thread::sleep(Duration::from_millis(12));
+                    }
+                }
+                // 等客户端确认收满再关：写完立刻 drop 可能截掉
+                // 还在管道缓冲里的回包尾部（与取消用例同理）。
+                let mut ack = [0u8; 1];
+                server_file.read_exact(&mut ack).expect("read client ack");
+                assert_eq!(ack, [0x5A], "round {round}: ack byte corrupted");
+                received
+            }
+        });
+
+        let mut pipe = connect(&name).expect("stress connect on same pipe name");
+        // 先裸跑取消读：Server 还没回话，每次重叠读短等后取消，
+        // 必须报 would-block 且不碰缓冲，之后的数据不能被吃掉。
+        let mut probe = [0xAAu8; 256];
+        for cancel in 0..8 {
+            let error = pipe
+                .read(&mut probe)
+                .expect_err("silent round must would-block after cancel");
+            assert_eq!(
+                error.raw_os_error(),
+                Some(232),
+                "round {round} cancel {cancel} must report ERROR_NO_DATA, got {error:?}"
+            );
+            assert!(
+                probe.iter().all(|byte| *byte == 0xAA),
+                "round {round} cancel {cancel} touched the buffer"
+            );
+        }
+
+        // 生产形状：写 + 回读共用 IO_TIMEOUT 一个窗口，不放宽。
+        let mut stream = DeadlineStream::new(pipe, IO_TIMEOUT);
+        let started = Instant::now();
+        let (write_calls, write_partials, max_written) =
+            write_counting(&mut stream, &payload, "stress upload");
+        let mut received_reply = vec![0xAAu8; reply_len];
+        let (read_calls, read_partials) =
+            read_counting(&mut stream, &mut received_reply, "stress reply");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "stress round {round}: payload={payload_len} reply={reply_len} \
+             write_calls={write_calls} write_partials={write_partials} \
+             max_written={max_written} read_calls={read_calls} \
+             read_partials={read_partials} elapsed={elapsed:?}"
+        );
+        assert!(
+            write_partials >= 1 && read_partials >= 1,
+            "round {round}: both directions must partial-transfer \
+             (write_partials={write_partials}, read_partials={read_partials})"
+        );
+        assert!(
+            elapsed < IO_TIMEOUT,
+            "round {round}: upload+reply exceeded the shared {IO_TIMEOUT:?} \
+             budget, took {elapsed:?}"
+        );
+        assert_exact_bytes(&format!("round {round} reply"), &reply, &received_reply);
+
+        // 确认收满后 Server 关闭，客户端读到干净 EOF（下一轮同名重建）。
+        stream.write_all(&[0x5A]).expect("send ack");
+        let mut tail = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut tail).expect("round end is EOF"),
+            0,
+            "round {round}: expected EOF after server close"
+        );
+        drop(stream);
+        let received = server.join().expect("server thread");
+        assert_exact_bytes(&format!("round {round} upload"), &payload, &received);
+    }
+
+    // 压力轮次之后，同一名字上真实 Server 开会话 + 第二请求照常。
+    reconnect_same_name(&name, 30);
+}
+
+/// 写侧取消不重复字节（B02）：Server 不读、缓冲填满后，裸重叠写
+/// 反复短等超时被取消，每次都必须报 would-block 且一字节不入缓冲；
+/// 放行排空后从同一偏移续写，Server 收到的序列逐字节精确——
+/// 取消若部分入缓冲，续写就会重复一段、偏移整体错位，这里当场暴露。
+/// 同名连跑 3 轮，长度与种子逐轮不同；续写阶段仍卡 2 秒预算，
+/// 不靠放宽截止把慢排空熬过去。
+#[test]
+fn cancelled_writes_under_backpressure_do_not_duplicate_bytes_rounds() {
+    let name = unique_name("cancel-write-rounds");
+    let rounds = [512 * 1024usize, 448 * 1024 + 1, 384 * 1024 - 1];
+    for (round, payload_len) in rounds.into_iter().enumerate() {
+        if round > 0 {
+            drain_same_name(&name);
+        }
+        let payload = stress_payload(0xB02_4001 ^ round as u64, payload_len);
+        let server_file = production_instance_named(&name);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            wait_client(&server_file);
+            // 不读：等客户端把缓冲填满并完成取消轮次后再排空。
+            release_rx.recv().expect("release signal");
+            let mut server_file = server_file;
+            let read_sizes = [8191usize, 4093, 1, 997];
+            let mut received = Vec::with_capacity(payload_len);
+            let mut reads = 0usize;
+            while received.len() < payload_len {
+                let want = read_sizes[(round + reads) % read_sizes.len()]
+                    .min(payload_len - received.len());
+                let mut chunk = vec![0u8; want];
+                let read = server_file.read(&mut chunk).expect("server drain read");
+                assert!(
+                    read > 0,
+                    "round {round}: server EOF at {} of {payload_len} bytes",
+                    received.len()
+                );
+                received.extend_from_slice(&chunk[..read]);
+                reads += 1;
+                if reads % 4 == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            received
+        });
+
+        let mut pipe = connect(&name).expect("cancel-write connect on same pipe name");
+        // 填满缓冲后连取消 12 次：每次重试的都是同一偏移的同一段，
+        // 取消必须整段未写（sent 不动），否则续写必然重复。
+        let mut sent = 0usize;
+        let mut cancelled = 0usize;
+        while cancelled < 12 {
+            match pipe.write(&payload[sent..]) {
+                Ok(written) => {
+                    assert!(
+                        written > 0 && written <= 8192,
+                        "round {round}: write of {written} bytes at {sent} \
+                         breaks the chunk cap"
+                    );
+                    sent += written;
+                    assert!(
+                        sent < payload_len,
+                        "round {round}: payload fit without backpressure \
+                         (sent {sent} of {payload_len}); buffer never filled"
+                    );
+                }
+                Err(error) if error.raw_os_error() == Some(232) => {
+                    cancelled += 1;
+                }
+                Err(error) => {
+                    panic!("round {round}: write failed at {sent} bytes: {error:?}")
+                }
+            }
+        }
+        // 已接受量只作下限 sanity（管道配额的实际可用量可能小于
+        // 名义 64 KiB）；背压成立的证据是同一偏移连取消 12 次。
+        assert!(
+            sent >= BUFFER_SIZE as usize / 2,
+            "round {round}: only {sent} bytes accepted before would-block, \
+             pipe buffer was not filled"
+        );
+
+        // 放行排空，从取消的同一偏移续写；would-block 就等一拍重试，
+        // 总时长卡生产预算，不放宽。
+        release_tx.send(()).expect("release server drain");
+        let started = Instant::now();
+        while sent < payload_len {
+            match pipe.write(&payload[sent..]) {
+                Ok(written) => {
+                    assert!(
+                        written > 0 && written <= 8192,
+                        "round {round}: resume write of {written} bytes \
+                         at {sent} breaks the chunk cap"
+                    );
+                    sent += written;
+                }
+                Err(error) if error.raw_os_error() == Some(232) => {
+                    cancelled += 1;
+                    assert!(
+                        started.elapsed() < IO_TIMEOUT,
+                        "round {round}: resume exceeded the {IO_TIMEOUT:?} \
+                         budget at {sent} of {payload_len} bytes"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => {
+                    panic!("round {round}: resume write failed at {sent} bytes: {error:?}")
+                }
+            }
+        }
+        assert!(
+            started.elapsed() < IO_TIMEOUT,
+            "round {round}: resume exceeded the {IO_TIMEOUT:?} budget, \
+             took {:?}",
+            started.elapsed()
+        );
+        eprintln!(
+            "cancel-write round {round}: payload={payload_len} \
+             cancelled_writes={cancelled} resume_elapsed={:?}",
+            started.elapsed()
+        );
+        drop(pipe);
+        let received = server.join().expect("server thread");
+        assert_exact_bytes(
+            &format!("round {round} cancelled-write upload"),
+            &payload,
+            &received,
+        );
+    }
+}
+
+/// 半帧重组多轮（B02）：同一管道名连跑 4 轮生产开会话，回包帧的
+/// 切分点逐轮轮换（长度前缀 1/2/3 字节处、帧体不同比例处、末字节
+/// 单独发），块间停顿超过单次重叠读短等、逼取消重试；每轮仍卡
+/// 生产 `IO_TIMEOUT`，且关会话帧边界对齐、Server 解析无误。
+/// 单轮半帧已有用例，这里补的是同名反复重建下切分形状变化时
+/// 帧边界不串轮、不丢字节。
+#[test]
+fn half_frame_reply_rounds_on_same_name() {
+    let name = unique_name("half-frame-rounds");
+    for round in 0..4u64 {
+        if round > 0 {
+            drain_same_name(&name);
+        }
+        let session = 40 + round;
+        let server_file = production_instance_named(&name);
+        let server = thread::spawn(move || {
+            wait_client(&server_file);
+            let mut server_file = server_file;
+            let request: ClientMessage = read_message(&mut server_file)
+                .expect("read OpenSession")
+                .expect("OpenSession present");
+            assert!(
+                matches!(request, ClientMessage::OpenSession { session: got, .. } if got == SessionId(session)),
+                "round {round}: unexpected first request: {request:?}"
+            );
+            let frame = session_opened_frame(session);
+            // 切分点随轮次轮换：前缀内、帧头边界、帧体 1/2..1/5 处、
+            // 末字节前。排序去重后逐块发，块间停顿逼取消重试。
+            let mut splits = vec![
+                1,
+                2 + round as usize,
+                4,
+                4 + (frame.len() - 4) / (round as usize + 2),
+                frame.len() - 1,
+            ];
+            splits.sort_unstable();
+            splits.dedup();
+            let mut start = 0usize;
+            for end in splits {
+                if end <= start || end >= frame.len() {
+                    continue;
+                }
+                server_file
+                    .write_all(&frame[start..end])
+                    .expect("write frame chunk");
+                start = end;
+                thread::sleep(Duration::from_millis(25));
+            }
+            server_file
+                .write_all(&frame[start..])
+                .expect("write frame tail");
+            let next: ClientMessage = read_message(&mut server_file)
+                .expect("read CloseSession")
+                .expect("CloseSession present");
+            assert!(
+                matches!(next, ClientMessage::CloseSession { session: got } if got == SessionId(session)),
+                "round {round}: frame boundary lost after half-frame reply: {next:?}"
+            );
+        });
+
+        let pipe = connect(&name).expect("half-frame connect on same pipe name");
+        let started = Instant::now();
+        let (client, _input) = EngineClient::open(
+            DeadlineStream::new(pipe, IO_TIMEOUT),
+            SessionId(session),
+            None,
+        )
+        .unwrap_or_else(|error| {
+            panic!("round {round}: OpenSession over half-frame reply: {error:?}")
+        });
+        assert!(
+            started.elapsed() < IO_TIMEOUT,
+            "round {round}: half-frame open exceeded the {IO_TIMEOUT:?} budget, \
+             took {:?}",
+            started.elapsed()
+        );
+        client.close().expect("close after half-frame reply");
+        server.join().expect("server thread");
+    }
 }

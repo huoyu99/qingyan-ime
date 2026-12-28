@@ -192,11 +192,11 @@ impl Settings {
     pub fn load(path: PathBuf) -> Self {
         // macOS 偏好设置以前把密钥写在配置同目录的 .env 里，读进环境才知道密钥设没设、测试连接也用得上
         let _ = dotenvy::from_path(path.with_file_name(".env"));
-        // 下线的取值（含章·知微）改写成现在的；只由设置程序做，输入法进程只读配置
+        // 下线的取值与旧配置迁移（含章·知微改名、旧 input_log 重置）改写成现在的；只由设置程序做，输入法进程只读配置
         match Config::rewrite_retired_values(&path) {
-            Ok(true) => tracing::info!("配置里已下线的取值改写成现在的"),
+            Ok(true) => tracing::info!("配置里的旧取值已改写成现在的"),
             Ok(false) => {}
-            Err(error) => tracing::warn!(%error, "改写配置里已下线的取值失败，照旧读"),
+            Err(error) => tracing::warn!(%error, "改写配置里的旧取值失败，照旧读"),
         }
         // 配置写坏了也要能打开设置：按缺省值显示、每页顶上提示，不然用户连改回来的地方都没有
         let (config, config_error) = match Config::load(&path) {

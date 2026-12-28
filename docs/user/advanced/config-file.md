@@ -80,7 +80,7 @@ description: 青简的全部设置保存在一个文本配置文件里：位置�
 | `[shortcut] predict` | 快捷键 → 按需 AI 联想 | 完整的组合键，设置界面只改修饰键 |
 | `[shortcut] pronounce` | 快捷键 → 发音（朗读高亮的候选） | 缺省不绑定（关闭），建议 `"ctrl+alt+p"`；空串也关闭。只在组句且有候选时接管，其余时候这个组合照常交给应用。只有 Windows 发声 |
 | `[predict]` 一节 | 云服务 | 见下文 |
-| `[general] input_log` | 高级 → 记录输入日志 | `true` / `false` |
+| `[general] input_log` | 高级 → 记录输入日志 | `true` / `false`，缺省 `false`。旧版本自动写入的 `true` 不是你主动打开的，升级时会重置为 `false` 并补一行 `input_log_migrated = true`；想记录请在设置里重新打开，不要删迁移标记那一行 |
 
 ### 英文候选的应用名单
 

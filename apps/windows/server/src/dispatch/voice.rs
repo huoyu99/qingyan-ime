@@ -58,12 +58,10 @@ pub(super) enum VoiceTrigger {
 /// 能开录音、能接最终文本；私密与无法确认（未知）一律不放行。
 /// 双触发（键盘 / 右键）与交付守卫共用这一份分级，不各判一套。
 ///
-/// 服务端现有信号的边界：`Ordinary` 是「DLL 新鲜报过可编辑、且没报
-/// 私密」，不是「输入作用域查明为普通」——DLL 查不到作用域时仍报
-/// `editable=true`（记事本等），服务端无从区分。真未知要等 DLL 按
-/// 三级上报（协议加字段等级），那之前这里先把服务端能判的未知
-/// （没报过 / 过期 / 被清 / 连续假值 / 排除宿主 / 会话不在）全部
-/// 收进 `Unknown` 不放行。
+/// `Ordinary` 的证据链：DLL 探针确知输入作用域非私密才报
+/// `FieldGrade::Ordinary`（查不到作用域、组句中都报未知），
+/// 服务端再叠新鲜期 / 迟滞 / 排除宿主 / 私密标记复核。
+/// 任一环不成立都是私密或未知，不放行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FieldClass {
     /// 普通可编辑：可编辑真值新鲜（或交付时标记未被显式清掉）、非私密。
@@ -344,10 +342,61 @@ impl Router {
         {
             self.voice_retrigger = None;
         }
+        if self
+            .voice_field
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == session)
+        {
+            self.voice_field = None;
+        }
         if !self.voice.is_active() {
             self.voice_trigger = None;
         }
         self.refresh_voice_prompt();
+    }
+
+    /// 记下 DLL 上报的字段等级 / 代次（`Poll` / `SyncMode` 共用）：
+    /// 代次变化（字段已换）、或等级不是确知普通（私密 / 未知），
+    /// 正在录的这一段与待上屏文本立即作废。未知不靠迟滞拖延：
+    /// 探针查不到作用域、字段身份失效都报未知，继续录就是在
+    /// 没确认的字段里采集。作废走 `cancel_voice_focus_lost`，
+    /// 待上屏与组句前缀一并清，绝不延迟落进下一个字段。
+    pub(super) fn note_field_report(
+        &mut self,
+        session: SessionId,
+        grade: qingjian_platform::protocol::FieldGrade,
+        generation: u64,
+    ) {
+        use qingjian_platform::protocol::FieldGrade;
+        let prev_generation = self
+            .sessions
+            .get(&session)
+            .map_or(0, |info| info.generation);
+        if let Some(info) = self.sessions.get_mut(&session) {
+            info.grade = grade;
+            info.generation = generation;
+        }
+        let field_changed = prev_generation != 0 && generation != prev_generation;
+        let not_ordinary = grade != FieldGrade::Ordinary;
+        let voice_here = self.voice.is_active_for(session)
+            || self
+                .voice_pending
+                .as_ref()
+                .is_some_and(|(owner, _, _)| *owner == session)
+            || self
+                .voice_prefix
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == session);
+        if voice_here && (field_changed || not_ordinary) {
+            tracing::info!(
+                ?session,
+                ?grade,
+                generation,
+                prev_generation,
+                "字段已换或非确知普通，语音段作废"
+            );
+            self.cancel_voice_focus_lost(session);
+        }
     }
 
     /// 语音文本现在能不能交回这个会话上屏：字段仍是普通可编辑
@@ -358,8 +407,19 @@ impl Router {
     /// 不判新鲜期：语音期间 SyncMode 停发，上报必然变旧，
     /// 显式失焦 / 私密翻转清标记才是字段已换的信号。
     pub(super) fn voice_delivery_allowed(&self, session: SessionId) -> bool {
+        // 绑定代次复核：这一段开录时绑的字段代次与当前上报对不上
+        // （字段已换，哪怕新字段也是普通），迟到 Final 整份丢弃。
+        // 没绑定（开录失败交回拼音前缀等）不判这一项，其余判据照旧。
+        let bound_ok = match self.voice_field {
+            Some((owner, generation)) if owner == session => self
+                .sessions
+                .get(&session)
+                .is_some_and(|info| info.generation == generation),
+            _ => true,
+        };
         self.ime_active
             && self.mode_session == Some(session)
+            && bound_ok
             && self.field_class(session, None) == FieldClass::Ordinary
     }
 
@@ -653,6 +713,11 @@ impl Router {
         if self.voice.key_down(session) {
             self.voice_notice = None;
             self.voice_prefix = prefix.map(|text| (session, text));
+            // 绑定开录这一刻的字段代次，交付时复核（见 voice_delivery_allowed）。
+            self.voice_field = self
+                .sessions
+                .get(&session)
+                .map(|info| (session, info.generation));
             self.ensure_focus(session);
         } else {
             // 没开始成（录音开不起来等）：原因浮窗短暂显示，别零反馈。
@@ -769,6 +834,8 @@ impl Router {
                 }
             }
         }
+        // 这一段已交付 / 作废，字段绑定随之解除；再触发开新段时重绑。
+        self.voice_field = None;
         // Finishing 期间又按下且交付这一刻仍按住：立即开新一段，
         // 用户这句话不吞。开不成（私密 / 焦点已走）记日志收尾，
         // 浮窗不显示，用户松开重按即可。
@@ -830,6 +897,13 @@ impl Router {
             if self.voice_delivery_allowed(session) {
                 self.deliver_voice_text(session, prefix);
             }
+        }
+        if self
+            .voice_field
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == session)
+        {
+            self.voice_field = None;
         }
     }
 
@@ -1272,6 +1346,73 @@ mod tests {
             panic!("Poll 应回 Update：{reply:?}");
         };
         assert_eq!(commit.as_deref(), Some("正常文本"));
+    }
+
+    #[test]
+    fn unknown_grade_report_drops_late_voice_text_on_poll_and_sync() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade, ServerMessage};
+
+        // 探针查不到作用域 / 字段失效都报 Unknown：录音中这一拍
+        // Poll 或 SyncMode 必须先作废，待上屏迟到文本不交付。
+        // 旧逻辑只认 Private 与代次变化，Unknown 同代次会放行交付。
+        let (mut router, session) = router_with("chrome.exe");
+        router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+        let reply = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Unknown,
+            generation: 1,
+        });
+        let Some(ServerMessage::Update { commit, .. }) = reply else {
+            panic!("Poll 应回 Update：{reply:?}");
+        };
+        assert_eq!(commit, None, "未知等级迟到文本不该交付");
+        assert!(router.voice_pending.is_none());
+
+        let (mut router, session) = router_with("chrome.exe");
+        router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+        router.voice_prefix = Some((session, "ni".to_owned()));
+        let _ = router.handle(ClientMessage::SyncMode {
+            session,
+            editable: false,
+            grade: FieldGrade::Unknown,
+            generation: 1,
+        });
+        assert!(router.voice_pending.is_none());
+        assert!(router.voice_prefix.is_none());
+        assert!(!router.voice_delivery_allowed(session));
+    }
+
+    #[test]
+    fn bound_generation_mismatch_rejects_final_even_if_new_field_ordinary() {
+        // 开录绑定代次 1；字段切到另一个普通字段（代次 2）后，
+        // 哪怕新字段确知普通、标记新鲜，交付守卫也必须拒绝——
+        // 不靠作废时序，Final 本身过不了绑定复核。
+        let (mut router, session) = router_with("chrome.exe");
+        router.voice_field = Some((session, 1));
+        assert!(router.voice_delivery_allowed(session));
+        router.sessions.get_mut(&session).unwrap().generation = 2;
+        assert!(!router.voice_delivery_allowed(session));
+        // 待上屏取走同样拒绝并整份丢弃。
+        router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+        assert_eq!(router.take_voice_pending(session), None);
+        assert!(router.voice_pending.is_none());
+    }
+
+    #[test]
+    fn sync_mode_generation_change_drops_late_voice_text() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+
+        // 非录音拍的 SyncMode 先报新字段代次：待上屏文本当场作废，
+        // 下一拍 Poll 也取不到。
+        let (mut router, session) = router_with("chrome.exe");
+        router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+        let _ = router.handle(ClientMessage::SyncMode {
+            session,
+            editable: true,
+            grade: FieldGrade::Ordinary,
+            generation: 2,
+        });
+        assert!(router.voice_pending.is_none());
     }
 
     #[test]

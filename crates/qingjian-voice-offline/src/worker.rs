@@ -7,6 +7,7 @@
 //! 长句靠整段重解码，超过 [`MAX_PARTIAL_SECONDS`] 就只等最终结果，免得 CPU 被吃满）。
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -88,8 +89,20 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                 sample_rate,
             }) => {
                 session = None;
-                match ensure_recognizer(&config, &mut recognizer) {
-                    Ok(()) => {
+                match guarded(|| ensure_recognizer(&config, &mut recognizer)) {
+                    None => {
+                        // 加载 panic：识别器状态不可信，整份丢弃，
+                        // 本段报 Error 收尾，worker 继续活着等下一段
+                        // （下次 Start 重新加载），不靠线程死亡恢复。
+                        recognizer = None;
+                        let _ = events.send(SessionEvent {
+                            session: id,
+                            event: TranscriptEvent::Error(
+                                OfflineVoiceError::ModelLoadFailed.describe(),
+                            ),
+                        });
+                    }
+                    Some(Ok(())) => {
                         last_used = Instant::now();
                         session = Some(Session {
                             id,
@@ -100,7 +113,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                             last_partial_text: String::new(),
                         });
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         tracing::error!(%error, "离线语音模型加载失败");
                         let _ = events.send(SessionEvent {
                             session: id,
@@ -126,14 +139,26 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                     let current = session.take().expect("刚确认过当前段存在");
                     let buffer_secs = current.samples.len() / current.sample_rate.max(1) as usize;
                     let decode_started = Instant::now();
-                    let event = match recognizer.as_ref() {
-                        Some(recognizer) => decode_final(recognizer, &current),
+                    // 识别器先 take 出来：解码 panic 时整份丢弃重建，
+                    // 本段报 Error，worker 继续活着，不靠线程死亡恢复。
+                    let mut taken = recognizer.take();
+                    let event = match taken.as_ref() {
+                        Some(recognizer) => match guarded(|| decode_final(recognizer, &current)) {
+                            Some(event) => event,
+                            None => {
+                                taken = None;
+                                TranscriptEvent::Error(
+                                    OfflineVoiceError::ModelLoadFailed.describe(),
+                                )
+                            }
+                        },
                         // Start 时加载成功才会建 session，走到这里识别器必在；
                         // 真不在就按加载失败收尾，不 panic。
                         None => {
                             TranscriptEvent::Error(OfflineVoiceError::ModelLoadFailed.describe())
                         }
                     };
+                    recognizer = taken;
                     // 空闲释放从解码结束起算：解码本身可能数秒，解码前赋值
                     // 会把这段时间算进空闲，刚解完就可能被释放、白等冷加载。
                     last_used = Instant::now();
@@ -151,14 +176,19 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                     last_used = Instant::now();
                 }
             }
-            Ok(Command::Preload) => {
-                if let Err(error) = ensure_recognizer(&config, &mut recognizer) {
+            Ok(Command::Preload) => match guarded(|| ensure_recognizer(&config, &mut recognizer)) {
+                None => {
+                    recognizer = None;
+                    tracing::warn!("离线语音模型预加载 panic，已丢弃识别器");
+                }
+                Some(Err(error)) => {
                     // 预加载失败不打扰用户，真正触发时 Start 还会再报一次。
                     tracing::warn!(%error, "离线语音模型预加载失败");
-                } else {
+                }
+                Some(Ok(())) => {
                     last_used = Instant::now();
                 }
-            }
+            },
             Ok(Command::Release) => {
                 session = None;
                 recognizer = None;
@@ -168,6 +198,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
         }
 
         // 说话途中的中间结果：到间隔、缓冲有新增、时长没超限才重解码。
+        let mut partial_panicked = false;
         if let (Some(recognizer), Some(current)) = (recognizer.as_ref(), session.as_mut()) {
             let rate = current.sample_rate.max(1) as usize;
             let grew = current.samples.len() > current.last_partial_len;
@@ -201,11 +232,19 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                         .samples
                         .len()
                         .saturating_sub(MAX_PARTIAL_SECONDS * rate);
-                    let decoded = decode(
-                        recognizer,
-                        current.sample_rate,
-                        &current.samples[window_start..],
-                    );
+                    let decoded = match guarded(|| {
+                        decode(
+                            recognizer,
+                            current.sample_rate,
+                            &current.samples[window_start..],
+                        )
+                    }) {
+                        Some(decoded) => decoded,
+                        None => {
+                            partial_panicked = true;
+                            None
+                        }
+                    };
                     let decode_elapsed = decode_started.elapsed();
                     // 关键：间隔从解码结束起算。旧代码解码前赋值，解码阻塞数秒后
                     // 队列里每条 Audio 命令都会立刻再触发一次全量重解码级联。
@@ -232,6 +271,18 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             }
         }
 
+        if partial_panicked {
+            // Partial 解码 panic：识别器与本段一起丢弃，本段报 Error
+            // 收尾，worker 继续活着等下一段重新加载。
+            recognizer = None;
+            if let Some(current) = session.take() {
+                let _ = events.send(SessionEvent {
+                    session: current.id,
+                    event: TranscriptEvent::Error(OfflineVoiceError::ModelLoadFailed.describe()),
+                });
+            }
+        }
+
         // 空闲释放：没在识别、识别器已加载、闲够久了就放掉，内存还给系统。
         if session.is_none()
             && recognizer.is_some()
@@ -241,6 +292,20 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
         {
             recognizer = None;
             tracing::debug!("离线语音识别器空闲释放");
+        }
+    }
+}
+
+/// 在 panic 隔离里跑一段可能崩的识别器操作（加载 / 解码）：
+/// sherpa-onnx 的 Rust 层 panic 不许带走整个 worker 线程——
+/// 崩了返回 `None`，调用方丢弃识别器、本段报 Error、下一段重建。
+/// FFI 层 abort / segfault 救不了，那条靠转写器侧查死重建。
+fn guarded<T>(action: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::error!("离线语音识别器操作 panic，已隔离");
+            None
         }
     }
 }
@@ -341,6 +406,18 @@ mod tests {
             }]),
             3
         ));
+    }
+
+    #[test]
+    fn guarded_isolates_panic_and_passes_value() {
+        assert_eq!(guarded(|| 41 + 1), Some(42));
+        assert_eq!(
+            guarded(|| -> i32 { panic!("模拟识别器崩溃") }),
+            None,
+            "panic 必须被隔离成 None，worker 线程不死"
+        );
+        // 隔离后还能继续跑下一段的操作。
+        assert_eq!(guarded(|| "next"), Some("next"));
     }
 
     #[test]

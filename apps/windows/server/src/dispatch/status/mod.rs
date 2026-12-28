@@ -120,10 +120,6 @@ impl Router {
                 self.status.open_settings();
                 return;
             }
-            StatusEvent::OpenLegacySettings => {
-                self.status.open_legacy_settings();
-                return;
-            }
             StatusEvent::OpenDownload => {
                 self.status.open_download();
                 return;

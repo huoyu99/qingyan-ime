@@ -287,7 +287,14 @@ impl PressMachine {
                 since_ms,
             } => {
                 self.state = PressState::Idle;
-                if now_ms.saturating_sub(since_ms) >= LONG_PRESS_MS {
+                let held_ms = now_ms.saturating_sub(since_ms);
+                if held_ms >= PENDING_MAX_MS {
+                    // 过期残留（钩子线程卡过 / 轮询与移动都没先到）：
+                    // 与 on_poll / on_move 同一口径，绝不迟到开录音；
+                    // 补注入按下 + 松开恢复菜单，执行时光标异地会
+                    // 转吞松开（见 execute_at），不弹异地菜单。
+                    HookAction::ReinjectDownUp { pos }
+                } else if held_ms >= LONG_PRESS_MS {
                     HookAction::VoiceDownUp {
                         session,
                         pos,
@@ -1395,6 +1402,30 @@ mod tests {
             machine.on_move(POS, 1_000 + PENDING_MAX_MS),
             HookAction::ReinjectDown { pos: POS }
         );
+    }
+
+    #[test]
+    fn stale_pending_release_never_triggers_voice_late() {
+        // 钩子线程卡 > PENDING_MAX_MS 后才松开、轮询与移动都没
+        // 先处理：松开路径同样不迟到开录音，补注入按下 + 松开
+        // 恢复菜单（异地拦截在执行层），状态回空闲。
+        let mut machine = pending();
+        let action = machine.on_right_up(1_000 + PENDING_MAX_MS);
+        assert_eq!(action, HookAction::ReinjectDownUp { pos: POS });
+        assert!(action.swallow());
+        assert!(machine.is_idle());
+
+        // 过期前一毫秒仍是正常长按收尾，不被过期分支误伤。
+        let mut machine = pending();
+        assert_eq!(
+            machine.on_right_up(1_000 + PENDING_MAX_MS - 1),
+            HookAction::VoiceDownUp {
+                session: SESSION,
+                pos: POS,
+                since_ms: 1_000
+            }
+        );
+        assert!(machine.is_idle());
     }
 
     #[test]

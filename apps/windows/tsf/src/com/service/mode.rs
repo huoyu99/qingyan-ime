@@ -23,26 +23,6 @@ use crate::com::mode::{self, ModeButton, sink};
 pub(super) const CONVERSION_RESTORE_GUARD: std::time::Duration =
     std::time::Duration::from_millis(1200);
 
-thread_local! {
-    /// 字段代次：(上下文裸指针, 等级, 代次)。身份或等级变就递增，
-    /// 服务端见代次变化作废录音，迟到文本不落进下一个字段。
-    static FIELD_GENERATION: std::cell::Cell<(isize, FieldGrade, u64)> =
-        const { std::cell::Cell::new((0, FieldGrade::Unknown, 0)) };
-}
-
-fn field_generation(context_raw: isize, grade: FieldGrade) -> u64 {
-    FIELD_GENERATION.with(|slot| {
-        let (raw, prev_grade, generation) = slot.get();
-        if raw == context_raw && prev_grade == grade {
-            generation.max(1)
-        } else {
-            let next = generation + 1;
-            slot.set((context_raw, grade, next));
-            next
-        }
-    })
-}
-
 impl TextService_Impl {
     /// 应用中英模式的两项设置：激活时与配置变更时都走这里。
     ///
@@ -291,70 +271,57 @@ impl TextService_Impl {
         }
     }
 
-    /// 这一刻光标在可编辑输入框里：本线程在前台、焦点文档有顶层上下文、
-    /// 上下文没禁键盘（空上下文 / 密码框算禁）、不在私密框。桌面空白与
-    /// 网页非输入区没有焦点文档或上下文为空，报假，Server 右键门控不开。
-    /// 组句中必然在输入框里，直接报真（焦点文档此刻可能量不到）。
+    /// 这一刻光标在确知普通的可编辑输入框里（见 [`Self::field_grade`]）：
+    /// 桌面空白、网页非输入区、查不到作用域、组句中但探针未确知，
+    /// 都报假，Server 门控不开、键盘触发不吃。
     pub(super) fn editable_focus(&self) -> bool {
         self.field_grade().0 == FieldGrade::Ordinary
     }
 
-    /// 字段三级 + 代次：私密作用域/禁键盘=Private；上下文在、键盘未禁、
-    /// 探针未查出私密=Ordinary（作用域不支持如记事本，靠禁键盘
-    /// compartment 兜真密码框）；其余 Unknown 不放行。
+    /// 字段三级 + 代次：只有探针确知输入作用域非私密才 `Ordinary`；
+    /// 私密作用域 / 禁键盘 / 已知私密是 `Private`；查不到作用域
+    /// （记事本等）、探针没回来、没上下文、非前台、排除宿主都是
+    /// `Unknown` 不放行。组句中不强判：判定与非组句完全一致，
+    /// 组句本身不构成「普通字段」证据。
+    ///
+    /// 代次按字段身份（文档管理器 + 上下文 + 视图窗口 + 作用域
+    /// 指纹，见 `com::field`）递增：同一 `ITfContext` 被不同字段
+    /// 复用时身份仍会变；焦点 / 上下文栈变化另有及时失效。
     pub(super) fn field_grade(&self) -> (FieldGrade, u64) {
+        use crate::com::field::{FieldIdentity, grade_from_probe, observe};
+
         // 桌面（Explorer）与终端（PowerShell / Windows Terminal 等）也有
-        // TSF 上下文、探针查不到作用域会 fail-open 报真，真机表现为
-        // 桌面空白 / PowerShell 里右键长按与键盘触发都开录音浮窗。
-        // 这些宿主右键是菜单 / 粘贴、没有可上屏的输入框，直接报假。
-        if host_excluded_from_voice() {
+        // TSF 上下文，真机表现为桌面空白 / PowerShell 里右键长按与
+        // 键盘触发都开录音浮窗。这些宿主右键是菜单 / 粘贴、没有可
+        // 上屏的输入框，直接报未知。
+        if host_excluded_from_voice() || !self.shared.foreground() {
             return (
                 FieldGrade::Unknown,
-                field_generation(0, FieldGrade::Unknown),
-            );
-        }
-        if self.shared.is_private() {
-            return (
-                FieldGrade::Private,
-                field_generation(0, FieldGrade::Private),
-            );
-        }
-        if !self.shared.foreground() {
-            return (
-                FieldGrade::Unknown,
-                field_generation(0, FieldGrade::Unknown),
-            );
-        }
-        if self.shared.composing() {
-            // 身份尽量用焦点上下文的裸指针，与非组句时同一套：组句中
-            // 触发语音后组句结束，Poll 报的代次不能因为身份从 0 换成
-            // 上下文指针就跳变，否则 Server 会把刚开始的录音误作废。
-            // 量不到上下文时退回 0（代次跳变只会 fail-closed 作废）。
-            let raw = self
-                .focus_document_context()
-                .map_or(0, |context| context.as_raw() as isize);
-            return (
-                FieldGrade::Ordinary,
-                field_generation(raw, FieldGrade::Ordinary),
+                observe(FieldIdentity::NONE, FieldGrade::Unknown),
             );
         }
         let Some(context) = self.focus_document_context() else {
-            return (
-                FieldGrade::Unknown,
-                field_generation(0, FieldGrade::Unknown),
-            );
+            // 没焦点上下文：已知私密仍报私密（取消信号不降级），
+            // 其余未知。身份为空，代次与上一字段必然不同。
+            let grade = if self.shared.is_private() {
+                FieldGrade::Private
+            } else {
+                FieldGrade::Unknown
+            };
+            return (grade, observe(FieldIdentity::NONE, grade));
         };
+        let identity = field_identity(&context, 0);
+        if self.shared.is_private() {
+            return (FieldGrade::Private, observe(identity, FieldGrade::Private));
+        }
         if crate::com::context::keyboard_disabled(&context) {
-            return (
-                FieldGrade::Private,
-                field_generation(context.as_raw() as isize, FieldGrade::Private),
-            );
+            return (FieldGrade::Private, observe(identity, FieldGrade::Private));
         }
         // 私密判定不能信旧值：同一文档从普通框点进密码 / 无痕框，
         // 起组句时记的 is_private 还是假。现查输入作用域（异步探针），
-        // 只认 700 ms 内查过且没查出私密的上下文；探针没回来这一拍
-        // 先报假，下一拍（320 ms）探针到了再报真，门控晚一拍开、
-        // 不拿陈旧判定在私密框开录音。查不到作用域（记事本）算查过。
+        // 只认 700 ms 内查过且确知非私密的上下文；探针没回来、或
+        // 查不到作用域（记事本等不支持属性），这一拍都报未知，
+        // 门控晚开 / 不开，不拿陈旧判定或「查不到」在私密框开录音。
         // 探针必须提前续查：SyncMode 每 320 ms 一拍、探针新鲜期 700 ms，
         // 若只在过期后重查，节奏必然是「过期报假 → 探针回来报真 →
         // 两拍后再过期报假」，editable 每约 370 ms 真假交替，Server
@@ -362,9 +329,11 @@ impl TextService_Impl {
         // 查完超过一拍（>300 ms）就续查，本拍仍按现有结果报，探针
         // 在过期前回来刷新时刻，上报不再抖动；探针真查出私密时
         // apply_privacy 会另发 Privacy，Server 立刻作废，不等下一拍。
+        // 组句中同样走这条：Poll 每 80 ms 调到这里续查，探针保持新鲜。
         let probe =
             crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
-        let stale_soon = probe.is_none_or(|(_, age)| age > std::time::Duration::from_millis(300));
+        let stale_soon =
+            probe.is_none_or(|(_, age, _)| age > std::time::Duration::from_millis(300));
         if stale_soon
             && let Err(error) = crate::com::edit::request_privacy_probe(
                 &context,
@@ -375,21 +344,13 @@ impl TextService_Impl {
         {
             log(&format!("requesting the privacy probe failed: {error}"));
         }
-        let raw = context.as_raw() as isize;
-        match probe {
-            Some((Some(true), _)) => (
-                FieldGrade::Private,
-                field_generation(raw, FieldGrade::Private),
-            ),
-            Some(_) => (
-                FieldGrade::Ordinary,
-                field_generation(raw, FieldGrade::Ordinary),
-            ),
-            None => (
-                FieldGrade::Unknown,
-                field_generation(raw, FieldGrade::Unknown),
-            ),
-        }
+        let (result, fingerprint) = match probe {
+            Some((result, _, fingerprint)) => (Some(result), fingerprint),
+            None => (None, 0),
+        };
+        let grade = grade_from_probe(result, false, self.shared.composing());
+        let identity = field_identity(&context, fingerprint);
+        (grade, observe(identity, grade))
     }
 
     /// 当前焦点文档的上下文：优先击键 sink 记下的内层上下文（量光标 /
@@ -415,6 +376,80 @@ impl TextService_Impl {
         };
         if let Err(error) = crate::com::edit::request_privacy_probe(
             &context,
+            self.client_id.get(),
+            self.engine.clone(),
+            self.shared.clone(),
+        ) {
+            log(&format!("requesting the privacy probe failed: {error}"));
+        }
+    }
+
+    /// 上下文 push：这是当前字段的权威上下文（Chromium / Electron
+    /// 点进可编辑字段时 push）。旧字段判定与探针缓存当场失效，
+    /// 记下它并立即探针确认——不等轮询猜上下文：`last_context`
+    /// 可能是同文档上一个字段的残留，顶层上下文选区又常在子
+    /// 上下文，两者都会让探针查不到当前字段而恒 `Unknown`。
+    /// 确认前等级仍是未知不放行，私密底线不变。
+    pub(super) fn note_context_pushed(&self, context: ITfContext) {
+        crate::com::field::invalidate();
+        crate::com::edit::clear_privacy_probe();
+        // 录音中切字段：这一段已被代次变化作废，迟到 Final 不能
+        // 借新记下的上下文落进新字段，上屏上下文保持旧的等守卫丢弃；
+        // 探针照查新字段，为下一段确认等级。
+        if !self.shared.voice_active() {
+            self.shared.set_last_context(Some(context.clone()));
+        }
+        self.probe_context_now(&context);
+    }
+
+    /// 上下文 pop：被弹掉的上下文不再是当前字段，残留的
+    /// `last_context` 一并清掉（拿它探针 / 上屏都会落错字段），
+    /// 对剩下的顶层上下文立即探针确认。
+    pub(super) fn note_context_popped(&self) {
+        crate::com::field::invalidate();
+        crate::com::edit::clear_privacy_probe();
+        self.shared.set_last_context(None);
+        if let Some(context) = self.focus_document_context() {
+            self.probe_context_now(&context);
+        }
+    }
+
+    /// 焦点文档切换：旧文档的上下文残留清掉，对新文档顶层
+    /// 上下文立即探针确认，不等下一拍轮询才开始查。
+    pub(super) fn note_focus_document_changed(&self) {
+        crate::com::field::invalidate();
+        crate::com::edit::clear_privacy_probe();
+        self.shared.set_last_context(None);
+        if let Some(context) = self.focus_document_context() {
+            self.probe_context_now(&context);
+        }
+    }
+
+    /// 击键 sink 带来的上下文是这一刻的权威字段：与记下的不同
+    /// 说明已换字段（同文档点进另一个框、push 通知没到等），
+    /// 旧探针缓存不能给新字段当新鲜判定，当场失效并记下它；
+    /// 随后的 `field_grade` 会对它探针。相同则什么都不做，
+    /// 不打断已确认的等级。
+    pub(super) fn note_key_context(&self, context: &ITfContext) {
+        let current = self
+            .shared
+            .last_context()
+            .map(|last| last.as_raw() as isize);
+        if current == Some(context.as_raw() as isize) {
+            return;
+        }
+        crate::com::field::invalidate();
+        crate::com::edit::clear_privacy_probe();
+        self.shared.set_last_context(Some(context.clone()));
+    }
+
+    /// 前台时立刻对这个上下文发一记私密探针（在途去重在探针门里）。
+    fn probe_context_now(&self, context: &ITfContext) {
+        if !self.shared.foreground() || host_excluded_from_voice() {
+            return;
+        }
+        if let Err(error) = crate::com::edit::request_privacy_probe(
+            context,
             self.client_id.get(),
             self.engine.clone(),
             self.shared.clone(),
@@ -525,6 +560,10 @@ impl TextService_Impl {
             return;
         }
         self.shared.set_foreground(foreground);
+        // 线程焦点得失 = 字段身份失效：切走再切回同一字段，代次也
+        // 必须递增，旧段迟到文本不能凭旧代次落回来；在途探针作废。
+        crate::com::field::invalidate();
+        crate::com::edit::clear_privacy_probe();
         if !foreground {
             self.shared.clear_injected_shift();
             self.shared.set_private(false);
@@ -639,6 +678,32 @@ impl TextService_Impl {
         {
             let _ = unsafe { mgr.RemoveItem(&button) };
         }
+    }
+}
+
+/// 字段身份四元组：文档管理器 + 上下文 + 视图窗口 + 作用域指纹。
+/// 同一 `ITfContext` 被不同字段复用（浏览器 / Electron）时，文档、
+/// 视图或作用域至少一项通常会变；量不到的项记 0。裸指针只作
+/// 相等比较，不解引用。
+fn field_identity(
+    context: &ITfContext,
+    scope_fingerprint: u64,
+) -> crate::com::field::FieldIdentity {
+    let document =
+        unsafe { context.GetDocumentMgr() }.map_or(0, |manager| manager.as_raw() as isize);
+    let view = unsafe {
+        context
+            .GetActiveView()
+            .ok()
+            .and_then(|view| view.GetWnd().ok())
+            .filter(|hwnd| !hwnd.is_invalid())
+            .map_or(0, |hwnd| hwnd.0 as isize)
+    };
+    crate::com::field::FieldIdentity {
+        document,
+        context: context.as_raw() as isize,
+        view,
+        scope_fingerprint,
     }
 }
 

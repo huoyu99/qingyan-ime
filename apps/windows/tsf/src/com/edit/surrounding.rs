@@ -13,6 +13,8 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::Interface;
 
+use crate::com::field::ProbeUnknown;
+
 /// 往前读多少字（与 macOS 壳的 `RESCORE_LOOKBACK` 一致）。
 const LOOKBACK: i32 = 64;
 
@@ -91,14 +93,40 @@ const SECRET_SCOPES: [InputScope; 5] = [
 
 /// 只读会话里现查这个上下文私密不私密（语音触发前 / 录音中 / 门控上报前刷新，
 /// 不信起组句时记下的旧值：同一文档里从普通框点进密码 / 无痕框，旧值还是假）。
-/// `None` 是查不到（没选区 / 应用不支持输入范围属性，如记事本）：调用方按
-/// 「没查出私密」处理，但要记下这次查过，别拿陈旧的私密判定放行。
-pub(crate) fn context_private(context: &ITfContext, ec: u32) -> Option<bool> {
-    let range = selection_start(context, ec)?;
+/// 返回 `(私密判定, 作用域指纹, 查不到的原因)`：判定 `None` 是查不到
+/// （没选区 / 应用不支持输入范围属性，如记事本），调用方必须按未知
+/// 处理、不放行，绝不能当「没查出私密 = 普通」；原因只进日志，
+/// 真机恒 `Unknown` 时靠它分清是选区、属性还是作用域列表断的
+/// （Chromium 普通框本应报 `IS_DEFAULT`、密码 / 无痕报 `IS_PRIVATE`，
+/// 查不到说明探针没查到当前字段，不是作用域本身没有答案）。
+/// 指纹是作用域列表的哈希（查不到为 0），进字段身份：同一
+/// `ITfContext` 被不同字段复用时，作用域变了身份就变。
+pub(crate) fn context_private(
+    context: &ITfContext,
+    ec: u32,
+) -> (Option<bool>, u64, Option<ProbeUnknown>) {
+    let Some(range) = selection_start(context, ec) else {
+        return (None, 0, Some(ProbeUnknown::NoSelection));
+    };
     match input_scopes(context, ec, &range) {
-        Ok(scopes) => Some(scopes.iter().any(|scope| SECRET_SCOPES.contains(scope))),
-        Err(_) => None,
+        Ok(scopes) => (
+            Some(scopes.iter().any(|scope| SECRET_SCOPES.contains(scope))),
+            scope_fingerprint(&scopes),
+            None,
+        ),
+        Err(reason) => (None, 0, Some(reason)),
     }
+}
+
+/// 输入作用域列表指纹：顺序敏感的 FNV-1a，空列表也给非零值
+/// （「查过、作用域为空」与「查不到」在身份上要分开）。
+fn scope_fingerprint(scopes: &[InputScope]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for scope in scopes {
+        hash ^= u64::from(scope.0 as u32);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash.max(1)
 }
 
 /// 输入框声明了私密类输入范围（`GUID_PROP_INPUTSCOPE` 里含 [`SECRET_SCOPES`] 之一）。拿不到属性按不私密。
@@ -110,36 +138,36 @@ fn private_input(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
     }
 }
 
-/// 应用给 `range` 声明的全部输入范围；哪一步拿不到就说哪一步。
+/// 应用给 `range` 声明的全部输入范围；哪一步拿不到就报哪一步的原因。
 fn input_scopes(
     context: &ITfContext,
     ec: u32,
     range: &ITfRange,
-) -> Result<Vec<InputScope>, String> {
+) -> Result<Vec<InputScope>, ProbeUnknown> {
     let property = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) }
-        .map_err(|error| format!("GetAppProperty {error}"))?;
+        .map_err(|_| ProbeUnknown::PropertyUnavailable)?;
     let value =
-        unsafe { property.GetValue(ec, range) }.map_err(|error| format!("GetValue {error}"))?;
+        unsafe { property.GetValue(ec, range) }.map_err(|_| ProbeUnknown::PropertyUnavailable)?;
     // SAFETY: 只在 vt 是 VT_UNKNOWN 时读 punkVal 那个联合体成员。
     let scope: ITfInputScope = unsafe {
         let inner = &value.Anonymous.Anonymous;
         if inner.vt != VT_UNKNOWN {
-            return Err(format!("vt={}", inner.vt.0));
+            return Err(ProbeUnknown::ValueNotInputScope);
         }
         inner
             .Anonymous
             .punkVal
             .as_ref()
-            .ok_or_else(|| "punkVal 空".to_owned())?
+            .ok_or(ProbeUnknown::ValueNotInputScope)?
             .cast()
-            .map_err(|error| format!("cast ITfInputScope {error}"))?
+            .map_err(|_| ProbeUnknown::ValueNotInputScope)?
     };
     let mut scopes: *mut InputScope = std::ptr::null_mut();
     let mut count = 0u32;
     unsafe { scope.GetInputScopes(&mut scopes, &mut count) }
-        .map_err(|error| format!("GetInputScopes {error}"))?;
+        .map_err(|_| ProbeUnknown::ScopeListUnavailable)?;
     if scopes.is_null() {
-        return Err("GetInputScopes 返回空数组".to_owned());
+        return Err(ProbeUnknown::ScopeListUnavailable);
     }
     // SAFETY: GetInputScopes 返回 count 个元素的 CoTaskMem 数组，由调用方释放。
     unsafe {

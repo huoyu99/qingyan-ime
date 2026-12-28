@@ -16,6 +16,7 @@ pub(crate) mod context;
 pub(crate) mod display_attribute;
 pub(crate) mod edit;
 pub(crate) mod factory;
+pub(crate) mod field;
 pub(crate) mod focus;
 pub(crate) mod key;
 pub(crate) mod log;

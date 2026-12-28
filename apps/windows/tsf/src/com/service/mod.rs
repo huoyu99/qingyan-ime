@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::TextServices::{
-    ITfDisplayAttributeProvider, ITfKeyEventSink, ITfLangBarItemButton, ITfSource,
+    ITfContext, ITfDisplayAttributeProvider, ITfKeyEventSink, ITfLangBarItemButton, ITfSource,
     ITfTextInputProcessor, ITfThreadMgr,
 };
 use windows::core::{ComObject, implement};
@@ -80,6 +80,9 @@ pub struct TextService {
 
     /// 线程焦点通知（source + cookie），见 [`super::focus`]；停用时撤掉。
     focus_sink: RefCell<Option<(ITfSource, u32)>>,
+
+    /// 字段身份失效通知（source + cookie），见 [`super::focus`]；停用时撤掉。
+    field_sink: RefCell<Option<(ITfSource, u32)>>,
 
     /// 单击中英切换键切中英的判定。
     key_tap: KeyTap,
@@ -152,7 +155,10 @@ pub struct TextService {
     voice_hotkey_snapshot: Cell<Option<VoiceHotkey>>,
     /// 修饰键先松开后，主键还按着：抑制主键的自动重复与抬起，
     /// 直到主键物理抬起，免得重复漏进应用（空格切输入法 / 字母串）。
-    voice_suppress_vk: Cell<Option<u32>>,
+    /// 存整个触发键而不是单个虚拟键：小键盘主键的报法随 NumLock /
+    /// 修饰键状态在数字键与导航键之间变，抑制要认全部物理报法，
+    /// 又不能误吃专用导航键（见 `VoiceHotkey::is_main_key`）。
+    voice_suppress: Cell<Option<VoiceHotkey>>,
 }
 
 thread_local! {
@@ -226,6 +232,21 @@ pub(crate) fn probe_current_privacy() {
     with_active(TextService_Impl::probe_current_privacy);
 }
 
+/// 上下文 push（见 [`super::focus`]）：新字段上下文失效旧判定并立即探针。
+pub(super) fn on_context_pushed(context: ITfContext) {
+    with_active(|service| service.note_context_pushed(context));
+}
+
+/// 上下文 pop（见 [`super::focus`]）：失效并对剩下的顶层上下文探针。
+pub(super) fn on_context_popped() {
+    with_active(TextService_Impl::note_context_popped);
+}
+
+/// 焦点文档切换（见 [`super::focus`]）：失效并对新文档顶层上下文探针。
+pub(super) fn on_focus_document_changed() {
+    with_active(TextService_Impl::note_focus_document_changed);
+}
+
 pub(super) fn field_grade() -> (qingjian_platform::protocol::FieldGrade, u64) {
     let service = ACTIVE.with(|active| active.borrow().clone());
     service.map_or(
@@ -270,6 +291,7 @@ impl TextService {
             mode_button: RefCell::new(None),
             mode_sinks: RefCell::new(Vec::new()),
             focus_sink: RefCell::new(None),
+            field_sink: RefCell::new(None),
             key_tap: KeyTap::default(),
             profile_cookie: Cell::new(None),
             translate_combo: Cell::new(None),
@@ -291,7 +313,7 @@ impl TextService {
             last_passthrough_key: Cell::new(None),
             voice_key_down: Cell::new(false),
             voice_hotkey_snapshot: Cell::new(None),
-            voice_suppress_vk: Cell::new(None),
+            voice_suppress: Cell::new(None),
         }
     }
 }

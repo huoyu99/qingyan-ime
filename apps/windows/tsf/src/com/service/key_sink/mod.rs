@@ -48,17 +48,24 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if self.keyboard_disabled(&pic) {
             return Ok(FALSE);
         }
-        if self.voice_suppress_vk.get() == Some(vk) {
+        if self.voice_suppressed(vk, is_extended(lparam)) {
             return Ok(TRUE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
         // 语音触发键（缺省 Ctrl + Shift + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
         // 私密框不吃（Server 还会再判一次）；带 Alt / Win 的组合 Server 已滤掉不下发。
+        // 扩展键标志区分小键盘键与专用导航键（Ctrl+小键盘1 与 Ctrl+End 同报
+        // VK_END，只有后者带标志），见 VoiceHotkey::is_main_key。
+        // 热键命中先记下击键上下文再定级：pic 是这一刻的权威字段，
+        // 记下的旧上下文（同文档上一个字段）探针缓存不能判它。
         if !self.shared.is_private()
-            && self.editable_focus()
             && self
                 .voice_hotkey()
-                .is_some_and(|hotkey| hotkey.matches(&event))
+                .is_some_and(|hotkey| hotkey.matches(&event, is_extended(lparam)))
+            && pic.ok().is_ok_and(|context| {
+                self.note_key_context(context);
+                self.editable_focus()
+            })
         {
             return Ok(TRUE);
         }
@@ -98,13 +105,18 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if self.keyboard_disabled(&pic) {
             return Ok(FALSE);
         }
-        if self.voice_suppress_vk.get() == Some(vk) {
+        if self.voice_suppressed(vk, is_extended(lparam)) {
             return Ok(TRUE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
         if !self.shared.is_private()
-            && self.editable_focus()
-            && let Some(hotkey) = self.voice_hotkey().filter(|hotkey| hotkey.matches(&event))
+            && let Some(hotkey) = self
+                .voice_hotkey()
+                .filter(|hotkey| hotkey.matches(&event, is_extended(lparam)))
+            && pic.ok().is_ok_and(|context| {
+                self.note_key_context(context);
+                self.editable_focus()
+            })
         {
             self.press_voice_key(&pic, hotkey);
             return Ok(TRUE);
@@ -115,29 +127,34 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         Ok(self.handle_key(pic, event).into())
     }
 
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
-        if self.voice_suppress_vk.get() == Some(wparam.0 as u32) {
+        if self.voice_suppressed(wparam.0 as u32, is_extended(lparam)) {
             return Ok(TRUE);
         }
         // 语音触发键松开（主键或任一修饰键先抬起都算）：吃下，OnKeyUp 报 Server 收尾。
-        Ok(self.voice_release_key(wparam.0 as u32).into())
+        Ok(self
+            .voice_release_key(wparam.0 as u32, is_extended(lparam))
+            .into())
     }
 
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
-        if self.voice_suppress_vk.get() == Some(wparam.0 as u32) {
-            self.voice_suppress_vk.set(None);
+        let extended = is_extended(lparam);
+        if self.voice_suppressed(wparam.0 as u32, extended) {
+            self.voice_suppress.set(None);
             return Ok(TRUE);
         }
-        if self.voice_release_key(wparam.0 as u32) {
-            // 修饰键先抬起、主键还按着：抑制主键重复直到它抬起。
+        if self.voice_release_key(wparam.0 as u32, extended) {
+            // 修饰键先抬起、主键还按着：抑制主键的重复与抬起直到它物理
+            // 抬起。抑制认触发键的全部物理报法（小键盘数字键 / 导航键
+            // 报法随 NumLock 与修饰键状态变），专用导航键不在内。
             if let Some(hotkey) = self.voice_hotkey_snapshot.get()
-                && hotkey.virtual_key() != wparam.0 as u32
+                && !hotkey.is_main_key(wparam.0 as u32, extended)
             {
-                self.voice_suppress_vk.set(Some(hotkey.virtual_key()));
+                self.voice_suppress.set(Some(hotkey));
             }
             self.release_voice_key();
             return Ok(TRUE);
@@ -367,14 +384,23 @@ impl TextService_Impl {
     }
 
     /// 抬起的这个键算不算松开语音触发键（正按着才算）。
-    fn voice_release_key(&self, vk: u32) -> bool {
+    fn voice_release_key(&self, vk: u32, extended: bool) -> bool {
         // 只认按下时的快照：录音中触发键被热加载改掉，松开判定
         // 拿新键会认不出这记抬起，录音一直开着收不了尾。
         self.voice_key_down.get()
             && self
                 .voice_hotkey_snapshot
                 .get()
-                .is_some_and(|hotkey| hotkey.is_release_key(vk))
+                .is_some_and(|hotkey| hotkey.is_release_key(vk, extended))
+    }
+
+    /// 修饰键先松开后主键还按着：这一记是不是要抑制的主键重复 / 抬起。
+    /// 按触发键的物理报法认（见 [`VoiceHotkey::is_main_key`]），
+    /// 小键盘键抬起能清掉抑制，专用导航键不会被误吃。
+    fn voice_suppressed(&self, vk: u32, extended: bool) -> bool {
+        self.voice_suppress
+            .get()
+            .is_some_and(|hotkey| hotkey.is_main_key(vk, extended))
     }
 
     /// 触发键松开 / 失焦：报 Server 收尾识别。轮询保持开着，最终文本交回后
@@ -865,6 +891,15 @@ fn guard_backspace(event: &KeyEvent, emptied: bool) -> bool {
 /// 见 issue #932。手动连按每一记都不带这个位，隔多近都照删。
 fn is_repeat(lparam: LPARAM) -> bool {
     (lparam.0 >> 30) & 1 != 0
+}
+
+/// 这一记是不是扩展键：`lParam` 的 bit 24（`KF_EXTENDED`）。专用导航区的
+/// Insert / Delete / Home / End / PageUp / PageDown / 方向键与右 Ctrl / Alt
+/// 带这个标志，小键盘数字键不带——Ctrl+小键盘1 与 Ctrl+End 同报 `VK_END`，
+/// 靠它区分（B05）。小键盘回车 / 除号是带标志的例外，但它们不是语音
+/// 触发键的主键，不影响判定。
+fn is_extended(lparam: LPARAM) -> bool {
+    (lparam.0 >> 24) & 1 != 0
 }
 
 /// Server 回的数字结果能否在 Test 阶段直接放行（不吃、不 InsertText）。

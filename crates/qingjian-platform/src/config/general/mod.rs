@@ -293,6 +293,13 @@ pub struct GeneralConfig {
     /// 给离线回归评测与个人模型用。缺省关（隐私：记录敲键与上屏内容须用户显式开启）；显式写 true 才记，「高级」页可清空。
     pub input_log: bool,
 
+    /// 输入日志的一次性迁移标记。旧版本模板自动写 `input_log = true`，不能当用户主动同意：
+    /// 文件里没写这一项（字段级缺省 `false`）就是还没迁移的旧配置，`Config::load` 把
+    /// `input_log` 按关读，设置程序启动时再把文件改写成 `false` 并补上这一项。
+    /// 缺省配置与新模板为 `true`；迁移之后用户再打开 `input_log` 就照常保留。
+    #[serde(default)]
+    pub input_log_migrated: bool,
+
     /// 学习输入习惯：按选择调整候选顺序、记新词与敲错纠正。关掉后不再记，已学的仍参与排序。
     pub learning: bool,
 
@@ -382,6 +389,7 @@ impl Default for GeneralConfig {
             ui_language: String::new(),
             log_level: LogLevel::default(),
             input_log: false,
+            input_log_migrated: true,
             learning: true,
             system_text_replacements: true,
             menubar_indicator: true,
