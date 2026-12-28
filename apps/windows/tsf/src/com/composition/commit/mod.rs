@@ -200,6 +200,24 @@ pub(super) fn commit_once<O: CommitOps>(
                                     Some(clear_error),
                                 );
                             }
+                            Readback::Exact(_) | Readback::Longer | Readback::Unavailable
+                                if text.is_empty() =>
+                            {
+                                // 空上屏没有可重复插入的文本：复读
+                                // 对不上 / 不可用也只是清组句失败，
+                                // 按 BeforeWrite 报 clear 错误，不是不确定。
+                                let mut nonfatal = vec![set_error];
+                                move_and_end(ops, &mut nonfatal);
+                                let Err(clear_error) = clear_result else {
+                                    unreachable!("clear failed above")
+                                };
+                                return report(
+                                    WriteState::BeforeWrite,
+                                    false,
+                                    nonfatal,
+                                    Some(clear_error),
+                                );
+                            }
                             Readback::Exact(_) | Readback::Longer | Readback::Unavailable => {
                                 let mut nonfatal = vec![set_error];
                                 move_and_end(ops, &mut nonfatal);
