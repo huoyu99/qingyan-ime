@@ -59,6 +59,8 @@ const REINJECT_MAGIC: usize = 0x5149_4E47; // "QING"，32 位 usize 也放得下
 /// （真机报左键双击弹缺模型提示，先以断言锁死这条边界，
 /// 触发来源靠日志定位，不凭猜测改判定）。
 /// 值与 Win32 `WM_*` 一致，纯函数供非 Windows 单测。
+/// 非 Windows 的 lib 目标没人调用（windows_imp 被 cfg 掉），只在 test 编入，免 dead_code 报红。
+#[cfg(any(windows, test))]
 fn hook_message_relevant(message: u32) -> bool {
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_RBUTTONDOWN: u32 = 0x0204;
