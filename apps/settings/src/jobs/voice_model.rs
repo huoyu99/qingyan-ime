@@ -157,6 +157,10 @@ pub fn transition(state: &VoiceModelState, event: VoiceModelEvent) -> VoiceModel
         (State::Confirming | State::Downloading { .. } | State::Verifying, Event::Fail(reason)) => {
             State::Failed(reason)
         }
+        // 取消点在事务提交之后：文件已整组装好，Finish 是事实，
+        // 界面报 Done 而不是与磁盘不一致的 Cancelled（B09）。
+        // 取消点在提交之前 worker 会报 Fail(cancelled)，仍停 Cancelled。
+        (State::Cancelled, Event::Finish) => State::Done,
         (State::Confirming, Event::Cancel) => State::Idle,
         (State::Downloading { .. } | State::Verifying, Event::Cancel) => State::Cancelled,
         _ => state.clone(),
@@ -204,13 +208,29 @@ pub fn model_dir(config: &VoiceConfig, user: Option<&UserDirs>) -> Option<PathBu
 }
 
 /// 现查模型目录装没装好（每次建页都查，下完不用重启设置就能看到）。
+/// 目录里有安装事务 journal / 提交标记时整组可能正处在新旧之间
+/// （或崩溃残局未恢复），哪怕两个文件都非空也只报 Incomplete，
+/// 读者不把半套 / 混搭当装好（B09 读者与安装并发）。
 pub fn install_state(dir: &Path) -> ModelInstall {
     let size = |name: &str| {
         std::fs::metadata(dir.join(name))
             .ok()
             .map(|meta| meta.len())
     };
-    classify(size(MODEL_FILE), size(TOKENS_FILE))
+    let state = classify(size(MODEL_FILE), size(TOKENS_FILE));
+    let in_transaction = std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(COMMIT_MARKER_PREFIX) || name.starts_with(JOURNAL_PREFIX)
+        })
+    });
+    if in_transaction && matches!(state, ModelInstall::Installed { .. }) {
+        return ModelInstall::Incomplete {
+            model_bytes: size(MODEL_FILE),
+            tokens_bytes: size(TOKENS_FILE),
+        };
+    }
+    state
 }
 
 /// 核对 SHA256：期望值为空是「下载源未配置」，对不上作废。
@@ -331,7 +351,7 @@ impl VoiceModelJob {
         let state = Arc::clone(&self.state);
         let current_generation = Arc::clone(&self.generation);
         let cancel = Arc::clone(&self.cancel);
-        self.worker = Some(std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
             let report = |event: VoiceModelEvent| {
                 if apply_report(&state, &current_generation, generation, event)
                     && let Some(waker) = &waker
@@ -351,7 +371,12 @@ impl VoiceModelJob {
                     "download worker panicked".to_owned(),
                 ))),
             }
-        }));
+        });
+        match spawned {
+            Ok(worker) => self.worker = Some(worker),
+            // 线程都起不来：如实失败，别 panic 把状态卡在 busy 挡住重试。
+            Err(error) => self.apply(VoiceModelEvent::Fail(FailReason::Io(error.to_string()))),
+        }
     }
 
     /// 确认态点「暂不下载」或下载中点「取消」。
@@ -389,10 +414,14 @@ fn apply_report(
     if current_generation.load(Ordering::SeqCst) != generation {
         return false;
     }
-    if let Ok(mut current) = state.lock() {
-        *current = transition(&current, event);
+    match state.lock() {
+        Ok(mut current) => {
+            *current = transition(&current, event);
+            true
+        }
+        // 锁中毒说明状态格已被 panic 污染：没真进状态机，不叫醒、不谎报。
+        Err(_) => false,
     }
-    true
 }
 
 fn cancelled() -> FailReason {
@@ -436,80 +465,200 @@ fn lock_dir(dir: &Path) -> Result<DirLock, FailReason> {
     Ok(DirLock { _file: file })
 }
 
+/// 安装事务 journal 名前缀：改任何正式文件之前先落 journal，
+/// 逐个记下本趟要装的文件与它原先有没有旧文件（`had_old`）。
+/// 没有 journal 就分不清「新装的文件」与「还没轮到备份的旧文件」，
+/// 断电后整组回滚会漏删新装的那个、留下新旧混搭 / 半套。
+const JOURNAL_PREFIX: &str = ".qingjian-voice-model.journal-";
+
 /// 安装事务提交标记名前缀：整组新文件都就位后先落标记、再删
 /// 备份。备份被占用删不掉（Server 正开着旧模型）时标记留着，
 /// 下趟恢复认标记清备份、保留新文件，不误恢复旧文件。
+/// 标记 / journal / 备份都带同一事务后缀（进程号 + 事务号），
+/// 恢复只认同后缀的一组：别趟的残留标记不许替本趟未提交的
+/// 备份做主（全局认标记会把后来未提交事务的备份误删、留混搭）。
 const COMMIT_MARKER_PREFIX: &str = ".qingjian-voice-model.committed-";
 
-fn commit_marker(dir: &Path, generation: u64) -> PathBuf {
+fn commit_marker(dir: &Path, txn: u64) -> PathBuf {
     dir.join(format!(
-        "{COMMIT_MARKER_PREFIX}{}-{generation}",
+        "{COMMIT_MARKER_PREFIX}{}-{txn}",
         std::process::id()
     ))
 }
 
-/// 上趟崩溃 / 断电留下的残局（持锁时调，没有别人在下）：
-/// - 有提交标记：事务已提交，保留正式位置的新文件，
-///   只清备份、半成品与标记；
-/// - 无标记但有 `.old-*` 备份：事务没走完，整组旧文件恢复，
-///   宁可丢掉已装一半的新文件，也不留新旧混搭的一套；
-/// - `.part-*` 半成品直接清掉；
-/// - 旧版共用名 `.part` / `.old`（`with_extension` 产物）同理，
-///   升级上来残留的也一并处理。
-fn recover_leftovers(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn journal_path(dir: &Path, txn: u64) -> PathBuf {
+    dir.join(format!("{JOURNAL_PREFIX}{}-{txn}", std::process::id()))
+}
+
+/// 本趟事务号：趟次号只在单个 job 内递增，进程重启 / 换 job
+/// 会重用；再混入时刻与进程号，残留 journal / 标记的后缀
+/// 不会跟新一趟撞上被误认。
+fn unique_txn(generation: u64) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    nanos ^ generation.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (u64::from(std::process::id()) << 32)
+}
+
+fn io_fail(error: std::io::Error) -> FailReason {
+    FailReason::Io(error.to_string())
+}
+
+/// 删文件并确认真没了：不存在算成功，删不掉（被占用等）报错。
+/// 恢复阶段靠它决定能不能继续——删不掉还往下走、把标记先删了，
+/// 下趟就会把已提交的新文件误恢复成旧文件。
+fn remove_confirmed(path: &Path) -> Result<(), FailReason> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(_) if path.symlink_metadata().is_err() => Ok(()),
+        Err(error) => Err(io_fail(error)),
+    }
+}
+
+/// 解析 journal 内容：每行 `<文件名> <0|1>`（原先有没有旧文件）。
+/// 文件名只认 [`FILES`] 里的两个，别的（写坏 / 被篡改的路径）
+/// 一律报错停下，绝不拿 journal 里的路径去删任意文件。
+fn parse_journal(text: &str) -> Result<Vec<(&'static str, bool)>, FailReason> {
+    let mut entries: Vec<(&'static str, bool)> = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.split_whitespace();
+        let (Some(name), Some(had_old), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(FailReason::Io(format!(
+                "corrupt model journal line: {line}"
+            )));
+        };
+        let Some(file) = FILES.iter().find(|file| file.name == name) else {
+            return Err(FailReason::Io(format!(
+                "model journal names unknown file: {name}"
+            )));
+        };
+        if entries.iter().any(|(seen, _)| *seen == file.name) {
+            return Err(FailReason::Io(format!(
+                "model journal repeats file: {name}"
+            )));
+        }
+        if had_old != "0" && had_old != "1" {
+            return Err(FailReason::Io(format!(
+                "corrupt model journal flag: {line}"
+            )));
+        }
+        entries.push((file.name, had_old == "1"));
+    }
+    if entries.is_empty() {
+        return Err(FailReason::Io("empty model journal".to_owned()));
+    }
+    Ok(entries)
+}
+
+/// 上趟崩溃 / 断电留下的残局（持锁时调，没有别人在下）。
+/// 任一步清不掉就报错中止本趟下载、残局原样留着下趟再恢复，
+/// 绝不带着没恢复完的残局继续装（会把两趟的备份 / 标记搅在一起）：
+/// - 有 journal + 同后缀提交标记：事务已提交，保留新文件，
+///   只清同后缀备份、journal、标记（先 journal 后标记，
+///   中途崩了也不会把已提交误判成未提交）；
+/// - 有 journal 无标记：事务没走完，整组回滚——有备份的恢复旧文件，
+///   原先没有旧文件的位置删掉已装的新文件，还没备份到的旧文件原地不动；
+/// - 无 journal 的旧残局（升级前版本）：标记只清同后缀备份，
+///   其余 `.old-*` / 旧版共用名 `.old` 备份按未提交整组恢复
+///   （不按修改时间猜新旧：同刻度 / 时钟回拨都会猜错，
+///   宁可整组回退旧套下趟重下，也不误删未提交备份留混搭）；
+/// - `.part-*` / 旧版 `.part` 半成品直接清掉（清不掉无害，名字带事务号不撞）。
+fn recover_leftovers(dir: &Path) -> Result<(), FailReason> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
     };
-    let mut committed = false;
-    let mut markers: Vec<PathBuf> = Vec::new();
-    // 同一正式位置可能有多份备份（多趟残留）：留修改时间最新的一份恢复。
+    // (路径, 后缀, 修改时间)
+    let mut journals: Vec<(PathBuf, String, std::time::SystemTime)> = Vec::new();
+    let mut markers: Vec<(PathBuf, String, std::time::SystemTime)> = Vec::new();
+    // (备份路径, 正式位置, 修改时间)
     let mut backups: Vec<(PathBuf, PathBuf, std::time::SystemTime)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(COMMIT_MARKER_PREFIX) {
-            committed = true;
-            markers.push(entry.path());
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if let Some(suffix) = name.strip_prefix(JOURNAL_PREFIX) {
+            journals.push((entry.path(), suffix.to_owned(), modified));
+            continue;
+        }
+        if let Some(suffix) = name.strip_prefix(COMMIT_MARKER_PREFIX) {
+            markers.push((entry.path(), suffix.to_owned(), modified));
             continue;
         }
         for file in &FILES {
             let dest = dir.join(file.name);
-            let legacy_old = dest.with_extension("old");
             if name.starts_with(&format!("{}.part-", file.name))
                 || name == format!("{}.part", file.name)
             {
                 let _ = std::fs::remove_file(entry.path());
-            } else if name.starts_with(&format!("{}.old-", file.name)) || entry.path() == legacy_old
+            } else if name.starts_with(&format!("{}.old-", file.name))
+                || entry.path() == dest.with_extension("old")
             {
-                let modified = entry
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
                 backups.push((entry.path(), dest, modified));
             }
         }
     }
-    if committed {
-        for (backup, _, _) in &backups {
-            let _ = std::fs::remove_file(backup);
-        }
-    } else {
-        for file in &FILES {
-            let dest = dir.join(file.name);
-            let mut mine: Vec<&(PathBuf, PathBuf, std::time::SystemTime)> =
-                backups.iter().filter(|(_, d, _)| *d == dest).collect();
-            mine.sort_by_key(|(_, _, modified)| *modified);
-            if let Some((newest, _, _)) = mine.pop() {
-                let _ = std::fs::remove_file(&dest);
-                let _ = std::fs::rename(newest, &dest);
-                for (stale, _, _) in mine {
-                    let _ = std::fs::remove_file(stale);
+    journals.sort_by_key(|(_, _, modified)| *modified);
+    for (journal, suffix, _) in &journals {
+        let committed = markers.iter().any(|(_, seen, _)| seen == suffix);
+        let text = std::fs::read_to_string(journal).map_err(io_fail)?;
+        for (name, had_old) in parse_journal(&text)? {
+            let dest = dir.join(name);
+            let backup = dir.join(format!("{name}.old-{suffix}"));
+            if committed {
+                remove_confirmed(&backup)?;
+            } else if had_old {
+                if backup.symlink_metadata().is_ok() {
+                    remove_confirmed(&dest)?;
+                    std::fs::rename(&backup, &dest).map_err(io_fail)?;
                 }
+                // 无备份：还没轮到备份、或上次恢复已恢复好，旧文件原地不动。
+            } else {
+                // 原先没这个文件：正式位置上有什么都是本趟装的半套，删掉。
+                remove_confirmed(&backup)?;
+                remove_confirmed(&dest)?;
             }
+            backups.retain(|(path, _, _)| *path != backup);
         }
+        // 先删 journal 再删标记：标记还在时崩溃仍按已提交恢复；
+        // 反过来 journal 独留会被误判未提交、删掉刚装好的文件。
+        remove_confirmed(journal)?;
+        if let Some((marker, _, _)) = markers.iter().find(|(_, seen, _)| seen == suffix) {
+            remove_confirmed(marker)?;
+        }
+        markers.retain(|(_, seen, _)| seen != suffix);
     }
-    for marker in markers {
-        let _ = std::fs::remove_file(marker);
+    // 无 journal 的标记（旧版本残留）：只清同后缀备份，别的备份不归它管。
+    for (marker, suffix, _) in &markers {
+        for file in &FILES {
+            let backup = dir.join(format!("{}.old-{suffix}", file.name));
+            remove_confirmed(&backup)?;
+            backups.retain(|(path, _, _)| *path != backup);
+        }
+        remove_confirmed(marker)?;
     }
+    // 剩下的无主备份：未提交残局整组恢复（每位置留最新一份）。
+    for file in &FILES {
+        let dest = dir.join(file.name);
+        let mut mine: Vec<&(PathBuf, PathBuf, std::time::SystemTime)> = backups
+            .iter()
+            .filter(|(_, seen, _)| *seen == dest)
+            .collect();
+        mine.sort_by_key(|(_, _, modified)| *modified);
+        let Some((newest, _, _)) = mine.pop() else {
+            continue;
+        };
+        // 先删陈旧备份再恢复：恢复完才删、删不掉，下趟会把陈旧的盖回来。
+        for (stale, _, _) in &mine {
+            remove_confirmed(stale)?;
+        }
+        remove_confirmed(&dest)?;
+        std::fs::rename(newest, &dest).map_err(io_fail)?;
+    }
+    Ok(())
 }
 
 /// 真正的下载：持同目录锁，两个文件依次下到本趟专属临时名，
@@ -525,7 +674,7 @@ fn download(
 ) -> Result<(), FailReason> {
     std::fs::create_dir_all(dir).map_err(|error| FailReason::Io(error.to_string()))?;
     let _lock = lock_dir(dir)?;
-    recover_leftovers(dir);
+    recover_leftovers(dir)?;
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut done_before = 0u64;
     let result = (|| -> Result<(), FailReason> {
@@ -542,7 +691,9 @@ fn download(
             }
             let part = dir.join(scratch_name(file.name, "part", generation));
             let base = done_before;
-            qingjian_download::download_verified(
+            // 下载失败 / 取消也要清本趟半成品：它还没进 staged，
+            // 只靠 staged 清理会漏掉当前这个，240 MB 半文件一直躺着。
+            if let Err(error) = qingjian_download::download_verified(
                 &file_urls(file.name),
                 &part,
                 file.bytes,
@@ -554,8 +705,10 @@ fn download(
                         total: DOWNLOAD_BYTES,
                     });
                 },
-            )
-            .map_err(map_download_error)?;
+            ) {
+                let _ = std::fs::remove_file(&part);
+                return Err(map_download_error(error));
+            }
             // 最后一块之后才点的取消也算数：不进安装。
             check_cancel(cancel).inspect_err(|_| {
                 let _ = std::fs::remove_file(&part);
@@ -567,7 +720,7 @@ fn download(
         // 安装边界再查一次取消；事务一旦开始就走完（纯改名，很快），
         // 中途取消只会把整组留在新旧之间。
         check_cancel(cancel)?;
-        install_all(&staged, generation)
+        install_all(&staged, unique_txn(generation))
     })();
     if result.is_err() {
         for (part, _) in &staged {
@@ -577,60 +730,121 @@ fn download(
     result
 }
 
-/// 整组安装事务：先把所有旧文件挪到本趟备份名，再逐个把新文件
-/// 改名就位；任一步失败整组回滚（删已装新文件、恢复全部旧文件），
-/// 不留「第一个已换、第二个还是旧的」。全就位后先落提交标记再删
-/// 备份，备份删不掉就留标记给下趟恢复清理。
-/// 断电停在中途（无标记）靠下趟 [`recover_leftovers`] 整组恢复旧文件。
-fn install_all(staged: &[(PathBuf, PathBuf)], generation: u64) -> Result<(), FailReason> {
+/// 整组安装事务：先落 journal（记每个位置原先有没有旧文件），
+/// 再把旧文件挪到本趟备份名、逐个把新文件改名就位；任一步失败
+/// 整组回滚（删已装新文件、恢复全部旧文件），不留「第一个已换、
+/// 第二个还是旧的」。全就位后落提交标记再删备份 / journal / 标记，
+/// 删不掉就整组留着给下趟恢复按已提交清理。
+/// 回滚没走完时 journal 留着，下趟 [`recover_leftovers`]接着回滚；
+/// 断电停在中途（有 journal 无标记）同理整组恢复旧状态，
+/// 包括删掉原先不存在、已装一半的新文件。
+fn install_all(staged: &[(PathBuf, PathBuf)], txn: u64) -> Result<(), FailReason> {
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let dir = staged[0]
+        .1
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let had_old: Vec<bool> = staged
+        .iter()
+        .map(|(_, dest)| dest.symlink_metadata().is_ok())
+        .collect();
+    // journal 先落盘再动正式文件：写不进去就整趟中止，什么都没改。
+    let journal = journal_path(&dir, txn);
+    let mut text = String::new();
+    for ((_, dest), had) in staged.iter().zip(&had_old) {
+        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+        text.push_str(&format!("{name} {}\n", u8::from(*had)));
+    }
+    let journaled = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&journal)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(error) = journaled {
+        // 只删自己刚建的 journal；同名已存在是别趟残局，不许动它。
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&journal);
+        }
+        return Err(io_fail(error));
+    }
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new(); // (备份, 正式位置)
     let mut installed: Vec<&PathBuf> = Vec::new(); // 已就位的新文件位置
     // 回滚只删已就位的新文件、恢复已备份的旧文件；
-    // 还没轮到备份的旧文件原地不动。
-    let rollback = |backups: &[(PathBuf, PathBuf)], installed: &[&PathBuf]| {
+    // 还没轮到备份的旧文件原地不动。返回是否整组回滚干净：
+    // 没干净就留 journal 给下趟恢复接着回滚。
+    let rollback = |backups: &[(PathBuf, PathBuf)], installed: &[&PathBuf]| -> bool {
+        let mut clean = true;
         for dest in installed {
-            let _ = std::fs::remove_file(dest);
+            if remove_confirmed(dest).is_err() {
+                clean = false;
+            }
         }
         for (backup, dest) in backups {
-            let _ = std::fs::rename(backup, dest);
+            if std::fs::rename(backup, dest).is_err() {
+                clean = false;
+            }
         }
+        clean
     };
-    for (_, dest) in staged {
-        if dest.exists() {
+    let abort = |backups: &[(PathBuf, PathBuf)],
+                 installed: &[&PathBuf],
+                 error: std::io::Error|
+     -> FailReason {
+        if rollback(backups, installed) {
+            let _ = std::fs::remove_file(&journal);
+        }
+        io_fail(error)
+    };
+    for ((_, dest), had) in staged.iter().zip(&had_old) {
+        if *had {
             let name = dest.file_name().unwrap_or_default().to_string_lossy();
-            let backup = dest.with_file_name(scratch_name(&name, "old", generation));
+            let backup = dest.with_file_name(scratch_name(&name, "old", txn));
             if let Err(error) = std::fs::rename(dest, &backup) {
-                rollback(&backups, &installed);
-                return Err(FailReason::Io(error.to_string()));
+                return Err(abort(&backups, &installed, error));
             }
             backups.push((backup, dest.clone()));
         }
     }
     for (part, dest) in staged {
         if let Err(error) = std::fs::rename(part, dest) {
-            rollback(&backups, &installed);
-            return Err(FailReason::Io(error.to_string()));
+            return Err(abort(&backups, &installed, error));
         }
         installed.push(dest);
     }
-    if !backups.is_empty() {
-        // 提交点：标记落盘后事务算提交，之后崩溃 / 备份删不掉
-        // 都保留新文件。标记写不进去就整组回滚，不留无标记的
-        // 「新文件 + 备份」让下趟误恢复旧文件。
-        let dir = backups[0].1.parent().unwrap_or_else(|| Path::new("."));
-        let marker = commit_marker(dir, generation);
-        let marked = std::fs::File::create(&marker).and_then(|file| file.sync_all());
-        if let Err(error) = marked {
-            rollback(&backups, &installed);
-            return Err(FailReason::Io(error.to_string()));
+    // 提交点：标记落盘后事务算提交，之后崩溃 / 备份删不掉
+    // 都保留新文件。标记写不进去就整组回滚，不留无标记的
+    // 「新文件 + 备份」让下趟误恢复旧文件。fresh install
+    // （无旧文件、无备份）也要标记：否则 journal 独留会被
+    // 下趟误判未提交、删掉刚装好的整套。
+    let marker = commit_marker(&dir, txn);
+    let marked = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .and_then(|file| file.sync_all());
+    if let Err(error) = marked {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&marker);
         }
-        let mut all_removed = true;
-        for (backup, _) in &backups {
-            if std::fs::remove_file(backup).is_err() && backup.exists() {
-                all_removed = false;
-            }
+        return Err(abort(&backups, &installed, error));
+    }
+    let mut all_removed = true;
+    for (backup, _) in &backups {
+        if remove_confirmed(backup).is_err() {
+            all_removed = false;
         }
-        if all_removed {
+    }
+    if all_removed {
+        // 先 journal 后标记（理由同 recover_leftovers）；
+        // 删不掉就留着，下趟恢复按已提交清理，不影响已装好的文件。
+        if remove_confirmed(&journal).is_ok() {
             let _ = std::fs::remove_file(&marker);
         }
     }
@@ -723,17 +937,22 @@ mod tests {
         };
         let cancelled = transition(&downloading, VoiceModelEvent::Cancel);
         assert_eq!(cancelled, VoiceModelState::Cancelled);
-        // 取消之后线程迟到的进度、失败、完成都不能把状态改回去
+        // 取消之后线程迟到的进度、失败不能把状态改回去
         for event in [
             VoiceModelEvent::Progress {
                 done: 20,
                 total: 100,
             },
             VoiceModelEvent::Fail(FailReason::Network("late".to_owned())),
-            VoiceModelEvent::Finish,
         ] {
             assert_eq!(transition(&cancelled, event), VoiceModelState::Cancelled);
         }
+        // 但 Finish 只在整组事务提交后回报：已装好就报 Done，
+        // 不与磁盘状态不一致。
+        assert_eq!(
+            transition(&cancelled, VoiceModelEvent::Finish),
+            VoiceModelState::Done
+        );
     }
 
     #[test]
@@ -850,7 +1069,12 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".old-") || name.contains(".part-"))
+            .filter(|name| {
+                name.contains(".old-")
+                    || name.contains(".part-")
+                    || name.contains("journal-")
+                    || name.contains("committed-")
+            })
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         std::fs::remove_dir_all(&dir).unwrap();
@@ -888,7 +1112,7 @@ mod tests {
         std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
         std::fs::write(dir.join(scratch_name(TOKENS_FILE, "old", 7)), b"old-tokens").unwrap();
         std::fs::write(dir.join(scratch_name(TOKENS_FILE, "part", 7)), b"half").unwrap();
-        recover_leftovers(&dir);
+        recover_leftovers(&dir).unwrap();
         assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
         assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"old-tokens");
         assert!(!dir.join(scratch_name(TOKENS_FILE, "part", 7)).exists());
@@ -1118,11 +1342,205 @@ mod tests {
         std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
         std::fs::write(dir.join(scratch_name(TOKENS_FILE, "old", 7)), b"old-tokens").unwrap();
         std::fs::write(commit_marker(&dir, 7), b"").unwrap();
-        recover_leftovers(&dir);
+        recover_leftovers(&dir).unwrap();
         assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"new-model");
         assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"new-tokens");
         assert!(!dir.join(scratch_name(MODEL_FILE, "old", 7)).exists());
         assert!(!commit_marker(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_journal_without_old_set_removes_half_installed_new_set() {
+        let dir = scratch_dir("recover-journal-fresh");
+        // 全新安装断电在第一个文件就位后：无备份、无标记，
+        // 靠 journal 的 had_old=0 删掉半套，不留只有 model 的残局。
+        std::fs::write(
+            journal_path(&dir, 7),
+            format!("{MODEL_FILE} 0\n{TOKENS_FILE} 0\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(scratch_name(TOKENS_FILE, "part", 7)), b"half").unwrap();
+        recover_leftovers(&dir).unwrap();
+        assert!(!dir.join(MODEL_FILE).exists());
+        assert!(!dir.join(TOKENS_FILE).exists());
+        assert!(!journal_path(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_journal_mixed_had_old_restores_and_removes() {
+        let dir = scratch_dir("recover-journal-mixed");
+        // model 原先有旧文件、tokens 原先没有，两新文件都已就位未提交：
+        // model 恢复旧的，tokens 整删，不留新旧混搭。
+        std::fs::write(
+            journal_path(&dir, 7),
+            format!("{MODEL_FILE} 1\n{TOKENS_FILE} 0\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE), b"new-tokens").unwrap();
+        recover_leftovers(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
+        assert!(!dir.join(TOKENS_FILE).exists());
+        assert!(!journal_path(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_committed_journal_keeps_new_set_and_cleans_all() {
+        let dir = scratch_dir("recover-journal-committed");
+        std::fs::write(
+            journal_path(&dir, 7),
+            format!("{MODEL_FILE} 1\n{TOKENS_FILE} 0\n"),
+        )
+        .unwrap();
+        std::fs::write(commit_marker(&dir, 7), b"").unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE), b"new-tokens").unwrap();
+        std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
+        recover_leftovers(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"new-model");
+        assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"new-tokens");
+        assert!(!dir.join(scratch_name(MODEL_FILE, "old", 7)).exists());
+        assert!(!journal_path(&dir, 7).exists());
+        assert!(!commit_marker(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_marker_does_not_claim_later_uncommitted_backup() {
+        let dir = scratch_dir("recover-stale-marker");
+        // 上一趟已提交、标记没删掉；后来一趟未提交留了备份。
+        // 标记只认同后缀备份，后来这份必须恢复，不能被误删留混搭。
+        std::fs::write(commit_marker(&dir, 7), b"").unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"half-new-model").unwrap();
+        std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 8)), b"old-model").unwrap();
+        recover_leftovers(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
+        assert!(!commit_marker(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_committed_backup_stuck_keeps_marker_and_errors() {
+        let dir = scratch_dir("recover-committed-stuck");
+        // 备份删不掉（非空目录占名模拟被占用）：报错中止，
+        // 标记与 journal 必须留着，下趟仍按已提交恢复，
+        // 不能先删标记让下趟把新文件误恢复成旧的。
+        std::fs::write(
+            journal_path(&dir, 7),
+            format!("{MODEL_FILE} 1\n{TOKENS_FILE} 1\n"),
+        )
+        .unwrap();
+        std::fs::write(commit_marker(&dir, 7), b"").unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE), b"new-tokens").unwrap();
+        let stuck = dir.join(scratch_name(MODEL_FILE, "old", 7));
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("occupant"), b"x").unwrap();
+        assert!(recover_leftovers(&dir).is_err());
+        assert!(journal_path(&dir, 7).exists());
+        assert!(commit_marker(&dir, 7).exists());
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"new-model");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_uncommitted_restore_stuck_keeps_journal_and_errors() {
+        let dir = scratch_dir("recover-uncommitted-stuck");
+        // 正式位置被非空目录占住删不掉：恢复中止报错，
+        // journal 与备份留着下趟再恢复，不带着残局继续下载。
+        std::fs::write(
+            journal_path(&dir, 7),
+            format!("{MODEL_FILE} 1\n{TOKENS_FILE} 1\n"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join(MODEL_FILE)).unwrap();
+        std::fs::write(dir.join(MODEL_FILE).join("occupant"), b"x").unwrap();
+        std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
+        assert!(recover_leftovers(&dir).is_err());
+        assert!(journal_path(&dir, 7).exists());
+        assert!(dir.join(scratch_name(MODEL_FILE, "old", 7)).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_rejects_journal_naming_unknown_file() {
+        let dir = scratch_dir("recover-journal-traversal");
+        // journal 被写坏 / 篡改指向目录外：报错停下，绝不按它删文件。
+        std::fs::write(journal_path(&dir, 7), "../evil 0\n").unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"keep").unwrap();
+        assert!(recover_leftovers(&dir).is_err());
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"keep");
+        assert!(journal_path(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_all_fresh_set_success_leaves_no_journal_or_marker() {
+        let dir = scratch_dir("install-fresh-ok");
+        let mut staged = Vec::new();
+        for file in &FILES {
+            let part = dir.join(scratch_name(file.name, "part", 1));
+            std::fs::write(&part, b"new").unwrap();
+            staged.push((part, dir.join(file.name)));
+        }
+        install_all(&staged, 1).unwrap();
+        for file in &FILES {
+            assert_eq!(std::fs::read(dir.join(file.name)).unwrap(), b"new");
+        }
+        assert!(!journal_path(&dir, 1).exists());
+        assert!(!commit_marker(&dir, 1).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_all_fresh_set_failure_leaves_no_half_set_or_journal() {
+        let dir = scratch_dir("install-fresh-fail");
+        // 全新安装第二个临时文件缺失：回滚删第一个新文件，
+        // 回滚干净后 journal 一并清掉，不留残局。
+        let part = dir.join(scratch_name(MODEL_FILE, "part", 1));
+        std::fs::write(&part, b"new-model").unwrap();
+        let staged = vec![
+            (part, dir.join(MODEL_FILE)),
+            (
+                dir.join(scratch_name(TOKENS_FILE, "part", 1)),
+                dir.join(TOKENS_FILE),
+            ),
+        ];
+        assert!(install_all(&staged, 1).is_err());
+        assert!(!dir.join(MODEL_FILE).exists());
+        assert!(!dir.join(TOKENS_FILE).exists());
+        assert!(!journal_path(&dir, 1).exists());
+        assert!(!commit_marker(&dir, 1).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_state_reports_incomplete_during_transaction() {
+        let dir = scratch_dir("install-state-txn");
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE), b"new-tokens").unwrap();
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Installed { .. }
+        ));
+        // 事务 journal 在：哪怕两文件都在也只报未装好，读者不认混搭。
+        std::fs::write(journal_path(&dir, 7), b"").unwrap();
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Incomplete { .. }
+        ));
+        std::fs::remove_file(journal_path(&dir, 7)).unwrap();
+        // 提交标记在（已提交、清理未完）同样不报装好。
+        std::fs::write(commit_marker(&dir, 7), b"").unwrap();
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Incomplete { .. }
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1134,7 +1552,7 @@ mod tests {
         std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
         std::fs::write(dir.join(MODEL_FILE).with_extension("old"), b"old-model").unwrap();
         std::fs::write(dir.join(TOKENS_FILE).with_extension("old"), b"old-tokens").unwrap();
-        recover_leftovers(&dir);
+        recover_leftovers(&dir).unwrap();
         assert!(!dir.join(format!("{MODEL_FILE}.part")).exists());
         assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
         assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"old-tokens");

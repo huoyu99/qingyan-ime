@@ -6,6 +6,7 @@ struct Fake {
     range: Option<Result<bool, &'static str>>,
     set_text: Option<Result<(), &'static str>>,
     readback: Option<Readback>,
+    readback2: Option<Readback>,
     clear: Option<Result<(), &'static str>>,
     end: Option<Result<(), &'static str>>,
     insert: Option<Result<(), InsertFailure<&'static str>>>,
@@ -19,6 +20,7 @@ impl Fake {
             range: Some(Ok(true)),
             set_text: Some(Ok(())),
             readback: None,
+            readback2: None,
             clear: Some(Ok(())),
             end: Some(Ok(())),
             insert: Some(Ok(())),
@@ -46,7 +48,10 @@ impl CommitOps for Fake {
 
     fn read_range(&mut self, _max_units: usize) -> Readback {
         self.calls.push("read");
-        self.readback.take().unwrap_or(Readback::Unavailable)
+        self.readback
+            .take()
+            .or_else(|| self.readback2.take())
+            .unwrap_or(Readback::Unavailable)
     }
 
     fn clear_range(&mut self) -> Result<(), &'static str> {
@@ -289,6 +294,19 @@ fn commit_equal_to_preedit_readback_never_inserts() {
 }
 
 #[test]
+fn empty_commit_without_composition_never_inserts() {
+    // 空上屏 + 没组句：不许空插入（InsertTextAtSelection 空串会删用户选区）。
+    let mut fake = Fake::new();
+    fake.range = Some(Ok(false));
+    let report = commit_once(&mut fake, &[], PREEDIT);
+    assert_eq!(fake.calls, ["range"]);
+    assert_eq!(fake.insert_count(), 0);
+    assert!(!report.insert_attempted);
+    assert_eq!(report.write_state, WriteState::BeforeWrite);
+    assert_eq!(report.error, None);
+}
+
+#[test]
 fn get_range_fails_empty_commit_never_inserts() {
     let mut fake = Fake::new();
     fake.range = Some(Err("range"));
@@ -297,4 +315,77 @@ fn get_range_fails_empty_commit_never_inserts() {
     assert_eq!(fake.insert_count(), 0);
     assert_eq!(report.write_state, WriteState::BeforeWrite);
     assert_eq!(report.error, Some("range"));
+}
+
+#[test]
+fn clear_fails_and_preedit_still_there_never_inserts() {
+    // B12/B17：旧拼音在文档里、清不掉、复读仍是拼音时插入会
+    // 留下「拼音 + 上屏文本」；宁可报错不插入、不重复。
+    let mut fake = Fake::new();
+    fake.set_text = Some(Err("set_text"));
+    fake.readback = Some(Readback::Exact(PREEDIT.to_vec()));
+    fake.clear = Some(Err("clear"));
+    fake.readback2 = Some(Readback::Exact(PREEDIT.to_vec()));
+    let report = commit_once(&mut fake, TEXT, PREEDIT);
+    assert_eq!(
+        fake.calls,
+        ["range", "set_text", "read", "clear", "read", "move", "end"]
+    );
+    assert_eq!(fake.insert_count(), 0);
+    assert_eq!(report.write_state, WriteState::BeforeWrite);
+    assert_eq!(report.error, Some("clear"));
+}
+
+#[test]
+fn clear_fails_but_reread_empty_inserts_once() {
+    // 清报错但复读已空（宿主实际清了）：残留不存在，正常插入一次。
+    let mut fake = Fake::new();
+    fake.set_text = Some(Err("set_text"));
+    fake.readback = Some(Readback::Exact(PREEDIT.to_vec()));
+    fake.clear = Some(Err("clear"));
+    fake.readback2 = Some(Readback::Exact(Vec::new()));
+    let report = commit_once(&mut fake, TEXT, PREEDIT);
+    assert_eq!(fake.insert_count(), 1);
+    assert_eq!(report.write_state, WriteState::AfterWrite);
+    assert_eq!(report.error, None);
+}
+
+#[test]
+fn clear_fails_and_reread_is_commit_never_inserts() {
+    let mut fake = Fake::new();
+    fake.set_text = Some(Err("set_text"));
+    fake.readback = Some(Readback::Exact(PREEDIT.to_vec()));
+    fake.clear = Some(Err("clear"));
+    fake.readback2 = Some(Readback::Exact(TEXT.to_vec()));
+    let report = commit_once(&mut fake, TEXT, PREEDIT);
+    assert_eq!(fake.insert_count(), 0);
+    assert_eq!(report.write_state, WriteState::AfterWrite);
+    assert_eq!(report.error, None);
+}
+
+#[test]
+fn clear_fails_and_reread_unavailable_is_uncertain() {
+    let mut fake = Fake::new();
+    fake.set_text = Some(Err("set_text"));
+    fake.readback = Some(Readback::Exact(PREEDIT.to_vec()));
+    fake.clear = Some(Err("clear"));
+    fake.readback2 = Some(Readback::Unavailable);
+    let report = commit_once(&mut fake, TEXT, PREEDIT);
+    assert_eq!(fake.insert_count(), 0);
+    assert_eq!(report.write_state, WriteState::Uncertain);
+    assert_eq!(report.error, Some("clear"));
+}
+
+#[test]
+fn empty_commit_clear_fails_but_reread_empty_is_clean() {
+    // 空上屏清组句：清报错但复读已空，实际清掉了，不误报错误、不插入。
+    let mut fake = Fake::new();
+    fake.set_text = Some(Err("set_text"));
+    fake.readback = Some(Readback::Exact(PREEDIT.to_vec()));
+    fake.clear = Some(Err("clear"));
+    fake.readback2 = Some(Readback::Exact(Vec::new()));
+    let report = commit_once(&mut fake, &[], PREEDIT);
+    assert_eq!(fake.insert_count(), 0);
+    assert_eq!(report.write_state, WriteState::BeforeWrite);
+    assert_eq!(report.error, None);
 }

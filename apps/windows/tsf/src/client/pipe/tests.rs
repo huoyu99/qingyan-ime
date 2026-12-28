@@ -1174,3 +1174,136 @@ fn half_frame_reply_rounds_on_same_name() {
         server.join().expect("server thread");
     }
 }
+
+/// 取消尾部多字节（B02）：静默期连续取消读，缓冲尾部哨兵一字节
+/// 都不能被碰；放行后载荷尾部是被切开的多字节 UTF-8（切点落在
+/// 字符中间）+ 尾哨兵，逐字节精确到达，载荷之外的缓冲尾部
+/// 仍是哨兵——取消不能吃尾、不能串尾、不能越界写尾。
+#[test]
+fn cancelled_reads_preserve_multibyte_tail_exactly() {
+    let (name, server_file) = production_instance("cancel-tail");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let mut payload = stress_payload(0x7A11, 257);
+    // 尾部多字节：3 字节汉字 + 3 字节符号，发送时在字符中间切开。
+    payload.extend_from_slice("尾✓".as_bytes());
+    payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let server = thread::spawn({
+        let payload = payload.clone();
+        move || {
+            wait_client(&server_file);
+            release_rx.recv().expect("release signal");
+            let mut server_file = server_file;
+            // 切点落在「尾」的第一个字节后、以及尾哨兵中间。
+            let split = payload.len() - 9;
+            server_file
+                .write_all(&payload[..split])
+                .expect("write payload head");
+            thread::sleep(Duration::from_millis(30));
+            server_file
+                .write_all(&payload[split..payload.len() - 2])
+                .expect("write payload tail part");
+            thread::sleep(Duration::from_millis(30));
+            server_file
+                .write_all(&payload[payload.len() - 2..])
+                .expect("write payload last bytes");
+            let mut byte = [0u8; 1];
+            let _ = server_file.read(&mut byte);
+        }
+    });
+
+    let mut pipe = connect(&name).expect("overlapped connect");
+    // 缓冲比载荷长：尾部哨兵区取消期与读满后都必须原样。
+    let mut buf = vec![0xA5u8; payload.len() + 64];
+    for round in 0..12 {
+        let error = pipe
+            .read(&mut buf)
+            .expect_err("silent server read must would-block after cancel");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(232),
+            "cancel round {round} must report ERROR_NO_DATA, got {error:?}"
+        );
+        assert!(
+            buf.iter().all(|byte| *byte == 0xA5),
+            "cancel round {round} touched buffer head or tail sentinel"
+        );
+    }
+    release_tx.send(()).expect("release server");
+    let started = Instant::now();
+    let mut filled = 0;
+    while filled < payload.len() {
+        match pipe.read(&mut buf[filled..payload.len()]) {
+            Ok(0) => panic!("tail payload hit EOF at {filled} bytes"),
+            Ok(read) => filled += read,
+            Err(error) if error.raw_os_error() == Some(232) => {
+                assert!(
+                    started.elapsed() < IO_TIMEOUT,
+                    "tail payload not delivered within production IO_TIMEOUT"
+                );
+            }
+            Err(error) => panic!("tail payload read failed: {error:?}"),
+        }
+    }
+    assert_exact_bytes(
+        "cancelled-read multibyte tail",
+        &payload,
+        &buf[..payload.len()],
+    );
+    assert_eq!(
+        &buf[payload.len() - 10..payload.len()],
+        "尾✓"
+            .as_bytes()
+            .iter()
+            .chain([0xDE, 0xAD, 0xBE, 0xEF].iter())
+            .copied()
+            .collect::<Vec<_>>()
+            .as_slice(),
+        "multibyte tail bytes corrupted"
+    );
+    assert!(
+        buf[payload.len()..].iter().all(|byte| *byte == 0xA5),
+        "read wrote past payload into tail sentinel"
+    );
+    drop(pipe);
+    server.join().expect("server thread");
+}
+
+/// 真实时限 + 同名恢复（B02 能做的安装宿主恢复形状）：静默 Server
+/// 下生产 `IO_TIMEOUT`（2 秒）读必须在时限附近超时——不提前误报、
+/// 不远超冻结宿主；超时毒化后同名起真实 Server（生产参数实例 +
+/// 真实 Router）开会话、第二请求、关会话完整恢复。已安装 exe /
+/// TSF DLL 宿主本身不在本用例内，需安装包烟测 + 真机验收。
+#[test]
+fn production_timeout_is_real_then_same_name_recovers() {
+    let (name, server_file) = production_instance("real-deadline");
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        wait_client(&server_file);
+        release_rx.recv().expect("release signal");
+    });
+    let mut stream = DeadlineStream::new(connect(&name).expect("overlapped connect"), IO_TIMEOUT);
+    let started = Instant::now();
+    let error = stream
+        .read(&mut [0u8; 16])
+        .expect_err("silent server must time out at production deadline");
+    let elapsed = started.elapsed();
+    eprintln!("production deadline diagnostic: elapsed={elapsed:?} error={error:?}");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        elapsed + Duration::from_millis(100) >= IO_TIMEOUT,
+        "read timed out early at {elapsed:?}, production limit is {IO_TIMEOUT:?}"
+    );
+    assert!(
+        elapsed < IO_TIMEOUT + Duration::from_millis(500),
+        "read exceeded production limit by too much: {elapsed:?} vs {IO_TIMEOUT:?}"
+    );
+    // 毒化：后续读写立刻失败，不再碰管道冻结宿主。
+    assert_eq!(
+        stream.write_all(b"x").expect_err("poisoned write").kind(),
+        io::ErrorKind::BrokenPipe
+    );
+    drop(stream);
+    release_tx.send(()).expect("release server");
+    server.join().expect("server thread");
+    reconnect_same_name(&name, 21);
+}

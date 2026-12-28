@@ -272,19 +272,17 @@ impl TextService_Impl {
     }
 
     /// 这一刻光标在确知普通的可编辑输入框里（见 [`Self::field_grade`]）：
-    /// 桌面空白、网页非输入区、查不到作用域且证据不全、组句中但
-    /// 探针未确知，都报假，Server 门控不开、键盘触发不吃。
+    /// 桌面空白、网页非输入区、查不到作用域、组句中但探针未确知，
+    /// 都报假，Server 门控不开、键盘触发不吃。
     pub(super) fn editable_focus(&self) -> bool {
         self.field_grade().0 == FieldGrade::Ordinary
     }
 
-    /// 字段三级 + 代次：探针确知输入作用域非私密是 `Ordinary`；
-    /// 查不到作用域（记事本等普通宿主）只有作用域缺失证据全齐
-    /// （见 `com::field::ScopeLessEvidence`）才 `Ordinary`；
-    /// 私密作用域 / 禁键盘 / 已知私密是 `Private`，优先级不变；
-    /// 探针没回来、没上下文、非前台、排除宿主、证据缺任一项
-    /// 都是 `Unknown` 不放行。组句中不强判：判定与非组句完全
-    /// 一致，组句本身不构成「普通字段」证据。
+    /// 字段三级 + 代次：只有探针确知输入作用域非私密才 `Ordinary`；
+    /// 私密作用域 / 禁键盘 / 已知私密是 `Private`；查不到作用域
+    /// （记事本等）、探针没回来、没上下文、非前台、排除宿主都是
+    /// `Unknown` 不放行。组句中不强判：判定与非组句完全一致，
+    /// 组句本身不构成「普通字段」证据。
     ///
     /// 代次按字段身份（文档管理器 + 上下文 + 视图窗口 + 作用域
     /// 指纹，见 `com::field`）递增：同一 `ITfContext` 被不同字段
@@ -321,10 +319,9 @@ impl TextService_Impl {
         }
         // 私密判定不能信旧值：同一文档从普通框点进密码 / 无痕框，
         // 起组句时记的 is_private 还是假。现查输入作用域（异步探针），
-        // 只认 700 ms 内查过的上下文；探针没回来这一拍报未知，
-        // 查不到作用域（记事本等不支持属性）还要作用域缺失证据
-        // 全齐才普通，门控晚开 / 不开，不拿陈旧判定或单次
-        // 「查不到」在私密框开录音。
+        // 只认 700 ms 内查过且确知非私密的上下文；探针没回来、或
+        // 查不到作用域（记事本等不支持属性），这一拍都报未知，
+        // 门控晚开 / 不开，不拿陈旧判定或「查不到」在私密框开录音。
         // 探针必须提前续查：SyncMode 每 320 ms 一拍、探针新鲜期 700 ms，
         // 若只在过期后重查，节奏必然是「过期报假 → 探针回来报真 →
         // 两拍后再过期报假」，editable 每约 370 ms 真假交替，Server
@@ -335,9 +332,8 @@ impl TextService_Impl {
         // 组句中同样走这条：Poll 每 80 ms 调到这里续查，探针保持新鲜。
         let probe =
             crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
-        let stale_soon = probe
-            .as_ref()
-            .is_none_or(|snapshot| snapshot.age > std::time::Duration::from_millis(300));
+        let stale_soon =
+            probe.is_none_or(|(_, age, _)| age > std::time::Duration::from_millis(300));
         if stale_soon
             && let Err(error) = crate::com::edit::request_privacy_probe(
                 &context,
@@ -348,34 +344,13 @@ impl TextService_Impl {
         {
             log(&format!("requesting the privacy probe failed: {error}"));
         }
-        let (result, fingerprint, scope_less) = match &probe {
-            Some(snapshot) => {
-                // 作用域缺失证据只在查不到作用域时组装：键盘确知
-                // 未禁用、文档确知可写、视图窗口在，缺一仍未知。
-                // 已知私密 / 禁键盘已在上面先判 Private，不进这里。
-                let scope_less = match (snapshot.result, snapshot.unknown) {
-                    (None, Some(unknown)) => Some(crate::com::field::ScopeLessEvidence {
-                        unknown,
-                        streak: snapshot.streak,
-                        keyboard_enabled_known: crate::com::context::keyboard_enabled_known(
-                            &context,
-                        ),
-                        document_writable: document_writable(&context),
-                        has_view: field_identity(&context, 0).view != 0,
-                    }),
-                    _ => None,
-                };
-                (Some(snapshot.result), snapshot.fingerprint, scope_less)
-            }
-            None => (None, 0, None),
+        let (result, fingerprint) = match probe {
+            Some((result, _, fingerprint)) => (Some(result), fingerprint),
+            None => (None, 0),
         };
-        let grade = grade_from_probe(result, false, self.shared.composing(), scope_less);
+        let grade = grade_from_probe(result, false, self.shared.composing());
         let identity = field_identity(&context, fingerprint);
-        let generation = observe(identity, grade);
-        if let Some(evidence) = scope_less {
-            log_scope_less_grade(identity.context, generation, grade, evidence);
-        }
-        (grade, generation)
+        (grade, observe(identity, grade))
     }
 
     /// 当前焦点文档的上下文：优先击键 sink 记下的内层上下文（量光标 /
@@ -704,51 +679,6 @@ impl TextService_Impl {
             let _ = unsafe { mgr.RemoveItem(&button) };
         }
     }
-}
-
-/// 文档确知可写：`GetStatus` 成功且无只读 / 加载中标志。
-/// 读不到状态按不可写（证据缺失），不按可写猜——作用域缺失
-/// 证据靠它排除只读文档 / 网页非输入区这类无落点上下文。
-fn document_writable(context: &ITfContext) -> bool {
-    use windows::Win32::UI::TextServices::{TF_SD_LOADING, TF_SD_READONLY};
-    unsafe { context.GetStatus() }
-        .is_ok_and(|status| status.dwDynamicFlags & (TF_SD_READONLY | TF_SD_LOADING) == 0)
-}
-
-/// 作用域缺失定级日志（同上下文同代次同等级只记一次，轮询
-/// 每拍调 `field_grade` 不刷屏）：记事本真机仍 Unknown 时，
-/// 靠它看清缺哪项证据；转 Ordinary 时也留一笔确认走的是
-/// 证据链而不是作用域。只记判定与证据布尔，不记文本内容。
-fn log_scope_less_grade(
-    context: isize,
-    generation: u64,
-    grade: FieldGrade,
-    evidence: crate::com::field::ScopeLessEvidence,
-) {
-    thread_local! {
-        static LAST: std::cell::Cell<Option<(isize, u64, u8)>> =
-            const { std::cell::Cell::new(None) };
-    }
-    let grade_tag = match grade {
-        FieldGrade::Ordinary => 0,
-        FieldGrade::Private => 1,
-        FieldGrade::Unknown => 2,
-    };
-    let key = (context, generation, grade_tag);
-    LAST.with(|slot| {
-        if slot.get() == Some(key) {
-            return;
-        }
-        slot.set(Some(key));
-        log(&format!(
-            "scope-less field grade={grade:?} reason={} streak={} keyboard_enabled_known={} document_writable={} has_view={}",
-            evidence.unknown.label(),
-            evidence.streak,
-            evidence.keyboard_enabled_known,
-            evidence.document_writable,
-            evidence.has_view
-        ));
-    });
 }
 
 /// 字段身份四元组：文档管理器 + 上下文 + 视图窗口 + 作用域指纹。

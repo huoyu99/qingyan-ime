@@ -145,6 +145,11 @@ pub(super) fn commit_once<O: CommitOps>(
         }
     };
     if !has_composition {
+        if text.is_empty() {
+            // 空上屏且没组句可清：无事可做。绝不拿空串去
+            // InsertTextAtSelection，那会把用户当前选区替换成空、删掉选中文本。
+            return report(WriteState::BeforeWrite, false, Vec::new(), None);
+        }
         return insert_once(ops, text, Vec::new());
     }
     match ops.set_text(text) {
@@ -165,10 +170,51 @@ pub(super) fn commit_once<O: CommitOps>(
                     report(WriteState::AfterWrite, false, nonfatal, None)
                 }
                 Readback::Exact(units) if units == preedit || units.is_empty() => {
-                    // 证明还没写：清残留拼音、移光标、结束组句都尽力而为
-                    // （个别宿主拒绝组句范围写入，清不掉也不能挡住上屏），
-                    // 然后选区插入一次。
-                    let clear_result = ops.clear_range();
+                    // 证明还没写：清残留拼音后选区插入一次。
+                    // 读回为空（拼音没进文档）时清 / 结束失败无残留，
+                    // 不挡上屏；读回是旧拼音且清失败时必须复读确认：
+                    // 拼音还在就绝不插入，否则残留拼音 + 上屏文本
+                    // 并存（B12/B17 旧组句未能清除的选区插入边界）。
+                    let residual_possible = !units.is_empty();
+                    let mut clear_result = ops.clear_range();
+                    if residual_possible && clear_result.is_err() {
+                        match ops.read_range(max_units) {
+                            // 复读已空：宿主实际清了，清算成功
+                            // （空上屏时下面不再误报 clear 错误）。
+                            Readback::Exact(after) if after.is_empty() => clear_result = Ok(()),
+                            Readback::Exact(after) if after == text => {
+                                let mut nonfatal = vec![set_error];
+                                move_and_end(ops, &mut nonfatal);
+                                return report(WriteState::AfterWrite, false, nonfatal, None);
+                            }
+                            Readback::Exact(after) if after == preedit => {
+                                let mut nonfatal = vec![set_error];
+                                move_and_end(ops, &mut nonfatal);
+                                let Err(clear_error) = clear_result else {
+                                    unreachable!("clear failed above")
+                                };
+                                return report(
+                                    WriteState::BeforeWrite,
+                                    false,
+                                    nonfatal,
+                                    Some(clear_error),
+                                );
+                            }
+                            Readback::Exact(_) | Readback::Longer | Readback::Unavailable => {
+                                let mut nonfatal = vec![set_error];
+                                move_and_end(ops, &mut nonfatal);
+                                let Err(clear_error) = clear_result else {
+                                    unreachable!("clear failed above")
+                                };
+                                return report(
+                                    WriteState::Uncertain,
+                                    false,
+                                    nonfatal,
+                                    Some(clear_error),
+                                );
+                            }
+                        }
+                    }
                     let mut nonfatal = vec![set_error];
                     move_and_end(ops, &mut nonfatal);
                     if text.is_empty() {
