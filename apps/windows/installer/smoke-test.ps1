@@ -102,7 +102,7 @@ public static class TsfProbe {
     }
 }
 '@
-$hr = [TsfProbe]::CreateAndQuery($Clsid, '{AA80E801-2021-11D2-93E0-0060B067B86E}')
+$hr = [TsfProbe]::CreateAndQuery($Clsid, '{AA80E7F7-2021-11D2-93E0-0060B067B86E}')
 Assert ($hr -eq 0) ("TSF DLL CoCreateInstance + QI ITfTextInputProcessor hr=0x{0:X8}" -f $hr)
 
 # 4) Explicit Server start (silent install does not start it by design).
@@ -182,6 +182,63 @@ Send-Frame $pipe '{"Indicator":{"session":4242,"command":"TogglePunctuation"}}'
 Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
 $ind2 = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync.indicator.full_width_punctuation
 Assert ($ind2 -eq $ind0) "indicator TogglePunctuation restores state ($ind2)"
+
+# 5b2) Real indicator menu popup: ShowMenu must create the menu host
+# window + system menu window in the Server process; WM_CANCELMODE
+# (the code's own close channel) must dismiss both and the Server must
+# still answer SyncMode afterwards.
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class WinProbe {
+    delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
+    public static string[] ClassesOf(uint pid) {
+        var list = new List<string>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr lp) {
+            uint p; GetWindowThreadProcessId(hwnd, out p);
+            if (p == pid) {
+                var sb = new StringBuilder(256);
+                GetClassNameW(hwnd, sb, 256);
+                list.Add(hwnd.ToInt64() + ":" + sb.ToString());
+            }
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+}
+'@
+$srvPid = [uint32](Get-Process qingjian-server).Id
+[void][WinProbe]::AllowSetForegroundWindow($srvPid)
+Send-Frame $pipe '{"Indicator":{"session":4242,"command":{"ShowMenu":{"x":400,"y":400}}}}'
+$hostHwnd = $null; $menuSeen = $false
+$deadline = (Get-Date).AddSeconds(5)
+do {
+    Start-Sleep -Milliseconds 250
+    foreach ($w in [WinProbe]::ClassesOf($srvPid)) {
+        if ($w -like '*:QingjianIndicatorMenuHost') { $hostHwnd = [IntPtr][int64]($w.Split(':')[0]) }
+        if ($w -like '*:#32768') { $menuSeen = $true }
+    }
+} while ((-not $hostHwnd -or -not $menuSeen) -and (Get-Date) -lt $deadline)
+Write-Host "SMOKE INFO: server windows: $([WinProbe]::ClassesOf($srvPid) -join ', ')"
+Assert ($null -ne $hostHwnd) 'indicator menu host window appeared in server process'
+Assert ($menuSeen) 'system menu window (#32768) appeared'
+[void][WinProbe]::PostMessageW($hostHwnd, 0x001F, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CANCELMODE
+$deadline = (Get-Date).AddSeconds(3)
+do {
+    Start-Sleep -Milliseconds 250
+    $left = @([WinProbe]::ClassesOf($srvPid) | Where-Object { $_ -like '*:QingjianIndicatorMenuHost' -or $_ -like '*:#32768' })
+} while ($left.Count -gt 0 -and (Get-Date) -lt $deadline)
+Assert ($left.Count -eq 0) 'indicator menu dismissed by WM_CANCELMODE'
+Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
+$afterMenu = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
+Assert ($null -ne $afterMenu) 'server answers SyncMode after menu cancel'
 
 # 5c) Voice path with no offline model on the runner: VoiceKey has no
 # reply; Poll must show recording never started, no commit, and typing
