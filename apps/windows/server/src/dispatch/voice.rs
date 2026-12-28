@@ -392,6 +392,21 @@ impl Router {
             // 锚点补发只该带 down=true；带 false 的是异常发送端，别凭它掐段。
             return;
         }
+        if down && !anchor_only {
+            // 定位误触发报告（左键双击弹提示等）：每记真实触发按下记
+            // 来源 / 会话 / 宿主，不记文本与音频。锚点补发不记（常规路径）。
+            tracing::info!(
+                ?session,
+                ?source,
+                app = self
+                    .sessions
+                    .get(&session)
+                    .and_then(|info| info.app.as_deref())
+                    .unwrap_or_default(),
+                available = self.voice.available(),
+                "语音触发按下"
+            );
+        }
         if down {
             if anchor_only {
                 // 量到光标后的锚点补发：只在这一段还在语音中时换锚点；

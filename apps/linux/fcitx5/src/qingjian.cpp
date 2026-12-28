@@ -209,12 +209,12 @@ bool QingjianEngine::connect(InputContext *context) {
         session->generation = shared_->generation;
         nlohmann::json response;
         reason = "handshake-response";
-        if (!shared_->connection.send({{"OpenSession", {{"session", session->id}, {"app", context->program()}, {"protocol", 14}}}}, &response)
+        if (!shared_->connection.send({{"OpenSession", {{"session", session->id}, {"app", context->program()}, {"protocol", 14}}}}, &response, qingjian::Connection::kHandshakeTimeout)
             || response.at("Update").at("session") != session->id
             || response.at("Update").at("linux_ui").at("version") != 3)
             throw std::runtime_error("protocol mismatch");
         reason = "linux-handshake-response";
-        if (!shared_->connection.send({{"LinuxHello", {{"version", 3}, {"session", session->id}, {"generation", session->generation}, {"context", contextIdentity(context)}}}}, &response)
+        if (!shared_->connection.send({{"LinuxHello", {{"version", 3}, {"session", session->id}, {"generation", session->generation}, {"context", contextIdentity(context)}}}}, &response, qingjian::Connection::kHandshakeTimeout)
             || response.at("LinuxHello").at("version") != 3 || response.at("LinuxHello").at("session") != session->id) throw std::runtime_error("linux handshake");
         session->preeditMode = response.at("LinuxHello").at("preedit").get<std::string>();
         if (session->preeditMode != "both" && session->preeditMode != "window" && session->preeditMode != "inline")
