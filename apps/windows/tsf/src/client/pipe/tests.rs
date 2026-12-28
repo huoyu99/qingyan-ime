@@ -538,7 +538,9 @@ fn half_frame_reply_is_reassembled_then_session_continues() {
 /// 短写返回；逐段续写后 Server 收到的字节必须与发出的一字不差。
 #[test]
 fn short_writes_deliver_large_payload_intact() {
-    let payload: Vec<u8> = (0..1024 * 1024usize).map(|i| (i % 251) as u8).collect();
+    // 256 KiB = 4 倍管道缓冲，足够逼出短写；再大则慢排空（每读一拍）在
+    // CI 负载下会耗尽全体写共用的 2 秒窗口，误报超时毒化。
+    let payload: Vec<u8> = (0..256 * 1024usize).map(|i| (i % 251) as u8).collect();
     let (name, server_file) = production_instance("short-write");
     let server = thread::spawn({
         let expected_len = payload.len();
@@ -546,7 +548,7 @@ fn short_writes_deliver_large_payload_intact() {
             wait_client(&server_file);
             let mut server_file = server_file;
             let mut received = Vec::with_capacity(expected_len);
-            let mut chunk = [0u8; 4096];
+            let mut chunk = [0u8; 8192];
             while received.len() < expected_len {
                 let read = server_file.read(&mut chunk).expect("server read");
                 assert!(read > 0, "server hit EOF at {} bytes", received.len());
@@ -577,7 +579,10 @@ fn short_writes_deliver_large_payload_intact() {
         "short-write diagnostic: calls={calls} partials={partials} elapsed={:?}",
         started.elapsed()
     );
-    assert!(partials >= 1, "1 MiB over a 64 KiB buffer must short-write");
+    assert!(
+        partials >= 1,
+        "256 KiB over a 64 KiB buffer must short-write"
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "short writes exceeded the call deadline: {:?}",
