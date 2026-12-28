@@ -70,6 +70,18 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(eat.into());
         }
         let eat = self.would_eat(&event);
+        // Explorer 改名框无法输入定位（真机 P0）：只记宿主与判定，
+        // 不记键内容。eat=true 后无组句/无上屏看 composition 日志，
+        // eat=false 说明键原生交回应用、问题在应用侧焦点。
+        if crate::com::host_app_name().is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+        {
+            log(&format!(
+                "explorer key test: eat={eat} composing={} english={} private={}",
+                self.shared.composing(),
+                self.mode_state.english(),
+                self.shared.is_private()
+            ));
+        }
         // 不吃的键交给应用：用户的动作已经离开这段组句了，
         // 「刚删空」到此作废（issue #932）。不清的话它会一直留着，
         // 下一轮在组句外长按退格时第一记被吃、系统的自动重复被截断，

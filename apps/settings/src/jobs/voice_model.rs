@@ -1,10 +1,11 @@
 //! 语音页的后台活：离线模型（SenseVoice）装没装、下载这一趟走到哪一步。
 //!
-//! 模型不随包分发，用户在语音页确认后才下（下载约 163 MB、装好约 239 MB，
-//! FunASR Model License v1.1，确认态里写明署名）。托管还没定（上游仓库还是自有源），
-//! 所以 [`SOURCE`] 的地址与哈希先空着：确认下载时明确报「下载源未配置」，
-//! 不假装在下。源定下来后把地址、SHA256 与解包格式一起接进 [`download`]，
-//! 状态机与界面不用改。
+//! 模型不随包分发，用户在语音页确认后才下（约 240 MB，
+//! FunASR Model License v1.1，确认态里写明署名）。源是 sherpa-onnx
+//! 作者的 Hugging Face 仓库固定 revision（见 [`FILES`]），官方源
+//! 不通时试镜像，两个文件都按写死的字节数与 SHA256 核对，
+//! 校验通过才原子改名装进模型目录；已有正确文件不重下，
+//! 下载失败不碰已有文件。
 //!
 //! 模型目录与 Windows Server 读的是同一处：`[voice] model_dir` 写了用它，
 //! 否则用户数据目录 `downloads/models/sensevoice/`，里面放
@@ -25,35 +26,51 @@ pub const TOKENS_FILE: &str = "tokens.txt";
 /// 装好的模型文件大小（字节），状态行拿它核对装的是不是这一版。
 pub const MODEL_BYTES: u64 = 239_233_841;
 
-/// 下载包大小的约数（字节），只用于确认态与进度总量的显示。
-// 下载源未接（托管未定），以下为下载接线预留，暂时未用。
-#[allow(dead_code)]
-pub const DOWNLOAD_BYTES: u64 = 163_000_000;
+/// 词表文件大小（字节）。
+pub const TOKENS_BYTES: u64 = 315_894;
+
+/// 下载总字节数（两个文件之和），进度总量的分母。
+pub const DOWNLOAD_BYTES: u64 = MODEL_BYTES + TOKENS_BYTES;
 
 /// 离线模型在 `UserDirs::models()` 下的子目录名，与 Server 侧一致。
 const MODEL_SUBDIR: &str = "sensevoice";
 
-/// 下载源：包的直链与整包 SHA256。托管未定，先空着（见模块说明）。
-struct ModelSource {
-    url: &'static str,
+/// 一个待下载文件的规格：名字、字节数、SHA256。源仓库固定
+/// revision，不跟 `main` 漂移；哈希与 sherpa-onnx 官方导出一致。
+struct ModelFile {
+    name: &'static str,
+    bytes: u64,
     sha256: &'static str,
 }
 
-const SOURCE: ModelSource = ModelSource {
-    url: "",
-    sha256: "",
-};
+const FILES: [ModelFile; 2] = [
+    ModelFile {
+        name: MODEL_FILE,
+        bytes: MODEL_BYTES,
+        sha256: "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+    },
+    ModelFile {
+        name: TOKENS_FILE,
+        bytes: TOKENS_BYTES,
+        sha256: "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+    },
+];
 
-impl ModelSource {
-    /// 地址与哈希都填了才算配好；只填一半一样不能下（下了没法核对）。
-    fn configured(&self) -> bool {
-        !self.url.trim().is_empty() && !self.sha256.trim().is_empty()
-    }
+/// 下载地址：官方 Hugging Face 在前，镜像在后（哈希核对兜底）。
+fn file_urls(name: &str) -> Vec<String> {
+    const REPO: &str = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07";
+    vec![
+        format!("https://huggingface.co/{REPO}/{name}"),
+        format!("https://hf-mirror.com/{REPO}/{name}"),
+    ]
 }
 
-/// 下载源配好了没有。没配好时确认下载直接失败，不进下载态。
+/// 下载源配好了没有。规格写死，恒为真；保留这个入口供状态机
+/// 与界面沿用「未配置当场失败」的分支。
 pub fn source_configured() -> bool {
-    SOURCE.configured()
+    FILES
+        .iter()
+        .all(|file| file.bytes > 0 && file.sha256.len() == 64)
 }
 
 /// 下载这一趟的状态，语音页按它画按钮与进度。
@@ -77,16 +94,12 @@ pub enum VoiceModelState {
 
 impl VoiceModelState {
     /// 正在下或正在校验：这时按钮是「取消」，不能再开新的一趟。
-    // 下载源未接，预留。
-    #[allow(dead_code)]
     pub fn busy(&self) -> bool {
         matches!(self, Self::Downloading { .. } | Self::Verifying)
     }
 }
 
 /// 下载失败的原因，界面按它翻成人话。
-// 下载源未接，Checksum/Network/Io 为接线预留。
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FailReason {
     /// 下载源还没配置（托管未定），不是用户的网络问题。
@@ -102,8 +115,6 @@ pub enum FailReason {
 }
 
 /// 状态机的事件。转移规则在 [`transition`]，纯逻辑，单测覆盖。
-// 下载源未接，Progress/Verify 为接线预留。
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceModelEvent {
     /// 点「下载模型」/「重试」：先进确认态，不直接下。
@@ -202,10 +213,8 @@ pub fn install_state(dir: &Path) -> ModelInstall {
     classify(size(MODEL_FILE), size(TOKENS_FILE))
 }
 
-/// 核对下载包的 SHA256：期望值没配是「下载源未配置」，对不上整包作废。
-/// 实际算哈希在传输层（源定下来后接），这里只管判定，方便单测。
-// 下载源未接，预留。
-#[allow(dead_code)]
+/// 核对 SHA256：期望值为空是「下载源未配置」，对不上作废。
+/// 实际算哈希在传输层（qingjian-download），这里只管判定，方便单测。
 pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<(), FailReason> {
     if expected_hex.trim().is_empty() {
         return Err(FailReason::NotConfigured);
@@ -307,19 +316,96 @@ impl VoiceModelJob {
     }
 }
 
-/// 真正的下载：下包 → 报进度 → 校验 SHA256 → 解包进模型目录。
-///
-/// 托管未定、包的格式（压缩方式、里面目录层级）也就未定，这一层等源定下来
-/// 一起接；现在 [`SOURCE`] 是空的，`confirm` 根本走不到这里。先把接口与
-/// 取消、进度、校验的约定定死：`report(Progress)` 报字节数，下完
-/// `report(Verify)` 再核对，核对用 [`verify_sha256`]，取消看 `cancel` 标志
-/// 并清掉半成品，装好才返回 `Ok`（状态机随之进 `Done`）。
+/// 真正的下载：两个文件依次下到同目录临时名（`.part`），传输层
+/// 边下边核对字节数与 SHA256，两个都核对过才报 `Verify` 并原子
+/// 改名安装。已有正确文件（手动装好的）跳过不重下；任一文件
+/// 失败 / 取消清掉临时文件，已有正式文件原样保留。
 fn download(
-    _dir: &Path,
-    _cancel: &AtomicBool,
-    _report: &dyn Fn(VoiceModelEvent),
+    dir: &Path,
+    cancel: &AtomicBool,
+    report: &dyn Fn(VoiceModelEvent),
 ) -> Result<(), FailReason> {
-    Err(FailReason::NotConfigured)
+    std::fs::create_dir_all(dir).map_err(|error| FailReason::Io(error.to_string()))?;
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut done_before = 0u64;
+    let result = (|| -> Result<(), FailReason> {
+        for file in &FILES {
+            let dest = dir.join(file.name);
+            if qingjian_download::file_matches(&dest, file.bytes, file.sha256) {
+                done_before += file.bytes;
+                report(VoiceModelEvent::Progress {
+                    done: done_before,
+                    total: DOWNLOAD_BYTES,
+                });
+                continue;
+            }
+            let part = dir.join(format!("{}.part", file.name));
+            let base = done_before;
+            qingjian_download::download_verified(
+                &file_urls(file.name),
+                &part,
+                file.bytes,
+                file.sha256,
+                cancel,
+                &|done, _total| {
+                    report(VoiceModelEvent::Progress {
+                        done: base + done,
+                        total: DOWNLOAD_BYTES,
+                    });
+                },
+            )
+            .map_err(map_download_error)?;
+            staged.push((part, dest));
+            done_before += file.bytes;
+        }
+        report(VoiceModelEvent::Verify);
+        for (part, dest) in &staged {
+            install_part(part, dest)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for (part, _) in &staged {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+    result
+}
+
+/// 把核对过的临时文件改名到正式位置。Windows 上目标已存在时
+/// `rename` 会失败：先把旧文件挪到 `.old`，新文件就位后删旧的；
+/// 改名失败把旧文件挪回来，已有模型不丢。
+fn install_part(part: &Path, dest: &Path) -> Result<(), FailReason> {
+    if std::fs::rename(part, dest).is_ok() {
+        return Ok(());
+    }
+    let old = dest.with_extension("old");
+    let _ = std::fs::remove_file(&old);
+    let moved_old = dest.exists() && std::fs::rename(dest, &old).is_ok();
+    match std::fs::rename(part, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&old);
+            Ok(())
+        }
+        Err(error) => {
+            if moved_old {
+                let _ = std::fs::rename(&old, dest);
+            }
+            Err(FailReason::Io(error.to_string()))
+        }
+    }
+}
+
+fn map_download_error(error: qingjian_download::DownloadError) -> FailReason {
+    use qingjian_download::DownloadError as E;
+    match error {
+        E::BadChecksum { .. } | E::BadArchive => FailReason::Checksum,
+        E::Cancelled => FailReason::Network("cancelled".to_owned()),
+        E::CantWrite(detail) | E::CantCreateDir(detail) | E::CantInstall(detail) => {
+            FailReason::Io(detail)
+        }
+        other => FailReason::Network(other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -483,8 +569,34 @@ mod tests {
     }
 
     #[test]
-    fn source_is_not_configured_yet() {
-        // 托管定下来填了 SOURCE 之后这条要跟着改：那时确认下载应真下
-        assert!(!source_configured());
+    fn source_is_configured_with_pinned_files() {
+        assert!(source_configured());
+        assert_eq!(DOWNLOAD_BYTES, MODEL_BYTES + TOKENS_BYTES);
+        for file in &FILES {
+            assert_eq!(file.sha256.len(), 64);
+            let urls = file_urls(file.name);
+            assert!(urls[0].starts_with("https://huggingface.co/csukuangfj/"));
+            assert!(urls[0].ends_with(file.name));
+            // 固定 revision，不跟 main 漂移
+            assert!(!urls[0].contains("/resolve/main/"));
+        }
+    }
+
+    #[test]
+    fn install_part_replaces_existing_and_keeps_old_on_failure() {
+        let dir = std::env::temp_dir().join("qingjian-voice-model-install-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(MODEL_FILE);
+        let part = dir.join(format!("{MODEL_FILE}.part"));
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::write(&part, b"new").unwrap();
+        install_part(&part, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert!(!part.exists());
+        // 临时文件不存在时安装失败，已有文件原样保留
+        assert!(install_part(&part, &dest).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

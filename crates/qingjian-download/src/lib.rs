@@ -23,6 +23,7 @@ mod repo;
 mod shared;
 mod stage;
 mod target;
+mod verified;
 
 pub use downloads::Downloads;
 pub use error::DownloadError;
@@ -34,6 +35,7 @@ pub use remote_index::{IndexState, Listing, RemoteIndex, Status};
 pub use repo::Repo;
 pub use stage::Stage;
 pub use target::Target;
+pub use verified::{download_verified, file_matches};
 
 /// 有变化时叫一声（桌面叫醒设置窗口；安卓不用，界面自己隔一会儿来取）。
 pub type Notify = std::sync::Arc<dyn Fn() + Send + Sync>;

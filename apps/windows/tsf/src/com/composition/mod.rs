@@ -101,7 +101,12 @@ pub(crate) fn apply(
         update_preedit(shared, context, ec, preedit)
     };
     if let Err(error) = inline {
-        super::log::log(&format!("inline preedit failed, candidates go on: {error}"));
+        super::log::log(&format!(
+            "inline preedit failed, candidates go on: host={} transitory={} preedit_len={} error={error}",
+            crate::com::host_app_name().unwrap_or_default(),
+            transitory(context),
+            preedit.chars().count()
+        ));
     }
     shared.set_preedit(preedit);
     if let Some(InputContext { private, before }) = input {
@@ -223,27 +228,40 @@ fn context_window(context: &ITfContext) -> u64 {
 }
 
 /// 有组句就把组句范围替换成 `text` 再结束组句，否则在选区插入。
+/// 组句范围写入失败（个别宿主如 Explorer 改名框拒绝组句范围）时
+/// 先结束残留组句、再退回选区插入，别让已确认的文本整段丢失；
+/// 两条路都失败才报错，日志带宿主供定位。
 fn commit_text(shared: &Shared, context: &ITfContext, ec: u32, text: &str) -> Result<()> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
-    match shared.composition() {
-        Some(composition) => {
+    if let Some(composition) = shared.composition() {
+        let written = (|| -> Result<()> {
             let range = unsafe { composition.GetRange()? };
             unsafe { range.SetText(ec, 0, &utf16)? };
-            move_selection_to_end(context, ec, &range)?;
-            unsafe { composition.EndComposition(ec)? };
-            shared.set_composition(None);
-        }
-        None => {
-            let insert: ITfInsertAtSelection = context.cast()?;
-            // 标志不能用 NOQUERY：它不回传 range，windows-rs 会把 NULL 当失败。
-            let range = unsafe {
-                insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &utf16)?
-            };
-            // 不移光标的话下一次插入又落在原处，字会从右往左堆。
-            move_selection_to_end(context, ec, &range)?;
+            move_selection_to_end(context, ec, &range)
+        })();
+        match written {
+            Ok(()) => {
+                unsafe { composition.EndComposition(ec)? };
+                shared.set_composition(None);
+                return Ok(());
+            }
+            Err(error) => {
+                super::log::log(&format!(
+                    "composition commit failed, falling back to insert at selection: host={} transitory={} commit_len={} error={error}",
+                    crate::com::host_app_name().unwrap_or_default(),
+                    transitory(context),
+                    text.chars().count()
+                ));
+                let _ = end_composition(shared, ec);
+            }
         }
     }
-    Ok(())
+    let insert: ITfInsertAtSelection = context.cast()?;
+    // 标志不能用 NOQUERY：它不回传 range，windows-rs 会把 NULL 当失败。
+    let range =
+        unsafe { insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &utf16)? };
+    // 不移光标的话下一次插入又落在原处，字会从右往左堆。
+    move_selection_to_end(context, ec, &range)
 }
 
 fn update_preedit(shared: &Rc<Shared>, context: &ITfContext, ec: u32, preedit: &str) -> Result<()> {
