@@ -58,10 +58,12 @@ pub(super) enum VoiceTrigger {
 /// 能开录音、能接最终文本；私密与无法确认（未知）一律不放行。
 /// 双触发（键盘 / 右键）与交付守卫共用这一份分级，不各判一套。
 ///
-/// `Ordinary` 的证据链：DLL 探针确知输入作用域非私密才报
-/// `FieldGrade::Ordinary`（查不到作用域、组句中都报未知），
+/// `Ordinary` 的证据链：DLL 探针确知输入作用域非私密、或
+/// 查不到作用域但作用域缺失证据全齐（记事本等普通宿主，
+/// 见 TSF `com::field::ScopeLessEvidence`）才报
+/// `FieldGrade::Ordinary`（组句中本身仍不算证据），
 /// 服务端再叠新鲜期 / 迟滞 / 排除宿主 / 私密标记复核。
-/// 任一环不成立都是私密或未知，不放行。
+/// 任一环不成立都是私密或未知，不放行；服务端判据不变。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FieldClass {
     /// 普通可编辑：可编辑真值新鲜（或交付时标记未被显式清掉）、非私密。

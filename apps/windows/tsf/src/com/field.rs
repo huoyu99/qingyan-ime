@@ -1,10 +1,17 @@
 //! 字段身份、代次与私密探针的纯判定（不碰 COM，单测直接测）。
 //!
-//! 三级判定的底线：只有探针**确知**输入作用域非私密（`Some(false)`）
-//! 才算 `Ordinary`。查不到作用域（`Some(None)`，记事本等不支持
-//! `GUID_PROP_INPUTSCOPE` 的应用）、探针没回来（`None`）、组句中
-//! ——都不构成「普通字段」的证据，一律 `Unknown` 不放行。旧逻辑把
+//! 三级判定的底线：探针**确知**输入作用域非私密（`Some(false)`）
+//! 算 `Ordinary`；探针没回来（`None`）、组句中本身都不构成
+//! 「普通字段」的证据，一律 `Unknown` 不放行。旧逻辑把
 //! `Some((None, _))` 与组句中都强判 `Ordinary`，是 fail-open。
+//!
+//! 查不到作用域（`Some(None)`，记事本等不支持
+//! `GUID_PROP_INPUTSCOPE` 的普通宿主）单独一条证据链
+//! （[`ScopeLessEvidence`]）：选区在、同一上下文连续两次新鲜探针
+//! 都稳定查不到作用域、键盘确知未禁用（非密码框 / 非空上下文）、
+//! 文档确知可写、视图窗口在——五项全齐才 `Ordinary`。这不是
+//! 放行 `Unknown`、更不是宿主白名单：任一项缺失仍 `Unknown`；
+//! 已知私密作用域 / 禁键盘仍 `Private`，优先级不变。
 //!
 //! 字段身份不只认 `ITfContext` 裸指针：同一上下文在浏览器 / Electron
 //! 里会被不同字段复用。身份 = 文档管理器 + 上下文 + 视图窗口 +
@@ -38,13 +45,61 @@ impl FieldIdentity {
     };
 }
 
-/// 按探针结果定级。`probe` 外层 `None` = 没查过 / 已过期；
-/// 内层 `None` = 查过但查不到作用域。两者都是未知，不是普通。
+/// 作用域缺失时确认「普通可编辑字段」的证据（B18/B01 记事本）。
+///
+/// 记事本这类普通宿主不声明 `GUID_PROP_INPUTSCOPE`，探针恒
+/// `Some(None)`；只认作用域等于语音在普通宿主里永远不可用。
+/// 替代证据必须全齐，缺一仍 `Unknown`：
+/// - 探针拿到了选区、只是作用域查不到（[`ProbeUnknown::scope_less`]
+///   为真；没选区说明可能不在输入字段里，永不算）；
+/// - 同一上下文连续 [`SCOPE_LESS_MIN_STREAK`] 次新鲜探针同因
+///   查不到：一次查不到可能是探针查错上下文的瞬时结果，
+///   稳定查不到才是宿主不声明作用域；
+/// - 键盘确知未禁用：`KEYBOARD_DISABLED` / `EMPTYCONTEXT`
+///   两个 compartment 都读得到且为零（密码框 / 空上下文走
+///   这条，读不到按证据缺失，不按未禁用猜）；
+/// - 文档确知可写：`GetStatus` 成功且无只读 / 加载中标志；
+/// - 视图窗口在：字段有真实落点，不是无窗口的残留上下文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScopeLessEvidence {
+    /// 查不到作用域的原因（没选区永不算证据）。
+    pub(crate) unknown: ProbeUnknown,
+    /// 同一上下文连续同因查不到作用域的新鲜探针次数。
+    pub(crate) streak: u32,
+    /// 键盘确知未禁用（两 compartment 读得到且为零）。
+    pub(crate) keyboard_enabled_known: bool,
+    /// 文档确知可写（`GetStatus` 成功且非只读 / 加载中）。
+    pub(crate) document_writable: bool,
+    /// 视图窗口句柄量得到。
+    pub(crate) has_view: bool,
+}
+
+/// 作用域缺失证据要求的最少连续探针次数。探针新鲜期 700 ms、
+/// 过 300 ms 续查，连续两次约在一个同步周期内凑齐；焦点刚切
+/// 进记事本立刻按热键可能还差一记，下一拍起可用。
+pub(crate) const SCOPE_LESS_MIN_STREAK: u32 = 2;
+
+impl ScopeLessEvidence {
+    /// 五项证据是否全齐。
+    pub(crate) fn complete(self) -> bool {
+        self.unknown.scope_less()
+            && self.streak >= SCOPE_LESS_MIN_STREAK
+            && self.keyboard_enabled_known
+            && self.document_writable
+            && self.has_view
+    }
+}
+
+/// 按探针结果定级。`probe` 外层 `None` = 没查过 / 已过期，
+/// 是未知；内层 `None` = 查过但查不到作用域，只有
+/// `scope_less` 证据全齐才普通（见 [`ScopeLessEvidence`]）。
 /// `composing` 只作记录：组句中不豁免、不强判，判定与非组句一致。
+/// 私密判据优先级不变：禁键盘 / 私密作用域先于一切证据。
 pub(crate) fn grade_from_probe(
     probe: Option<Option<bool>>,
     keyboard_disabled: bool,
     composing: bool,
+    scope_less: Option<ScopeLessEvidence>,
 ) -> FieldGrade {
     let _ = composing;
     if keyboard_disabled {
@@ -53,6 +108,7 @@ pub(crate) fn grade_from_probe(
     match probe {
         Some(Some(true)) => FieldGrade::Private,
         Some(Some(false)) => FieldGrade::Ordinary,
+        Some(None) if scope_less.is_some_and(ScopeLessEvidence::complete) => FieldGrade::Ordinary,
         Some(None) | None => FieldGrade::Unknown,
     }
 }
@@ -96,8 +152,8 @@ impl FieldTracker {
     }
 }
 
-/// 探针查不到作用域的原因：只进日志帮真机定位是哪一步断的，
-/// 定级一律 `Unknown`，原因不同不改变放行结论。
+/// 探针查不到作用域的原因：进日志帮真机定位是哪一步断的，
+/// 也决定能不能进作用域缺失证据链（[`Self::scope_less`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeUnknown {
     /// 选区拿不到（顶层上下文选区在子上下文、空上下文等）。
@@ -118,6 +174,37 @@ impl ProbeUnknown {
             Self::ValueNotInputScope => "value-not-input-scope",
             Self::ScopeListUnavailable => "scope-list-unavailable",
         }
+    }
+
+    /// 是不是「选区在、宿主不声明作用域」：探针已拿到当前字段
+    /// 的选区范围，只是作用域属性 / 值 / 列表拿不到。这类才进
+    /// [`ScopeLessEvidence`]；没选区可能根本不在输入字段里
+    /// （顶层上下文、空上下文、桌面残留），永不算证据。
+    pub(crate) fn scope_less(self) -> bool {
+        !matches!(self, Self::NoSelection)
+    }
+}
+
+/// 连续同因查不到作用域的计数：`previous` 是上一记探针的
+/// `(上下文裸指针, 原因, 连续次数)`，`unknown` 是这一记的
+/// 原因（`None` = 这一记查到了作用域）。换上下文、换原因、
+/// 查到作用域都从头计；同上下文同因才累加。失效清缓存时
+/// 调用方把 `previous` 一并清掉，计数不跨字段继承。
+pub(crate) fn next_unknown_streak(
+    previous: Option<(isize, ProbeUnknown, u32)>,
+    context: isize,
+    unknown: Option<ProbeUnknown>,
+) -> u32 {
+    let Some(reason) = unknown else {
+        return 0;
+    };
+    match previous {
+        Some((previous_context, previous_reason, streak))
+            if previous_context == context && previous_reason == reason =>
+        {
+            streak.saturating_add(1)
+        }
+        _ => 1,
     }
 }
 
@@ -283,46 +370,163 @@ mod tests {
         }
     }
 
+    /// 证据全齐的作用域缺失证据（记事本稳定查不到作用域的样子）。
+    fn scope_less_complete() -> ScopeLessEvidence {
+        ScopeLessEvidence {
+            unknown: ProbeUnknown::ValueNotInputScope,
+            streak: SCOPE_LESS_MIN_STREAK,
+            keyboard_enabled_known: true,
+            document_writable: true,
+            has_view: true,
+        }
+    }
+
     #[test]
     fn only_confirmed_non_secret_scope_is_ordinary() {
         // 确知非私密作用域才普通；私密作用域 / 禁键盘是私密。
         assert_eq!(
-            grade_from_probe(Some(Some(false)), false, false),
+            grade_from_probe(Some(Some(false)), false, false, None),
             FieldGrade::Ordinary
         );
         assert_eq!(
-            grade_from_probe(Some(Some(true)), false, false),
+            grade_from_probe(Some(Some(true)), false, false, None),
             FieldGrade::Private
         );
         assert_eq!(
-            grade_from_probe(Some(Some(false)), true, false),
+            grade_from_probe(Some(Some(false)), true, false, None),
             FieldGrade::Private
         );
-        // 查不到作用域（Some(None)）是未知，不是普通（旧 fail-open）。
+        // 查不到作用域（Some(None)）无证据是未知，不是普通（旧 fail-open）。
         assert_eq!(
-            grade_from_probe(Some(None), false, false),
+            grade_from_probe(Some(None), false, false, None),
             FieldGrade::Unknown
         );
-        // 探针没回来同样未知。
-        assert_eq!(grade_from_probe(None, false, false), FieldGrade::Unknown);
+        // 探针没回来同样未知，证据再全也不算（证据必须来自新鲜探针）。
+        assert_eq!(
+            grade_from_probe(None, false, false, Some(scope_less_complete())),
+            FieldGrade::Unknown
+        );
     }
 
     #[test]
     fn composing_never_forces_ordinary() {
-        // 组句中不强判：查不到 / 没探针照样未知，只有确知非私密才普通。
+        // 组句中不强判：查不到无证据 / 没探针照样未知。
         assert_eq!(
-            grade_from_probe(Some(None), false, true),
+            grade_from_probe(Some(None), false, true, None),
             FieldGrade::Unknown
         );
-        assert_eq!(grade_from_probe(None, false, true), FieldGrade::Unknown);
         assert_eq!(
-            grade_from_probe(Some(Some(true)), false, true),
+            grade_from_probe(None, false, true, None),
+            FieldGrade::Unknown
+        );
+        assert_eq!(
+            grade_from_probe(Some(Some(true)), false, true, None),
             FieldGrade::Private
         );
         assert_eq!(
-            grade_from_probe(Some(Some(false)), false, true),
+            grade_from_probe(Some(Some(false)), false, true, None),
             FieldGrade::Ordinary
         );
+        // 组句中证据全齐与非组句同判：组句既不豁免也不额外阻断。
+        assert_eq!(
+            grade_from_probe(Some(None), false, true, Some(scope_less_complete())),
+            FieldGrade::Ordinary
+        );
+    }
+
+    #[test]
+    fn scope_less_host_is_ordinary_only_with_complete_evidence() {
+        // 记事本：选区在、连续两次同因查不到作用域、键盘确知未禁用、
+        // 文档可写、视图在——五项全齐才普通，双触发才可用。
+        for unknown in [
+            ProbeUnknown::PropertyUnavailable,
+            ProbeUnknown::ValueNotInputScope,
+            ProbeUnknown::ScopeListUnavailable,
+        ] {
+            let evidence = ScopeLessEvidence {
+                unknown,
+                ..scope_less_complete()
+            };
+            assert_eq!(
+                grade_from_probe(Some(None), false, false, Some(evidence)),
+                FieldGrade::Ordinary,
+                "{unknown:?}"
+            );
+        }
+        // 任一项缺失仍未知：不放行 Unknown。
+        let incomplete = [
+            // 没选区永不算证据（可能不在输入字段里）。
+            ScopeLessEvidence {
+                unknown: ProbeUnknown::NoSelection,
+                ..scope_less_complete()
+            },
+            // 只查到一次：可能是探针查错上下文的瞬时结果。
+            ScopeLessEvidence {
+                streak: SCOPE_LESS_MIN_STREAK - 1,
+                ..scope_less_complete()
+            },
+            // 键盘状态读不到：不能按未禁用猜（密码框走禁键盘）。
+            ScopeLessEvidence {
+                keyboard_enabled_known: false,
+                ..scope_less_complete()
+            },
+            // 只读 / 加载中 / 状态读不到：不是可上屏的普通字段。
+            ScopeLessEvidence {
+                document_writable: false,
+                ..scope_less_complete()
+            },
+            // 无视图窗口：残留上下文没有真实落点。
+            ScopeLessEvidence {
+                has_view: false,
+                ..scope_less_complete()
+            },
+        ];
+        for evidence in incomplete {
+            assert_eq!(
+                grade_from_probe(Some(None), false, false, Some(evidence)),
+                FieldGrade::Unknown,
+                "{evidence:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_verdicts_override_scope_less_evidence() {
+        // 私密底线不变：证据全齐也压不过禁键盘 / 私密作用域。
+        assert_eq!(
+            grade_from_probe(Some(None), true, false, Some(scope_less_complete())),
+            FieldGrade::Private
+        );
+        assert_eq!(
+            grade_from_probe(Some(Some(true)), false, false, Some(scope_less_complete())),
+            FieldGrade::Private
+        );
+    }
+
+    #[test]
+    fn unknown_streak_resets_on_context_reason_or_known_scope() {
+        let reason = ProbeUnknown::ValueNotInputScope;
+        // 同上下文同因累加，凑满最少次数。
+        assert_eq!(next_unknown_streak(None, 100, Some(reason)), 1);
+        assert_eq!(
+            next_unknown_streak(Some((100, reason, 1)), 100, Some(reason)),
+            2
+        );
+        // 换上下文 / 换原因从头计，旧字段的计数不继承。
+        assert_eq!(
+            next_unknown_streak(Some((100, reason, 5)), 200, Some(reason)),
+            1
+        );
+        assert_eq!(
+            next_unknown_streak(
+                Some((100, reason, 5)),
+                100,
+                Some(ProbeUnknown::PropertyUnavailable)
+            ),
+            1
+        );
+        // 查到作用域（普通或私密）清零。
+        assert_eq!(next_unknown_streak(Some((100, reason, 5)), 100, None), 0);
     }
 
     #[test]

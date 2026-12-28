@@ -246,15 +246,18 @@ impl ClientMessage {
     }
 }
 
-/// 当前字段等级（DLL 按输入作用域探针分级上报，服务端只有
-/// `Ordinary` 放行语音采集与交付）。
+/// 当前字段等级（DLL 按输入作用域探针分级上报，作用域缺失的
+/// 普通宿主走多证据链确认，见 TSF `com::field::ScopeLessEvidence`；
+/// 服务端只有 `Ordinary` 放行语音采集与交付）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FieldGrade {
-    /// 无法确认：没上下文 / 探针未回 / 查不到作用域 / 老 DLL 未上报。不放行。
+    /// 无法确认：没上下文 / 探针未回 / 查不到作用域且证据不全 /
+    /// 老 DLL 未上报。不放行。
     #[default]
     Unknown,
-    /// 确知普通可编辑：上下文在、键盘未禁、探针查明作用域非私密。
-    /// 查不到作用域、组句中都不算确知，报 `Unknown`。
+    /// 确知普通可编辑：探针查明作用域非私密，或查不到作用域但
+    /// 作用域缺失证据全齐（选区在、连续稳定查不到、键盘确知
+    /// 未禁、文档可写、视图在）。组句中本身不算确知。
     Ordinary,
     /// 私密：密码 / PIN / 无痕作用域或键盘被禁。禁止采集与交付。
     Private,

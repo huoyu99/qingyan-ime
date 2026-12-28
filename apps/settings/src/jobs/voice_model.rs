@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bamboo_slip::Waker;
 use qingjian_platform::{UserDirs, VoiceConfig};
@@ -230,11 +230,22 @@ pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<(), FailRea
 }
 
 /// 下载这一趟的把手：状态放共享格里，下载线程改、界面读，改了叫醒窗口重画。
+///
+/// 每趟一个独立 generation 与取消 token：取消后旧线程没清理退出
+/// 之前不许开新趟（`ask`/`confirm` 直接忽略），旧线程迟到的进度 /
+/// 失败也因 generation 对不上进不了状态机，不会污染新趟。
 pub struct VoiceModelJob {
     state: Arc<Mutex<VoiceModelState>>,
 
-    /// 用户点了取消：下载线程在数据块之间看它，停下来清掉半成品。
+    /// 当前这一趟的取消 token，每趟新建，绝不重置复用：
+    /// 重置会让还没退出的旧线程误以为取消被撤销。
     cancel: Arc<AtomicBool>,
+
+    /// 当前趟次号，下载线程报事件前核对。
+    generation: Arc<AtomicU64>,
+
+    /// 下载线程把手：没退出就不开新趟。
+    worker: Option<std::thread::JoinHandle<()>>,
 
     /// 上次 `take_changed` 报过的状态，用来判断要不要重画。
     seen: VoiceModelState,
@@ -245,6 +256,8 @@ impl Default for VoiceModelJob {
         Self {
             state: Arc::new(Mutex::new(VoiceModelState::Idle)),
             cancel: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            worker: None,
             seen: VoiceModelState::Idle,
         }
     }
@@ -258,9 +271,23 @@ impl VoiceModelJob {
             .unwrap_or(VoiceModelState::Idle)
     }
 
-    /// 点「下载模型」：进确认态。
+    /// 旧下载线程还没清理退出（取消后常见）：这时不开新趟，
+    /// 免得两趟共用临时文件并发写删。退出了顺手收掉把手。
+    fn worker_running(&mut self) -> bool {
+        match &self.worker {
+            Some(handle) if !handle.is_finished() => true,
+            Some(_) => {
+                self.worker = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// 点「下载模型」：进确认态。旧线程未退出时忽略，
+    /// 界面停在「已取消」，等它退出后再点重试才生效。
     pub fn ask(&mut self) {
-        if self.state().busy() {
+        if self.state().busy() || self.worker_running() {
             return;
         }
         self.apply(VoiceModelEvent::Ask);
@@ -270,9 +297,23 @@ impl VoiceModelJob {
     /// 共享状态回来、叫醒窗口（同 `cloud_test` 的模式）。`dir` 是模型目录，
     /// 拿不到就报 [`FailReason::NoDataDir`]。
     pub fn confirm(&mut self, dir: Option<PathBuf>, waker: Option<Waker>) {
-        // 只在确认态开新的一趟：忙时重复确认不许再起下载线程
-        // （状态机本身会忽略，但线程 spawn 不走状态机）。
-        if self.state().busy() || self.state() != VoiceModelState::Confirming {
+        self.confirm_with(dir, waker, download);
+    }
+
+    /// [`Self::confirm`] 的可测接缝：生产传 [`download`]，单测传假
+    /// worker，验取消后快速重试的隔离，不碰网络。
+    fn confirm_with<F>(&mut self, dir: Option<PathBuf>, waker: Option<Waker>, work: F)
+    where
+        F: FnOnce(&Path, &AtomicBool, u64, &dyn Fn(VoiceModelEvent)) -> Result<(), FailReason>
+            + Send
+            + 'static,
+    {
+        // 只在确认态开新的一趟：忙时重复确认、旧线程未清理退出时
+        // 都不许再起下载线程（状态机本身会忽略，但线程 spawn 不走状态机）。
+        if self.state().busy()
+            || self.state() != VoiceModelState::Confirming
+            || self.worker_running()
+        {
             return;
         }
         let configured = source_configured();
@@ -284,23 +325,33 @@ impl VoiceModelJob {
             self.apply(VoiceModelEvent::Fail(FailReason::NoDataDir));
             return;
         };
-        self.cancel.store(false, Ordering::SeqCst);
+        // 每趟独立 generation 与取消 token，旧 token 永远保持已取消。
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cancel = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&self.state);
+        let current_generation = Arc::clone(&self.generation);
         let cancel = Arc::clone(&self.cancel);
-        std::thread::spawn(move || {
+        self.worker = Some(std::thread::spawn(move || {
             let report = |event: VoiceModelEvent| {
-                if let Ok(mut current) = state.lock() {
-                    *current = transition(&current, event);
-                }
-                if let Some(waker) = &waker {
+                if apply_report(&state, &current_generation, generation, event)
+                    && let Some(waker) = &waker
+                {
                     waker.wake();
                 }
             };
-            match download(&dir, &cancel, &report) {
-                Ok(()) => report(VoiceModelEvent::Finish),
-                Err(reason) => report(VoiceModelEvent::Fail(reason)),
+            // worker panic 也要回报失败：不然状态卡在 busy，
+            // ask / confirm 永远被挡，重试无门。
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(&dir, &cancel, generation, &report)
+            }));
+            match result {
+                Ok(Ok(())) => report(VoiceModelEvent::Finish),
+                Ok(Err(reason)) => report(VoiceModelEvent::Fail(reason)),
+                Err(_) => report(VoiceModelEvent::Fail(FailReason::Io(
+                    "download worker panicked".to_owned(),
+                ))),
             }
-        });
+        }));
     }
 
     /// 确认态点「暂不下载」或下载中点「取消」。
@@ -327,20 +378,159 @@ impl VoiceModelJob {
     }
 }
 
-/// 真正的下载：两个文件依次下到同目录临时名（`.part`），传输层
-/// 边下边核对字节数与 SHA256，两个都核对过才报 `Verify` 并原子
-/// 改名安装。已有正确文件（手动装好的）跳过不重下；任一文件
-/// 失败 / 取消清掉临时文件，已有正式文件原样保留。
+/// 下载线程回报事件进状态机：趟次号对不上的是旧趟迟到回报，
+/// 直接丢弃、不叫醒窗口。返回是否真的进了状态机。
+fn apply_report(
+    state: &Mutex<VoiceModelState>,
+    current_generation: &AtomicU64,
+    generation: u64,
+    event: VoiceModelEvent,
+) -> bool {
+    if current_generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    if let Ok(mut current) = state.lock() {
+        *current = transition(&current, event);
+    }
+    true
+}
+
+fn cancelled() -> FailReason {
+    FailReason::Network("cancelled".to_owned())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), FailReason> {
+    if cancel.load(Ordering::SeqCst) {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
+}
+
+/// 本趟临时 / 备份名：带进程号与趟次号，旧趟、别的设置实例
+/// 都不会撞名并发写删同一文件。
+fn scratch_name(name: &str, kind: &str, generation: u64) -> String {
+    format!("{name}.{kind}-{}-{generation}", std::process::id())
+}
+
+/// 模型目录的跨实例锁：两个设置实例同时下同一目录时后到者
+/// 直接失败，不并发写。锁随文件句柄释放（进程崩溃也释放），
+/// 锁文件本身留着不删，免得删 / 建竞态让两边都以为拿到锁。
+struct DirLock {
+    _file: std::fs::File,
+}
+
+fn lock_dir(dir: &Path) -> Result<DirLock, FailReason> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(".qingjian-voice-model.lock"))
+        .map_err(|error| FailReason::Io(error.to_string()))?;
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            FailReason::Io("another settings instance is downloading the model".to_owned())
+        }
+        std::fs::TryLockError::Error(error) => FailReason::Io(error.to_string()),
+    })?;
+    Ok(DirLock { _file: file })
+}
+
+/// 安装事务提交标记名前缀：整组新文件都就位后先落标记、再删
+/// 备份。备份被占用删不掉（Server 正开着旧模型）时标记留着，
+/// 下趟恢复认标记清备份、保留新文件，不误恢复旧文件。
+const COMMIT_MARKER_PREFIX: &str = ".qingjian-voice-model.committed-";
+
+fn commit_marker(dir: &Path, generation: u64) -> PathBuf {
+    dir.join(format!(
+        "{COMMIT_MARKER_PREFIX}{}-{generation}",
+        std::process::id()
+    ))
+}
+
+/// 上趟崩溃 / 断电留下的残局（持锁时调，没有别人在下）：
+/// - 有提交标记：事务已提交，保留正式位置的新文件，
+///   只清备份、半成品与标记；
+/// - 无标记但有 `.old-*` 备份：事务没走完，整组旧文件恢复，
+///   宁可丢掉已装一半的新文件，也不留新旧混搭的一套；
+/// - `.part-*` 半成品直接清掉；
+/// - 旧版共用名 `.part` / `.old`（`with_extension` 产物）同理，
+///   升级上来残留的也一并处理。
+fn recover_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut committed = false;
+    let mut markers: Vec<PathBuf> = Vec::new();
+    // 同一正式位置可能有多份备份（多趟残留）：留修改时间最新的一份恢复。
+    let mut backups: Vec<(PathBuf, PathBuf, std::time::SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(COMMIT_MARKER_PREFIX) {
+            committed = true;
+            markers.push(entry.path());
+            continue;
+        }
+        for file in &FILES {
+            let dest = dir.join(file.name);
+            let legacy_old = dest.with_extension("old");
+            if name.starts_with(&format!("{}.part-", file.name))
+                || name == format!("{}.part", file.name)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            } else if name.starts_with(&format!("{}.old-", file.name)) || entry.path() == legacy_old
+            {
+                let modified = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                backups.push((entry.path(), dest, modified));
+            }
+        }
+    }
+    if committed {
+        for (backup, _, _) in &backups {
+            let _ = std::fs::remove_file(backup);
+        }
+    } else {
+        for file in &FILES {
+            let dest = dir.join(file.name);
+            let mut mine: Vec<&(PathBuf, PathBuf, std::time::SystemTime)> =
+                backups.iter().filter(|(_, d, _)| *d == dest).collect();
+            mine.sort_by_key(|(_, _, modified)| *modified);
+            if let Some((newest, _, _)) = mine.pop() {
+                let _ = std::fs::remove_file(&dest);
+                let _ = std::fs::rename(newest, &dest);
+                for (stale, _, _) in mine {
+                    let _ = std::fs::remove_file(stale);
+                }
+            }
+        }
+    }
+    for marker in markers {
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+/// 真正的下载：持同目录锁，两个文件依次下到本趟专属临时名，
+/// 传输层边下边核对字节数与 SHA256，两个都核对过才报 `Verify`
+/// 并整组事务安装。已有正确文件（手动装好的）跳过不重下；
+/// 取消在每文件前、下载返回后、安装开始前都查；任一失败清掉
+/// 本趟临时文件，已有正式文件整组原样保留。
 fn download(
     dir: &Path,
     cancel: &AtomicBool,
+    generation: u64,
     report: &dyn Fn(VoiceModelEvent),
 ) -> Result<(), FailReason> {
     std::fs::create_dir_all(dir).map_err(|error| FailReason::Io(error.to_string()))?;
+    let _lock = lock_dir(dir)?;
+    recover_leftovers(dir);
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut done_before = 0u64;
     let result = (|| -> Result<(), FailReason> {
         for file in &FILES {
+            check_cancel(cancel)?;
             let dest = dir.join(file.name);
             if qingjian_download::file_matches(&dest, file.bytes, file.sha256) {
                 done_before += file.bytes;
@@ -350,7 +540,7 @@ fn download(
                 });
                 continue;
             }
-            let part = dir.join(format!("{}.part", file.name));
+            let part = dir.join(scratch_name(file.name, "part", generation));
             let base = done_before;
             qingjian_download::download_verified(
                 &file_urls(file.name),
@@ -366,14 +556,18 @@ fn download(
                 },
             )
             .map_err(map_download_error)?;
+            // 最后一块之后才点的取消也算数：不进安装。
+            check_cancel(cancel).inspect_err(|_| {
+                let _ = std::fs::remove_file(&part);
+            })?;
             staged.push((part, dest));
             done_before += file.bytes;
         }
         report(VoiceModelEvent::Verify);
-        for (part, dest) in &staged {
-            install_part(part, dest)?;
-        }
-        Ok(())
+        // 安装边界再查一次取消；事务一旦开始就走完（纯改名，很快），
+        // 中途取消只会把整组留在新旧之间。
+        check_cancel(cancel)?;
+        install_all(&staged, generation)
     })();
     if result.is_err() {
         for (part, _) in &staged {
@@ -383,28 +577,64 @@ fn download(
     result
 }
 
-/// 把核对过的临时文件改名到正式位置。Windows 上目标已存在时
-/// `rename` 会失败：先把旧文件挪到 `.old`，新文件就位后删旧的；
-/// 改名失败把旧文件挪回来，已有模型不丢。
-fn install_part(part: &Path, dest: &Path) -> Result<(), FailReason> {
-    if std::fs::rename(part, dest).is_ok() {
-        return Ok(());
-    }
-    let old = dest.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    let moved_old = dest.exists() && std::fs::rename(dest, &old).is_ok();
-    match std::fs::rename(part, dest) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&old);
-            Ok(())
+/// 整组安装事务：先把所有旧文件挪到本趟备份名，再逐个把新文件
+/// 改名就位；任一步失败整组回滚（删已装新文件、恢复全部旧文件），
+/// 不留「第一个已换、第二个还是旧的」。全就位后先落提交标记再删
+/// 备份，备份删不掉就留标记给下趟恢复清理。
+/// 断电停在中途（无标记）靠下趟 [`recover_leftovers`] 整组恢复旧文件。
+fn install_all(staged: &[(PathBuf, PathBuf)], generation: u64) -> Result<(), FailReason> {
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new(); // (备份, 正式位置)
+    let mut installed: Vec<&PathBuf> = Vec::new(); // 已就位的新文件位置
+    // 回滚只删已就位的新文件、恢复已备份的旧文件；
+    // 还没轮到备份的旧文件原地不动。
+    let rollback = |backups: &[(PathBuf, PathBuf)], installed: &[&PathBuf]| {
+        for dest in installed {
+            let _ = std::fs::remove_file(dest);
         }
-        Err(error) => {
-            if moved_old {
-                let _ = std::fs::rename(&old, dest);
+        for (backup, dest) in backups {
+            let _ = std::fs::rename(backup, dest);
+        }
+    };
+    for (_, dest) in staged {
+        if dest.exists() {
+            let name = dest.file_name().unwrap_or_default().to_string_lossy();
+            let backup = dest.with_file_name(scratch_name(&name, "old", generation));
+            if let Err(error) = std::fs::rename(dest, &backup) {
+                rollback(&backups, &installed);
+                return Err(FailReason::Io(error.to_string()));
             }
-            Err(FailReason::Io(error.to_string()))
+            backups.push((backup, dest.clone()));
         }
     }
+    for (part, dest) in staged {
+        if let Err(error) = std::fs::rename(part, dest) {
+            rollback(&backups, &installed);
+            return Err(FailReason::Io(error.to_string()));
+        }
+        installed.push(dest);
+    }
+    if !backups.is_empty() {
+        // 提交点：标记落盘后事务算提交，之后崩溃 / 备份删不掉
+        // 都保留新文件。标记写不进去就整组回滚，不留无标记的
+        // 「新文件 + 备份」让下趟误恢复旧文件。
+        let dir = backups[0].1.parent().unwrap_or_else(|| Path::new("."));
+        let marker = commit_marker(dir, generation);
+        let marked = std::fs::File::create(&marker).and_then(|file| file.sync_all());
+        if let Err(error) = marked {
+            rollback(&backups, &installed);
+            return Err(FailReason::Io(error.to_string()));
+        }
+        let mut all_removed = true;
+        for (backup, _) in &backups {
+            if std::fs::remove_file(backup).is_err() && backup.exists() {
+                all_removed = false;
+            }
+        }
+        if all_removed {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+    Ok(())
 }
 
 fn map_download_error(error: qingjian_download::DownloadError) -> FailReason {
@@ -593,21 +823,321 @@ mod tests {
         }
     }
 
-    #[test]
-    fn install_part_replaces_existing_and_keeps_old_on_failure() {
-        let dir = std::env::temp_dir().join("qingjian-voice-model-install-test");
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("qingjian-voice-model-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join(MODEL_FILE);
-        let part = dir.join(format!("{MODEL_FILE}.part"));
-        std::fs::write(&dest, b"old").unwrap();
-        std::fs::write(&part, b"new").unwrap();
-        install_part(&part, &dest).unwrap();
-        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
-        assert!(!part.exists());
-        // 临时文件不存在时安装失败，已有文件原样保留
-        assert!(install_part(&part, &dest).is_err());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        dir
+    }
+
+    #[test]
+    fn install_all_replaces_whole_set_and_cleans_backups() {
+        let dir = scratch_dir("install-ok");
+        let mut staged = Vec::new();
+        for file in &FILES {
+            std::fs::write(dir.join(file.name), b"old").unwrap();
+            let part = dir.join(scratch_name(file.name, "part", 1));
+            std::fs::write(&part, b"new").unwrap();
+            staged.push((part, dir.join(file.name)));
+        }
+        install_all(&staged, 1).unwrap();
+        for file in &FILES {
+            assert_eq!(std::fs::read(dir.join(file.name)).unwrap(), b"new");
+        }
+        // 备份与临时文件都不留
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".old-") || name.contains(".part-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_all_second_rename_failure_restores_whole_old_set() {
+        let dir = scratch_dir("install-rollback");
+        let mut staged = Vec::new();
+        for (index, file) in FILES.iter().enumerate() {
+            std::fs::write(dir.join(file.name), format!("old-{index}")).unwrap();
+            let part = dir.join(scratch_name(file.name, "part", 1));
+            if index == 0 {
+                std::fs::write(&part, b"new-0").unwrap();
+            }
+            // 第二个临时文件不存在：第二次改名必失败
+            staged.push((part, dir.join(file.name)));
+        }
+        assert!(install_all(&staged, 1).is_err());
+        // 第一个已装的新文件被撤下，整组旧文件原样保留
+        for (index, file) in FILES.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(dir.join(file.name)).unwrap(),
+                format!("old-{index}").as_bytes()
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_leftovers_restores_old_set_and_clears_parts() {
+        let dir = scratch_dir("recover");
+        // 模拟断电在安装中途：第一个已换新、第二个还没装，备份都在
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
+        std::fs::write(dir.join(scratch_name(TOKENS_FILE, "old", 7)), b"old-tokens").unwrap();
+        std::fs::write(dir.join(scratch_name(TOKENS_FILE, "part", 7)), b"half").unwrap();
+        recover_leftovers(&dir);
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
+        assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"old-tokens");
+        assert!(!dir.join(scratch_name(TOKENS_FILE, "part", 7)).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dir_lock_blocks_second_instance() {
+        let dir = scratch_dir("lock");
+        let first = lock_dir(&dir).unwrap();
+        assert!(lock_dir(&dir).is_err());
+        drop(first);
+        assert!(lock_dir(&dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ask_waits_for_cancelled_worker_to_exit() {
+        let mut job = VoiceModelJob::default();
+        job.apply(VoiceModelEvent::Ask);
+        job.apply(VoiceModelEvent::Confirm { configured: true });
+        job.cancel();
+        assert_eq!(job.state(), VoiceModelState::Cancelled);
+        // 旧线程还没退出：点重试不许开新趟
+        job.worker = Some(std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }));
+        job.ask();
+        assert_eq!(job.state(), VoiceModelState::Cancelled);
+        // 退出后重试正常进确认态
+        job.worker.take().unwrap().join().unwrap();
+        job.ask();
+        assert_eq!(job.state(), VoiceModelState::Confirming);
+    }
+
+    #[test]
+    fn cancel_check_at_install_boundary() {
+        let cancel = AtomicBool::new(false);
+        assert!(check_cancel(&cancel).is_ok());
+        cancel.store(true, Ordering::SeqCst);
+        assert!(check_cancel(&cancel).is_err());
+    }
+
+    #[test]
+    fn stale_generation_report_is_dropped() {
+        let state = Mutex::new(VoiceModelState::Downloading { done: 0, total: 0 });
+        let current = AtomicU64::new(2);
+        // 旧趟（generation 1）迟到的失败 / 进度进不了新趟状态机
+        assert!(!apply_report(
+            &state,
+            &current,
+            1,
+            VoiceModelEvent::Fail(FailReason::Network("late".to_owned())),
+        ));
+        assert!(!apply_report(
+            &state,
+            &current,
+            1,
+            VoiceModelEvent::Progress { done: 9, total: 9 },
+        ));
+        assert_eq!(
+            *state.lock().unwrap(),
+            VoiceModelState::Downloading { done: 0, total: 0 }
+        );
+        // 本趟回报正常进
+        assert!(apply_report(
+            &state,
+            &current,
+            2,
+            VoiceModelEvent::Progress { done: 3, total: 9 },
+        ));
+        assert_eq!(
+            *state.lock().unwrap(),
+            VoiceModelState::Downloading { done: 3, total: 9 }
+        );
+    }
+
+    #[test]
+    fn scratch_names_are_isolated_per_generation() {
+        assert_ne!(
+            scratch_name(MODEL_FILE, "part", 1),
+            scratch_name(MODEL_FILE, "part", 2)
+        );
+        assert_ne!(
+            scratch_name(MODEL_FILE, "part", 1),
+            scratch_name(MODEL_FILE, "old", 1)
+        );
+        assert_ne!(
+            scratch_name(MODEL_FILE, "part", 1),
+            format!("{MODEL_FILE}.part")
+        );
+    }
+
+    /// 快速重试：取消后旧 worker 还没清理退出时立刻点重试，
+    /// ask / confirm 都不许开新趟、取消标志不许被重置；
+    /// 旧 worker 退出后重试才开新趟，且新趟用独立 token / 趟次号，
+    /// 旧 token 永远保持已取消。
+    #[test]
+    fn fast_retry_waits_for_old_worker_and_gets_fresh_token() {
+        use std::sync::mpsc;
+        let mut job = VoiceModelJob::default();
+        job.ask();
+        assert_eq!(job.state(), VoiceModelState::Confirming);
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        job.confirm_with(
+            Some(PathBuf::from("/unused")),
+            None,
+            move |_, _cancel, generation, report| {
+                assert_eq!(generation, 1);
+                started_tx.send(()).unwrap();
+                report(VoiceModelEvent::Progress { done: 1, total: 2 });
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+                // 清理完才回报失败（取消的迟到回报）
+                Err(FailReason::Network("cancelled".to_owned()))
+            },
+        );
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let first_token = Arc::clone(&job.cancel);
+        assert_eq!(job.generation.load(Ordering::SeqCst), 1);
+
+        job.cancel();
+        assert_eq!(job.state(), VoiceModelState::Cancelled);
+        assert!(first_token.load(Ordering::SeqCst));
+        // 旧 worker 还堵在清理里：快速重试不生效，也不重置取消
+        job.ask();
+        assert_eq!(job.state(), VoiceModelState::Cancelled);
+        job.confirm_with(Some(PathBuf::from("/unused")), None, |_, _, _, _| Ok(()));
+        assert_eq!(job.state(), VoiceModelState::Cancelled);
+        assert!(first_token.load(Ordering::SeqCst));
+        assert_eq!(job.generation.load(Ordering::SeqCst), 1);
+
+        // 放行旧 worker，等它退出；迟到失败不改「已取消」
+        release_tx.send(()).unwrap();
+        job.worker.take().unwrap().join().unwrap();
+        assert_eq!(job.state(), VoiceModelState::Cancelled);
+
+        // 现在重试：新趟独立 generation 与 token，旧 token 仍取消
+        job.ask();
+        assert_eq!(job.state(), VoiceModelState::Confirming);
+        job.confirm_with(
+            Some(PathBuf::from("/unused")),
+            None,
+            |_, cancel, generation, report| {
+                assert_eq!(generation, 2);
+                assert!(!cancel.load(Ordering::SeqCst));
+                report(VoiceModelEvent::Verify);
+                Ok(())
+            },
+        );
+        assert_eq!(job.generation.load(Ordering::SeqCst), 2);
+        assert!(!job.cancel.load(Ordering::SeqCst));
+        assert!(first_token.load(Ordering::SeqCst));
+        assert!(!Arc::ptr_eq(&job.cancel, &first_token));
+        job.worker.take().unwrap().join().unwrap();
+        assert_eq!(job.state(), VoiceModelState::Done);
+    }
+
+    #[test]
+    fn panicking_worker_reports_failure_and_allows_retry() {
+        let mut job = VoiceModelJob::default();
+        job.ask();
+        job.confirm_with(Some(PathBuf::from("/unused")), None, |_, _, _, _| {
+            panic!("boom");
+        });
+        job.worker.take().unwrap().join().unwrap();
+        assert!(matches!(job.state(), VoiceModelState::Failed(_)));
+        job.ask();
+        assert_eq!(job.state(), VoiceModelState::Confirming);
+    }
+
+    #[test]
+    fn install_all_backup_failure_restores_already_backed_up_file() {
+        let dir = scratch_dir("install-backup-fail");
+        let mut staged = Vec::new();
+        for (index, file) in FILES.iter().enumerate() {
+            std::fs::write(dir.join(file.name), format!("old-{index}")).unwrap();
+            let part = dir.join(scratch_name(file.name, "part", 1));
+            std::fs::write(&part, format!("new-{index}")).unwrap();
+            staged.push((part, dir.join(file.name)));
+        }
+        // 第二个备份名被一个非空目录占住：备份改名必失败，
+        // 此时第一个旧文件已经挪走，必须回滚恢复
+        let blocker = dir.join(scratch_name(TOKENS_FILE, "old", 1));
+        std::fs::create_dir_all(&blocker).unwrap();
+        std::fs::write(blocker.join("occupant"), b"x").unwrap();
+        assert!(install_all(&staged, 1).is_err());
+        for (index, file) in FILES.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(dir.join(file.name)).unwrap(),
+                format!("old-{index}").as_bytes()
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_all_failure_without_old_set_leaves_no_half_set() {
+        let dir = scratch_dir("install-no-old");
+        // 全新安装、第二个临时文件缺失：第一个已装的新文件要撤下，
+        // 不留只有 model 没有 tokens 的半套
+        let part = dir.join(scratch_name(MODEL_FILE, "part", 1));
+        std::fs::write(&part, b"new-model").unwrap();
+        let staged = vec![
+            (part, dir.join(MODEL_FILE)),
+            (
+                dir.join(scratch_name(TOKENS_FILE, "part", 1)),
+                dir.join(TOKENS_FILE),
+            ),
+        ];
+        assert!(install_all(&staged, 1).is_err());
+        assert!(!dir.join(MODEL_FILE).exists());
+        assert!(!dir.join(TOKENS_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_leftovers_with_commit_marker_keeps_new_set() {
+        let dir = scratch_dir("recover-committed");
+        // 事务已提交、备份没删掉：保留新文件，只清备份与标记
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE), b"new-tokens").unwrap();
+        std::fs::write(dir.join(scratch_name(MODEL_FILE, "old", 7)), b"old-model").unwrap();
+        std::fs::write(dir.join(scratch_name(TOKENS_FILE, "old", 7)), b"old-tokens").unwrap();
+        std::fs::write(commit_marker(&dir, 7), b"").unwrap();
+        recover_leftovers(&dir);
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"new-model");
+        assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"new-tokens");
+        assert!(!dir.join(scratch_name(MODEL_FILE, "old", 7)).exists());
+        assert!(!commit_marker(&dir, 7).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_leftovers_cleans_legacy_shared_names() {
+        let dir = scratch_dir("recover-legacy");
+        // 旧版共用名残局：.part 半成品清掉，.old 备份整组恢复
+        std::fs::write(dir.join(format!("{MODEL_FILE}.part")), b"half").unwrap();
+        std::fs::write(dir.join(MODEL_FILE), b"new-model").unwrap();
+        std::fs::write(dir.join(MODEL_FILE).with_extension("old"), b"old-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE).with_extension("old"), b"old-tokens").unwrap();
+        recover_leftovers(&dir);
+        assert!(!dir.join(format!("{MODEL_FILE}.part")).exists());
+        assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
+        assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"old-tokens");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

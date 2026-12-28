@@ -24,14 +24,37 @@ use crate::com::composition::Shared;
 use crate::com::log::log;
 use crate::com::service::SharedClient;
 
-/// 私密探针缓存条目：(上下文裸指针, 查完时刻, 结果, 作用域指纹)。
-type PrivacyProbeEntry = (isize, Instant, Option<bool>, u64);
+/// 私密探针缓存条目：(上下文裸指针, 查完时刻, 结果, 作用域指纹,
+/// 查不到的原因, 连续同因查不到次数)。
+type PrivacyProbeEntry = (
+    isize,
+    Instant,
+    Option<bool>,
+    u64,
+    Option<crate::com::field::ProbeUnknown>,
+    u32,
+);
+
+/// 一记新鲜探针的快照（[`privacy_probe_fresh`] 返回）。
+pub(crate) struct PrivacyProbeSnapshot {
+    /// 私密判定：`None` 是查不到输入作用域（记事本等）。
+    pub(crate) result: Option<bool>,
+    /// 查完至今时长（调用方提前续查用）。
+    pub(crate) age: Duration,
+    /// 作用域指纹（查不到为 0），进字段身份。
+    pub(crate) fingerprint: u64,
+    /// 查不到作用域的原因；查到了为 `None`。
+    pub(crate) unknown: Option<crate::com::field::ProbeUnknown>,
+    /// 同一上下文连续同因查不到作用域的次数（作用域缺失证据用）。
+    pub(crate) streak: u32,
+}
 
 thread_local! {
     /// 最近一次私密探针结果。结果 `None` 是查不到输入范围（记事本等），
-    /// 与「查过、不私密」分开记，门控只认新鲜且确知非私密的探针，
-    /// 查不到按未知不放行。指纹进字段身份，同一上下文换字段时
-    /// 作用域变了身份就变。
+    /// 与「查过、不私密」分开记：门控认新鲜且确知非私密的探针，
+    /// 或作用域缺失证据全齐（见 `com::field::ScopeLessEvidence`），
+    /// 其余查不到按未知不放行。指纹进字段身份，同一上下文换字段时
+    /// 作用域变了身份就变；连续计数随缓存一起清，不跨字段继承。
     static PRIVACY_PROBE: Cell<Option<PrivacyProbeEntry>> = const { Cell::new(None) };
 
     /// Server 自报的协议版本（`InputSettings.server_protocol`，每拍 SyncMode
@@ -59,36 +82,68 @@ pub(crate) fn note_server_protocol(version: u32) {
     SERVER_PROTOCOL.with(|slot| slot.set(version));
 }
 
-/// 这个上下文的私密探针在 `max_age` 内查过：外层 `Some` 是查过，
-/// 内层是（结果, 查完至今时长, 作用域指纹），结果 `None` 是查不到
-/// 输入范围（未知，不放行）。没查过 / 太旧 / 换了上下文为 `None`。
+/// 这个上下文的私密探针在 `max_age` 内查过：`Some` 是查过，
+/// 结果 `None` 是查不到输入范围（无证据时未知，不放行）。
+/// 没查过 / 太旧 / 换了上下文为 `None`。
 /// 时长给调用方提前刷新用：只在过期后才重查会让上报在真假间按拍
 /// 抖动（过期那拍报假、探针回来下一拍报真、再过期再报假），
 /// 必须过期前就续查。
 pub(crate) fn privacy_probe_fresh(
     context: &ITfContext,
     max_age: Duration,
-) -> Option<(Option<bool>, Duration, u64)> {
+) -> Option<PrivacyProbeSnapshot> {
     use windows::core::Interface;
     PRIVACY_PROBE.with(|slot| match slot.get() {
-        Some((raw, at, result, fingerprint))
+        Some((raw, at, result, fingerprint, unknown, streak))
             if raw == context.as_raw() as isize && at.elapsed() <= max_age =>
         {
-            Some((result, at.elapsed(), fingerprint))
+            Some(PrivacyProbeSnapshot {
+                result,
+                age: at.elapsed(),
+                fingerprint,
+                unknown,
+                streak,
+            })
         }
         _ => None,
     })
 }
 
-fn note_privacy_probe(context: &ITfContext, result: Option<bool>, fingerprint: u64) {
+fn note_privacy_probe(
+    context: &ITfContext,
+    result: Option<bool>,
+    fingerprint: u64,
+    unknown: Option<crate::com::field::ProbeUnknown>,
+) {
     use windows::core::Interface;
+    let raw = context.as_raw() as isize;
     PRIVACY_PROBE.with(|slot| {
+        let previous = match slot.get() {
+            Some((previous_raw, _, _, _, Some(previous_reason), previous_streak)) => {
+                Some((previous_raw, previous_reason, previous_streak))
+            }
+            _ => None,
+        };
+        let streak = crate::com::field::next_unknown_streak(previous, raw, unknown);
+        // 连续查不到凑满证据次数时记一笔：真机记事本仍 Unknown 时，
+        // 靠它分清是探针没稳定查不到，还是其余证据（键盘 / 可写 /
+        // 视图）缺失——后者在 field_grade 里另有定级日志。
+        if streak == crate::com::field::SCOPE_LESS_MIN_STREAK
+            && unknown.is_some_and(crate::com::field::ProbeUnknown::scope_less)
+        {
+            log(&format!(
+                "privacy probe: scope-less streak={streak} reason={}",
+                unknown.map_or("-", crate::com::field::ProbeUnknown::label)
+            ));
+        }
         slot.set(Some((
-            context.as_raw() as isize,
+            raw,
             Instant::now(),
             result,
             fingerprint,
-        )))
+            unknown,
+            streak,
+        )));
     });
 }
 
@@ -149,7 +204,7 @@ impl ITfEditSession_Impl for PrivacyProbeSession_Impl {
                 )),
                 None => log(&format!("privacy probe: result={private:?}")),
             }
-            note_privacy_probe(&self.context, private, fingerprint);
+            note_privacy_probe(&self.context, private, fingerprint, unknown);
             if let Some(private) = private {
                 apply_privacy(&self.shared, &self.engine, private);
             }
@@ -231,7 +286,7 @@ impl ITfEditSession_Impl for VoiceAnchorSession_Impl {
                     reason.label()
                 ));
             }
-            note_privacy_probe(&self.context, private, fingerprint);
+            note_privacy_probe(&self.context, private, fingerprint, unknown);
             if let Some(private) = private {
                 apply_privacy(&self.shared, &self.engine, private);
             }
