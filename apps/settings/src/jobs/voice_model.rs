@@ -214,7 +214,10 @@ pub fn install_state(dir: &Path) -> ModelInstall {
 }
 
 /// 核对 SHA256：期望值为空是「下载源未配置」，对不上作废。
-/// 实际算哈希在传输层（qingjian-download），这里只管判定，方便单测。
+/// 生产路径的实际核对在传输层（qingjian-download 的
+/// download_verified 边下边算、file_matches 复查已有文件），
+/// 本函数只留作判定语义的单测锚点，故 cfg(test)。
+#[cfg(test)]
 pub fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<(), FailReason> {
     if expected_hex.trim().is_empty() {
         return Err(FailReason::NotConfigured);
@@ -257,6 +260,9 @@ impl VoiceModelJob {
 
     /// 点「下载模型」：进确认态。
     pub fn ask(&mut self) {
+        if self.state().busy() {
+            return;
+        }
         self.apply(VoiceModelEvent::Ask);
     }
 
@@ -264,6 +270,11 @@ impl VoiceModelJob {
     /// 共享状态回来、叫醒窗口（同 `cloud_test` 的模式）。`dir` 是模型目录，
     /// 拿不到就报 [`FailReason::NoDataDir`]。
     pub fn confirm(&mut self, dir: Option<PathBuf>, waker: Option<Waker>) {
+        // 只在确认态开新的一趟：忙时重复确认不许再起下载线程
+        // （状态机本身会忽略，但线程 spawn 不走状态机）。
+        if self.state().busy() || self.state() != VoiceModelState::Confirming {
+            return;
+        }
         let configured = source_configured();
         self.apply(VoiceModelEvent::Confirm { configured });
         if !configured {

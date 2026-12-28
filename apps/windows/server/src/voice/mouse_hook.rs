@@ -76,6 +76,8 @@ fn hook_message_relevant(message: u32) -> bool {
 /// 就说明这不是「只按住右键说话」——组合键或过期残留——
 /// 立即取消那一段（见 `PressMachine::on_other_button_down`），
 /// 左键单击 / 双击 / 拖选 / 长按永远不产生语音事件。
+/// 调用方在 windows_imp（cfg(windows)），非 Windows lib 只在 test 编入，免 dead_code。
+#[cfg(any(windows, test))]
 fn other_button_down(message: u32) -> bool {
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
