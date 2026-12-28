@@ -67,6 +67,44 @@ Assert ($reg64 -eq $dll64.FullName) "64-bit InprocServer32 = $reg64"
 $reg32 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\$Clsid\InprocServer32").'(default)'
 Assert ($reg32 -eq $dll32.FullName) "32-bit InprocServer32 = $reg32"
 
+# 3b) TSF language profile registration + real COM activation of the
+# installed DLL: CoCreateInstance must load the DLL and the object must
+# answer QueryInterface for ITfTextInputProcessor. Activate() itself
+# needs a thread manager/document and stays UNVERIFIED (interactive).
+$ProfileGuid = '{8119F8E0-CF81-423B-9189-C0D7374324B3}'
+$profileKey = "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$Clsid\LanguageProfile\0x00000804\$ProfileGuid"
+Assert (Test-Path $profileKey) "TSF language profile registered ($profileKey)"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class TsfProbe {
+    [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr r, uint flags);
+    [DllImport("ole32.dll")] static extern void CoUninitialize();
+    [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
+    public static int CreateAndQuery(string clsidStr, string iidStr) {
+        int hr = CoInitializeEx(IntPtr.Zero, 2); // COINIT_APARTMENTTHREADED
+        if (hr < 0) return hr;
+        try {
+            Guid clsid = new Guid(clsidStr);
+            Guid iidUnknown = new Guid("00000000-0000-0000-C000-000000000046");
+            object obj;
+            hr = CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iidUnknown, out obj); // CLSCTX_INPROC_SERVER
+            if (hr < 0) return hr;
+            IntPtr unk = Marshal.GetIUnknownForObject(obj);
+            try {
+                Guid iid = new Guid(iidStr);
+                IntPtr iface;
+                hr = Marshal.QueryInterface(unk, ref iid, out iface);
+                if (iface != IntPtr.Zero) Marshal.Release(iface);
+                return hr;
+            } finally { Marshal.Release(unk); }
+        } finally { CoUninitialize(); }
+    }
+}
+'@
+$hr = [TsfProbe]::CreateAndQuery($Clsid, '{AA80E801-2021-11D2-93E0-0060B067B86E}')
+Assert ($hr -eq 0) ("TSF DLL CoCreateInstance + QI ITfTextInputProcessor hr=0x{0:X8}" -f $hr)
+
 # 4) Explicit Server start (silent install does not start it by design).
 $before = Get-Process qingjian-server -ErrorAction SilentlyContinue
 Write-Host "SMOKE INFO: server running before explicit start: $([bool]$before)"
@@ -129,6 +167,49 @@ Assert (-not [string]::IsNullOrEmpty($space.commit)) "space commit non-empty (go
 Write-Host "SMOKE INFO: space commit='$($space.commit)' first candidate was '$firstCandidate'"
 $preeditAfter = ($space.frame.preedit | ForEach-Object { $_.text }) -join ''
 Assert ([string]::IsNullOrEmpty($preeditAfter)) "preedit cleared after commit (got '$preeditAfter')"
+
+# 5b) Indicator (taskbar icon menu) command path: TogglePunctuation has no
+# reply; the flip must show in the next ModeSync indicator state, and
+# toggling back must restore it. This proves the menu-command dispatch,
+# not the physical tray icon rendering (needs interactive desktop).
+Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
+$ind0 = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync.indicator.full_width_punctuation
+Send-Frame $pipe '{"Indicator":{"session":4242,"command":"TogglePunctuation"}}'
+Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
+$ind1 = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync.indicator.full_width_punctuation
+Assert ($ind1 -ne $ind0) "indicator TogglePunctuation flips state ($ind0 -> $ind1)"
+Send-Frame $pipe '{"Indicator":{"session":4242,"command":"TogglePunctuation"}}'
+Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
+$ind2 = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync.indicator.full_width_punctuation
+Assert ($ind2 -eq $ind0) "indicator TogglePunctuation restores state ($ind2)"
+
+# 5c) Voice path with no offline model on the runner: VoiceKey has no
+# reply; Poll must show recording never started, no commit, and typing
+# must still work afterwards. The missing-model notice itself is a
+# server-drawn prompt window, not protocol data (UNVERIFIED below).
+Assert (-not (Test-Path "$env:LOCALAPPDATA\Qingjian\downloads\models\sensevoice\model.int8.onnx")) `
+    'no offline voice model on runner (voice degradation premise)'
+Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
+$vsync = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
+Assert ($vsync.input.voice_active -eq $false) 'voice inactive before trigger'
+Assert ($vsync.input.voice_hotkey -eq 'control+shift+space') 'voice hotkey issued despite missing model'
+Assert ($vsync.input.server_protocol -eq 14) 'server protocol 14'
+Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":false}}'
+Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":true}}'
+Send-Frame $pipe '{"Poll":{"session":4242,"grade":"Ordinary","generation":1}}'
+$upd = ((Read-Frame $pipe) | ConvertFrom-Json).Update
+Assert ($null -ne $upd) 'poll after VoiceKey is Update (VoiceKey itself has no reply)'
+Assert ($upd.session -eq 4242) 'Update session echoes 4242'
+Assert ($upd.voice_active -eq $false) 'missing model: recording did not start'
+Assert ($null -eq $upd.commit) 'missing model: no commit text'
+Assert (@($upd.frame.preedit).Count -eq 0) 'missing model: preedit empty'
+Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":false}}'
+Send-Frame $pipe '{"Poll":{"session":4242,"grade":"Ordinary","generation":1}}'
+$upd2 = ((Read-Frame $pipe) | ConvertFrom-Json).Update
+Assert ($upd2.voice_active -eq $false -and $null -eq $upd2.commit) 'release after failed voice start is clean'
+Send-Frame $pipe '{"Key":{"session":4242,"event":{"virtual_key":78,"character":"n","modifiers":{}}}}'
+$afterVoice = ((Read-Frame $pipe) | ConvertFrom-Json).KeyResult
+Assert ($afterVoice.outcome -eq 'Consumed') 'typing still consumed after failed voice start'
 $pipe.Dispose()
 Assert ($null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)) `
     'server alive after IPC (no voice model on runner, typing unaffected)'
@@ -153,7 +234,9 @@ Start-Sleep -Seconds 2
 Assert (-not (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32")) '64-bit registration removed'
 Assert (-not (Test-Path "$InstallDir\qingjian-server.exe")) 'server exe removed'
 Assert ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) 'server process gone'
-Write-Host 'SMOKE UNVERIFIED: installed TSF DLL typing inside Notepad (needs interactive desktop + IME activation)'
+Write-Host 'SMOKE UNVERIFIED: TSF Activate + typing inside Notepad (needs interactive desktop + IME activation; COM create/QI checked)'
+Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (indicator command dispatch checked via pipe)'
 Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
-Write-Host 'SMOKE UNVERIFIED: missing-model voice feedback UI (no mic/model on runner; only typing-unaffected checked)'
-Write-Host 'SMOKE PASS: install/register/server/IPC/pinyin-preedit-candidates-commit/settings-process/uninstall'
+Write-Host 'SMOKE UNVERIFIED: missing-model voice notice prompt window (no mic/model on runner; no-record/no-commit/typing-after checked)'
+Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic + model, real machine)'
+Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/voice-missing-model-degrade/settings-process/uninstall'
