@@ -110,6 +110,19 @@ fn session_opened_frame(session: u64) -> Vec<u8> {
 /// 旧连接断掉后，在同一管道名上起真实 Server 并走完开会话 + 第二请求 +
 /// 关会话：Server 重启恢复的完整形状（不是换个新名字绕过去）。
 fn reconnect_same_name(name: &str, session: u64) {
+    // 旧 Server 句柄 drop 后实例拆除是异步的：同名立刻重建+连接时，客户端
+    // 可能连上正在拆除的旧实例，hello 写/读到 PipeClosed。先排空旧实例
+    // （连上就断、直到名字无人监听），再建新实例，消除拆除竞态。
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drain_deadline {
+        match connect(name) {
+            Ok(pipe) => {
+                drop(pipe);
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
     let mut server_file = production_instance_named(name);
     let server = thread::spawn(move || {
         wait_client(&server_file);
