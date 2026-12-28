@@ -391,5 +391,25 @@ fn chinese_minus_equals_fall_back_to_characters_at_page_edges() {
     assert_eq!(r.engine.composition().text(), "qq");
 }
 
+#[test]
+fn explorer_unknown_grade_session_still_types_and_commits() {
+    // Explorer 改名框：语音分级恒 Unknown（宿主排除），但普通键盘
+    // 输入绝不能被分级拦下（真机报改名框无法输入，先锁服务端边界：
+    // grade=Unknown + editable 无标记时组句与空格提交照常）。
+    let mut r = router(5);
+    if let Some(info) = r.sessions.get_mut(&SessionId(1)) {
+        info.app = Some("explorer.exe".to_owned());
+        info.grade = qingjian_platform::protocol::FieldGrade::Unknown;
+        info.editable = None;
+        info.editable_false_streak = 2;
+    }
+    let normal = KeyModifiers::default();
+    compose(&mut r, "ni", normal);
+    assert_eq!(r.engine.composition().text(), "ni");
+    let (outcome, commit, _) = key(&mut r, 0x20, Some(' '), normal);
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    assert_eq!(commit.as_deref(), Some("你"));
+}
+
 mod grid;
 mod shortcuts;

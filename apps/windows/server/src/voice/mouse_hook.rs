@@ -54,6 +54,18 @@ const INSTALL_WARN_INTERVAL_MS: u64 = 60_000;
 #[cfg(windows)]
 const REINJECT_MAGIC: usize = 0x5149_4E47; // "QING"，32 位 usize 也放得下
 
+/// 低级鼠标钩子只接管的消息（逻辑右键按下 / 松开 + 移动）：
+/// 左键单击 / 双击 / 拖选 / 长按一律不进状态机、完全透传
+/// （真机报左键双击弹缺模型提示，先以断言锁死这条边界，
+/// 触发来源靠日志定位，不凭猜测改判定）。
+/// 值与 Win32 `WM_*` 一致，纯函数供非 Windows 单测。
+fn hook_message_relevant(message: u32) -> bool {
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    matches!(message, WM_MOUSEMOVE | WM_RBUTTONDOWN | WM_RBUTTONUP)
+}
+
 /// 钩子报给 Router 的语音触发事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseVoice {
@@ -832,10 +844,10 @@ mod windows_imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-        QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_MOUSEMOVE,
-        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
+        CallNextHookEx, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, HHOOK,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+        PostThreadMessageW, QS_ALLINPUT, SM_SWAPBUTTON, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_MOUSE_LL, WM_APP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
     };
 
     use super::{HEARTBEAT_STALE_MS, HookShared, INSTALL_WARN_INTERVAL_MS, WATCHDOG_INTERVAL_MS};
@@ -1098,12 +1110,7 @@ mod windows_imp {
         // 先过滤消息类型再取 CURRENT：低级钩子在全系统鼠标路径上，左键 /
         // 滚轮等无关消息不该为我们抢一次全局锁 + 克隆 Arc。心跳也只在
         // 关心的消息上更新（配合拉长到 5 分钟的过期判定）。
-        if code < 0
-            || !matches!(
-                wparam.0 as u32,
-                WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE
-            )
-        {
+        if code < 0 || !super::hook_message_relevant(wparam.0 as u32) {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
         let shared = CURRENT
@@ -1177,7 +1184,7 @@ mod windows_imp {
 
     /// 处理一个鼠标事件，返回要不要吞掉。自己注入的与别人注入的一律放行。
     fn handle_event(shared: &Arc<HookShared>, message: u32, lparam: LPARAM) -> bool {
-        if !matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE) {
+        if !super::hook_message_relevant(message) {
             return false;
         }
         let info = lparam.0 as *const MSLLHOOKSTRUCT;
@@ -1207,6 +1214,16 @@ mod windows_imp {
             return false;
         }
         let now_ms = shared.now_ms();
+        if message == WM_RBUTTONDOWN {
+            // 定位左键误触发报告：记逻辑右键按下被接管的时刻与主按钮
+            // 交换状态（交换时物理左键报逻辑右键）。不记坐标外的内容。
+            tracing::debug!(
+                now_ms,
+                swap_button = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0,
+                gate = shared.gate.current(),
+                "右键长按：逻辑右键按下进判定"
+            );
+        }
         let action = shared.with_machine(|machine| match message {
             WM_RBUTTONDOWN => machine.on_right_down(shared.gate.current(), pos, now_ms),
             WM_RBUTTONUP => machine.on_right_up(now_ms),
@@ -1232,6 +1249,18 @@ mod tests {
             HookAction::Swallow
         );
         machine
+    }
+
+    #[test]
+    fn left_button_messages_never_enter_voice_machine() {
+        // WM_LBUTTONDOWN / UP / DBLCLK 与滚轮：完全透传，不产生语音事件。
+        for message in [0x0201, 0x0202, 0x0203, 0x020A] {
+            assert!(!hook_message_relevant(message), "{message:#x}");
+        }
+        // 逻辑右键按下 / 松开 / 移动才进判定。
+        for message in [0x0200, 0x0204, 0x0205] {
+            assert!(hook_message_relevant(message), "{message:#x}");
+        }
     }
 
     #[test]

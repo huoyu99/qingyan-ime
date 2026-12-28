@@ -714,8 +714,9 @@ impl TextService_Impl {
                 if !self.shared.is_private() {
                     let m = event.modifiers;
                     log(&format!(
-                        "key {} ctrl={} alt={} shift={} caps={} en={} candidates={} preedit_len={} commit_len={} consumed={consumed}",
+                        "key {} host={} ctrl={} alt={} shift={} caps={} en={} candidates={} preedit_len={} commit_len={} consumed={consumed}",
                         key_label(event.virtual_key, event.character),
+                        crate::com::host_app_name().unwrap_or_default(),
                         m.ctrl,
                         m.alt,
                         m.shift,

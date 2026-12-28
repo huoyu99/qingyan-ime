@@ -86,11 +86,10 @@ pub fn unavailable_reason(
         VoiceProvider::Volcengine => {
             Some("云端语音还没接入，先把 [voice] provider 改回 offline".to_owned())
         }
+        // 浮窗文案不带模型路径：完整路径横跨近全宽且暴露用户名（真机反馈），
+        // 路径只留启动日志与设置页详情。设置页语音页有下载入口，文案属实。
         VoiceProvider::Offline => match model_dir(config, user) {
-            Some(dir) => Some(format!(
-                "离线语音模型还没下载（应放在 {}），去设置里下载后即可用",
-                dir.display()
-            )),
+            Some(_dir) => Some("语音模型未下载，请在设置中下载后使用。".to_owned()),
             None => Some("拿不到用户数据目录，离线语音模型无处放".to_owned()),
         },
     }
@@ -122,8 +121,11 @@ mod tests {
         let config = VoiceConfig::default();
         assert_eq!(unavailable_reason(&config, Some(&user), true), None);
         let reason = unavailable_reason(&config, Some(&user), false).unwrap();
-        assert!(reason.contains("还没下载"), "{reason}");
-        assert!(reason.contains("sensevoice"), "{reason}");
+        assert_eq!(reason, "语音模型未下载，请在设置中下载后使用。");
+        // 浮窗不暴露用户名 / 路径（真机：完整路径横跨近全宽）。
+        assert!(!reason.contains("sensevoice"), "{reason}");
+        assert!(!reason.contains("/data"), "{reason}");
+        assert!(!reason.contains('\\'), "{reason}");
 
         let cloud = VoiceConfig {
             provider: VoiceProvider::Volcengine,
