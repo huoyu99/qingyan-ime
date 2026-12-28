@@ -19,6 +19,14 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 /// 决定重试还是超时。取消后数据才到也不丢：字节还在管道缓冲里，下一次读照样拿到。
 const TRANSFER_WAIT_MS: u32 = 10;
 
+/// 单次 `WriteFile` 的上限。大于管道缓冲（生产 64 KiB）的写会挂起等对端
+/// 排空，短等超时取消时可能已有部分字节进了管道缓冲、取消结果却报
+/// `ERROR_OPERATION_ABORTED` 不带已传字节数；上层按「一字节没写」重发
+/// 就会把已入缓冲的那段重复发送（服务端读满预期长度提前关闭，客户端
+/// 尾部写撞 BrokenPipe）。把每次写切到远小于缓冲的段：段要么整体入
+/// 缓冲完成、要么缓冲满时整段挂起被取消，不存在部分入缓冲却报未写。
+const MAX_WRITE_CHUNK: usize = 8192;
+
 /// 连好的命名管道客户端。底层句柄必须以 `FILE_FLAG_OVERLAPPED` 打开
 /// （见 [`super::connect`]），否则每次读写都会报错。
 pub struct OverlappedPipe {
@@ -129,8 +137,9 @@ impl Write for OverlappedPipe {
         if buf.is_empty() {
             return Ok(0);
         }
+        let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
         self.transfer(|handle, overlapped| unsafe {
-            WriteFile(handle, Some(buf), None, Some(overlapped))
+            WriteFile(handle, Some(chunk), None, Some(overlapped))
         })
     }
 
