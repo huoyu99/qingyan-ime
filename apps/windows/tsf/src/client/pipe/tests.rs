@@ -870,7 +870,7 @@ fn backpressure_cancel_partial_exact_bytes_same_name_rounds() {
                     );
                     received.extend_from_slice(&chunk[..read]);
                     reads += 1;
-                    if reads % 4 == 0 {
+                    if reads.is_multiple_of(4) {
                         thread::sleep(Duration::from_millis(1));
                     }
                 }
@@ -887,9 +887,9 @@ fn backpressure_cancel_partial_exact_bytes_same_name_rounds() {
                         .expect("server reply chunk");
                     sent += want;
                     writes += 1;
-                    if writes % 8 == 0 {
+                    if writes.is_multiple_of(8) {
                         thread::sleep(Duration::from_millis(30));
-                    } else if writes % 4 == 0 {
+                    } else if writes.is_multiple_of(4) {
                         thread::sleep(Duration::from_millis(12));
                     }
                 }
@@ -1002,7 +1002,7 @@ fn cancelled_writes_under_backpressure_do_not_duplicate_bytes_rounds() {
                 );
                 received.extend_from_slice(&chunk[..read]);
                 reads += 1;
-                if reads % 4 == 0 {
+                if reads.is_multiple_of(4) {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
