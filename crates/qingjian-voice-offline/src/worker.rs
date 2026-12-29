@@ -458,23 +458,103 @@ mod tests {
         ));
         assert!(!terminal_queued(&VecDeque::new(), 3));
     }
-    /// B09：真实下载产物能被识别器加载。目录由
+    /// 解析测试 WAV：只认 PCM16 单声道 16 kHz（官方测试音频
+    /// 就是这个格式），格式不对直接 panic，不做重采样兜底，
+    /// 免得音频换了还假装测的是同一份。
+    fn read_pcm16_mono_16k_wav(path: &std::path::Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).expect("read test wav");
+        assert_eq!(&bytes[0..4], b"RIFF", "test wav must be RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE", "test wav must be WAVE");
+        let mut offset = 12;
+        let mut samples = None;
+        while offset + 8 <= bytes.len() {
+            let chunk = &bytes[offset..offset + 4];
+            let size = u32::from_le_bytes(
+                bytes[offset + 4..offset + 8]
+                    .try_into()
+                    .expect("chunk size"),
+            ) as usize;
+            let body = &bytes[offset + 8..offset + 8 + size];
+            match chunk {
+                b"fmt " => {
+                    let audio_format = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                    let channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+                    let sample_rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+                    assert_eq!(
+                        (audio_format, channels, sample_rate, bits),
+                        (1, 1, 16_000, 16),
+                        "test wav must be PCM16 mono 16 kHz"
+                    );
+                }
+                b"data" => {
+                    samples = Some(
+                        body.chunks_exact(2)
+                            .map(|pair| {
+                                i16::from_le_bytes(pair.try_into().unwrap()) as f32 / 32768.0
+                            })
+                            .collect::<Vec<f32>>(),
+                    );
+                }
+                _ => {}
+            }
+            // chunk 按偶数字节对齐，奇数 size 后跟一个填充字节。
+            offset += 8 + size + (size % 2);
+        }
+        let samples = samples.expect("test wav must have a data chunk");
+        assert!(!samples.is_empty(), "test wav must not be empty");
+        samples
+    }
+
+    /// B09：真实下载产物能被识别器加载并真解码。目录由
     /// `QINGYAN_MODEL_DOWNLOAD_DIR` 指定（model-download
     /// workflow 先跑设置页真实下载测试下到同一目录），
-    /// 默认忽略。静音解码只证明 create + decode 管线通，
-    /// 不证明语音识别准确率（那要真机 + 真人声）。
+    /// 默认忽略。两条断言都不许弱化：
+    /// 1. 静音 decode 必须返回 `Some` 且文本为空——返回
+    ///    `None` 说明 get_result 管线断了，静音出字说明
+    ///    模型/词表装错或解码串话；
+    /// 2. 官方测试语音 decode 必须逐字等于预期转写。
+    ///    音频是 sherpa-onnx 官方 SenseVoice 模型包的
+    ///    `test_wavs/zh.wav`（源自 FunAudioLLM/SenseVoice
+    ///    官方示例，模型权重按 FunASR Model License v1.1），
+    ///    不进本仓库再分发：workflow 从与模型相同的固定
+    ///    revision 下载、按写死 SHA256 核对后经
+    ///    `QINGYAN_TEST_WAV` 传入。预期文本含 ITN 效果
+    ///    （「九点」→「9点」），与默认配置 `use_itn=true`、
+    ///    `language=auto` 对应。
     #[test]
-    #[ignore = "需要 QINGYAN_MODEL_DOWNLOAD_DIR 指向真实下载的模型目录（B09）"]
-    fn real_downloaded_model_loads_and_decodes_silence() {
+    #[ignore = "需要 QINGYAN_MODEL_DOWNLOAD_DIR 与 QINGYAN_TEST_WAV（B09）"]
+    fn real_downloaded_model_decodes_silence_and_speech() {
         let dir = std::env::var_os("QINGYAN_MODEL_DOWNLOAD_DIR")
             .map(std::path::PathBuf::from)
             .expect("QINGYAN_MODEL_DOWNLOAD_DIR must point at the downloaded model dir");
+        let wav = std::env::var_os("QINGYAN_TEST_WAV")
+            .map(std::path::PathBuf::from)
+            .expect("QINGYAN_TEST_WAV must point at the pinned official test wav");
         let config = OfflineVoiceConfig::new(dir);
         assert!(config.model_ready(), "downloaded model set not ready");
         let mut recognizer = None;
         ensure_recognizer(&config, &mut recognizer).expect("recognizer loads downloaded model");
         let recognizer = recognizer.expect("recognizer present after ensure");
+
         let silence = vec![0.0f32; 16_000];
-        let _ = decode(&recognizer, 16_000, &silence);
+        let silence_text = decode(&recognizer, 16_000, &silence)
+            .expect("decode of silence must return Some, not None");
+        eprintln!("silence transcript: {silence_text:?}");
+        assert_eq!(
+            silence_text.trim(),
+            "",
+            "silence must decode to empty text, got {silence_text:?}"
+        );
+
+        let speech = read_pcm16_mono_16k_wav(&wav);
+        let speech_text =
+            decode(&recognizer, 16_000, &speech).expect("decode of speech must return Some");
+        eprintln!("speech transcript: {speech_text:?}");
+        assert_eq!(
+            speech_text.trim(),
+            "开放时间早上9点至下午5点。",
+            "official test wav must transcribe exactly"
+        );
     }
 }
