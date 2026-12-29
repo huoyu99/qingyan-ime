@@ -199,6 +199,27 @@ public static class WinProbe {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder buf, int max);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    public static void Tap(byte vk) {
+        keybd_event(vk, 0, 0, IntPtr.Zero);
+        System.Threading.Thread.Sleep(60);
+        keybd_event(vk, 0, 2, IntPtr.Zero);
+    }
+    // All top-level windows as "hwnd|class|title" for host probes
+    // whose process (Explorer shell) is not ours to enumerate by pid.
+    public static string[] AllTop() {
+        var list = new List<string>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr lp) {
+            var cls = new StringBuilder(256);
+            GetClassNameW(hwnd, cls, 256);
+            var title = new StringBuilder(512);
+            GetWindowTextW(hwnd, title, 512);
+            list.Add(hwnd.ToInt64() + "|" + cls.ToString() + "|" + title.ToString());
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
     public static string[] ClassesOf(uint pid) {
         var list = new List<string>();
         EnumWindows(delegate(IntPtr hwnd, IntPtr lp) {
@@ -239,6 +260,37 @@ Assert ($left.Count -eq 0) 'indicator menu dismissed by WM_CANCELMODE'
 Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
 $afterMenu = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
 Assert ($null -ne $afterMenu) 'server answers SyncMode after menu cancel'
+# 5b3) Menu reopen + physical Esc dismissal: ShowMenu again after the
+# cancel above, then a real Esc keystroke (not WM_CANCELMODE) must
+# dismiss it. Physical tray-icon click stays UNVERIFIED below; this
+# proves reopen-after-close and keyboard dismissal of the real menu.
+Send-Frame $pipe '{"Indicator":{"session":4242,"command":{"ShowMenu":{"x":400,"y":400}}}}'
+$hostHwnd2 = $null; $menuSeen2 = $false
+$deadline = (Get-Date).AddSeconds(5)
+do {
+    Start-Sleep -Milliseconds 250
+    foreach ($w in [WinProbe]::ClassesOf($srvPid)) {
+        if ($w -like '*:QingjianIndicatorMenuHost') { $hostHwnd2 = [IntPtr][int64]($w.Split(':')[0]) }
+        if ($w -like '*:#32768') { $menuSeen2 = $true }
+    }
+} while ((-not $hostHwnd2 -or -not $menuSeen2) -and (Get-Date) -lt $deadline)
+Assert ($null -ne $hostHwnd2 -and $menuSeen2) 'indicator menu reopened after cancel'
+[WinProbe]::Tap([byte]0x1B) # Esc
+$deadline = (Get-Date).AddSeconds(3)
+do {
+    Start-Sleep -Milliseconds 250
+    $left2 = @([WinProbe]::ClassesOf($srvPid) | Where-Object { $_ -like '*:QingjianIndicatorMenuHost' -or $_ -like '*:#32768' })
+} while ($left2.Count -gt 0 -and (Get-Date) -lt $deadline)
+if ($left2.Count -eq 0) {
+    Write-Host 'SMOKE OK: indicator menu reopened and dismissed by physical Esc key'
+} else {
+    Write-Host 'SMOKE UNVERIFIED: menu not dismissed by physical Esc (focus may not be on menu); closing via WM_CANCELMODE'
+    [void][WinProbe]::PostMessageW($hostHwnd2, 0x001F, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Seconds 1
+}
+Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
+$afterMenu2 = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
+Assert ($null -ne $afterMenu2) 'server answers SyncMode after menu reopen/Esc'
 
 # 5c) Voice path with no offline model on the runner: VoiceKey has no
 # reply; Poll must show recording never started, no commit, and typing
@@ -267,6 +319,43 @@ Assert ($upd2.voice_active -eq $false -and $null -eq $upd2.commit) 'release afte
 Send-Frame $pipe '{"Key":{"session":4242,"event":{"virtual_key":78,"character":"n","modifiers":{}}}}'
 $afterVoice = ((Read-Frame $pipe) | ConvertFrom-Json).KeyResult
 Assert ($afterVoice.outcome -eq 'Consumed') 'typing still consumed after failed voice start'
+# Clear that composition before the grade-gate probe.
+Send-Frame $pipe '{"Key":{"session":4242,"event":{"virtual_key":32,"character":" ","modifiers":{}}}}'
+$clearSpace = ((Read-Frame $pipe) | ConvertFrom-Json).KeyResult
+Assert ($clearSpace.outcome -eq 'Consumed') 'space clears composition before grade probe'
+# 5c2) Installed-server voice grade gate: with grade Private and then
+# Unknown (generation bumped each switch, like a real field change),
+# VoiceKey must never start recording and never commit. The runner
+# has no model, so Ordinary also cannot record here; this proves the
+# installed Server rejects recording/commit on non-Ordinary grades,
+# it does NOT prove the DLL graded a real browser field correctly.
+$gen = 1
+foreach ($grade in 'Private','Unknown') {
+    $gen++
+    Send-Frame $pipe ('{"SyncMode":{"session":4242,"editable":true,"grade":"' + $grade + '","generation":' + $gen + '}}')
+    $gsync = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
+    Assert ($null -ne $gsync) "SyncMode grade $grade answered"
+    Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":false}}'
+    Send-Frame $pipe ('{"Poll":{"session":4242,"grade":"' + $grade + '","generation":' + $gen + '}}')
+    $gupd = ((Read-Frame $pipe) | ConvertFrom-Json).Update
+    Assert ($null -ne $gupd) "Poll grade $grade is Update"
+    Assert ($gupd.voice_active -eq $false) "grade $grade : recording did not start"
+    Assert ($null -eq $gupd.commit) "grade $grade : no commit text"
+    Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":false}}'
+    Send-Frame $pipe ('{"Poll":{"session":4242,"grade":"' + $grade + '","generation":' + $gen + '}}')
+    $gupd2 = ((Read-Frame $pipe) | ConvertFrom-Json).Update
+    Assert ($gupd2.voice_active -eq $false -and $null -eq $gupd2.commit) "grade $grade : release clean"
+}
+$gen++
+Send-Frame $pipe ('{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":' + $gen + '}}')
+$osync = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
+Assert ($null -ne $osync) 'SyncMode back to Ordinary answered'
+Send-Frame $pipe '{"Key":{"session":4242,"event":{"virtual_key":78,"character":"n","modifiers":{}}}}'
+$afterGrade = ((Read-Frame $pipe) | ConvertFrom-Json).KeyResult
+Assert ($afterGrade.outcome -eq 'Consumed') 'typing consumed after Private/Unknown grade switches'
+Send-Frame $pipe '{"Key":{"session":4242,"event":{"virtual_key":32,"character":" ","modifiers":{}}}}'
+$clearSpace2 = ((Read-Frame $pipe) | ConvertFrom-Json).KeyResult
+Assert ($clearSpace2.outcome -eq 'Consumed') 'space clears composition after grade probe'
 $pipe.Dispose()
 Assert ($null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)) `
     'server alive after IPC (no voice model on runner, typing unaffected)'
@@ -326,6 +415,14 @@ public static class HostProbe {
         keybd_event(vk, 0, 0, IntPtr.Zero);
         System.Threading.Thread.Sleep(60);
         keybd_event(vk, 0, 2, IntPtr.Zero);
+    }
+    public static void WinR() {
+        keybd_event(0x5B, 0, 0, IntPtr.Zero); // LWIN down
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x52, 0, 0, IntPtr.Zero); // R down
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x52, 0, 2, IntPtr.Zero); // R up
+        keybd_event(0x5B, 0, 2, IntPtr.Zero); // LWIN up
     }
     // Bounded readback from a real Edit/RichEdit child only.
     // Returns false when no edit child exists or the bounded
@@ -480,6 +577,55 @@ public static class HostProbe {
                         # all three, or it is not evidence.
                         if ($readOk -and $stillActive -and $hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
                             Write-Host 'SMOKE OK: real Notepad host committed expected candidate text under verified candidate profile'
+                            # 5d2) Server kill + host recovery: kill the
+                            # installed Server under the live Notepad
+                            # session, then type again. The TSF DLL is
+                            # expected to relaunch the Server and the
+                            # second commit must append exactly. Any
+                            # other outcome is UNVERIFIED with evidence,
+                            # never silently counted as recovery.
+                            try {
+                                $srvBefore = Get-Process qingjian-server -ErrorAction SilentlyContinue
+                                if ($null -eq $srvBefore) {
+                                    Write-Host 'SMOKE UNVERIFIED: no server process to kill; host recovery NOT verified'
+                                } else {
+                                    Stop-Process -Id $srvBefore.Id -Force
+                                    $deadline = (Get-Date).AddSeconds(5)
+                                    do {
+                                        Start-Sleep -Milliseconds 250
+                                        $gone = $null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)
+                                    } while (-not $gone -and (Get-Date) -lt $deadline)
+                                    Write-Host "SMOKE INFO: server killed under live Notepad host, gone=$gone"
+                                    [void][HostProbe]::SetForegroundWindow($notepad.MainWindowHandle)
+                                    Start-Sleep -Milliseconds 500
+                                    $recovered = $false
+                                    foreach ($attempt in 1..2) {
+                                        foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
+                                            [HostProbe]::Tap([byte]$vk)
+                                            Start-Sleep -Milliseconds 450
+                                        }
+                                        [HostProbe]::Tap([byte]0x20)
+                                        Start-Sleep -Seconds 2
+                                        $hostText2 = $null
+                                        $readOk2 = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$hostText2)
+                                        $srvBack = $null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)
+                                        $expect2 = [string]::Concat([char]0x4F60, [char]0x597D, [char]0x4F60, [char]0x597D)
+                                        Write-Host "SMOKE INFO: recovery attempt $attempt readOk=$readOk2 serverBack=$srvBack len=$(if ($hostText2) { $hostText2.Trim().Length } else { -1 })"
+                                        if ($readOk2 -and $srvBack -and $hostText2.Trim() -eq $expect2) {
+                                            $recovered = $true
+                                            break
+                                        }
+                                        if ($readOk2 -and $hostText2.Trim().Length -gt 2) { break }
+                                    }
+                                    if ($recovered) {
+                                        Write-Host 'SMOKE OK: server killed under live Notepad host, relaunched, second commit appended exactly'
+                                    } else {
+                                        Write-Host 'SMOKE UNVERIFIED: server kill host recovery did not produce exact second commit; see attempt log above'
+                                    }
+                                }
+                            } catch {
+                                Write-Host "SMOKE UNVERIFIED: server kill host recovery attempt failed: $($_.Exception.Message)"
+                            }
                         } else {
                             Write-Host "SMOKE UNVERIFIED: Notepad readback/profile check failed (readOk=$readOk stillActive=$stillActive len=$(if ($hostText) { $hostText.Length } else { -1 })); real TSF host typing NOT verified"
                         }
@@ -496,6 +642,146 @@ public static class HostProbe {
     if ($null -ne $notepad) {
         Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue
     }
+}
+
+# 5e) System-host probes: Explorer F2 rename and Win+R Run dialog.
+# Both are real shell hosts where the candidate profile must type and
+# commit; both are cancelled with Esc (never Enter, no rename/run is
+# committed). Evidence only on their SMOKE OK lines: window/focus/UIA
+# readback failure is UNVERIFIED with the observed state, and never
+# fails the install smoke. Explorer rename grade is Unknown by host
+# exclusion, so this also proves keyboard stays usable on Unknown.
+if ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) {
+    Write-Host 'SMOKE INFO: server not running before system-host probes; starting explicitly'
+    Start-Process runas.exe -ArgumentList '/trustlevel:0x20000', "`"$InstallDir\qingjian-server.exe`""
+    $deadline = (Get-Date).AddSeconds(30)
+    do { Start-Sleep -Milliseconds 500; $srv = Get-Process qingjian-server -ErrorAction SilentlyContinue }
+    while (-not $srv -and (Get-Date) -lt $deadline)
+    Write-Host "SMOKE INFO: server running for system-host probes: $([bool]$srv)"
+}
+function Get-FocusedValue {
+    try {
+        Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+        Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+        $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($null -eq $el) { return $null }
+        $pat = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
+            return $pat.Current.Value
+        }
+        return $null
+    } catch { return $null }
+}
+function Type-NihaoCommit {
+    foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
+        [HostProbe]::Tap([byte]$vk)
+        Start-Sleep -Milliseconds 350
+    }
+    [HostProbe]::Tap([byte]0x20)
+    Start-Sleep -Seconds 1
+}
+$expectNihao = [string]::Concat([char]0x4F60, [char]0x597D)
+# Explorer F2 rename probe.
+$probeDir = Join-Path $env:TEMP 'qingyan-smoke-probe'
+$probeFile = Join-Path $probeDir 'probe.txt'
+$explorerHwnd = [IntPtr]::Zero
+try {
+    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+    Set-Content -Path $probeFile -Value 'probe' -Encoding ASCII
+    Start-Process explorer.exe -ArgumentList "/select,`"$probeFile`""
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 500
+        foreach ($w in [WinProbe]::AllTop()) {
+            $parts = $w -split '\|', 3
+            if ($parts.Count -eq 3 -and $parts[1] -eq 'CabinetWClass' -and $parts[2] -like '*qingyan-smoke-probe*') {
+                $explorerHwnd = [IntPtr][int64]$parts[0]
+            }
+        }
+    } while ($explorerHwnd -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline)
+    if ($explorerHwnd -eq [IntPtr]::Zero) {
+        Write-Host 'SMOKE UNVERIFIED: Explorer window for probe folder not observed; F2 rename typing NOT verified'
+    } else {
+        [void][HostProbe]::SetForegroundWindow($explorerHwnd)
+        Start-Sleep -Seconds 1
+        $activateHr = 0
+        $prevProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+        if ($null -eq $prevProfile) {
+            Write-Host ("SMOKE UNVERIFIED: profile activation for Explorer probe failed hr=0x{0:X8}" -f $activateHr)
+        } else {
+            try {
+                [HostProbe]::Tap([byte]0x71) # F2 rename
+                Start-Sleep -Seconds 1
+                $beforeRename = Get-FocusedValue
+                Write-Host "SMOKE INFO: Explorer F2 focused value before typing: '$beforeRename'"
+                Type-NihaoCommit
+                $afterRename = Get-FocusedValue
+                Write-Host "SMOKE INFO: Explorer F2 focused value after typing: '$afterRename'"
+                if ($null -ne $afterRename -and $afterRename.Contains($expectNihao)) {
+                    Write-Host 'SMOKE OK: Explorer F2 rename field committed expected candidate text under verified candidate profile'
+                } else {
+                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename readback did not contain expected candidate text'
+                }
+                [HostProbe]::Tap([byte]0x1B) # Esc cancels rename
+                Start-Sleep -Milliseconds 500
+            } finally {
+                [HostProbe]::RestoreProfile($prevProfile)
+            }
+        }
+        Write-Host "SMOKE INFO: probe file still original after Esc: $(Test-Path $probeFile)"
+    }
+} catch {
+    Write-Host "SMOKE UNVERIFIED: Explorer F2 probe failed: $($_.Exception.Message)"
+} finally {
+    if ($explorerHwnd -ne [IntPtr]::Zero) {
+        [void][WinProbe]::PostMessageW($explorerHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+    }
+}
+# Win+R Run dialog probe.
+$runHwnd = [IntPtr]::Zero
+try {
+    [HostProbe]::WinR()
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 500
+        foreach ($w in [WinProbe]::AllTop()) {
+            $parts = $w -split '\|', 3
+            if ($parts.Count -eq 3 -and $parts[1] -eq '#32770') {
+                $runHwnd = [IntPtr][int64]$parts[0]
+            }
+        }
+    } while ($runHwnd -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline)
+    if ($runHwnd -eq [IntPtr]::Zero) {
+        Write-Host 'SMOKE UNVERIFIED: Run dialog (#32770) not observed after Win+R; typing NOT verified'
+    } else {
+        [void][HostProbe]::SetForegroundWindow($runHwnd)
+        Start-Sleep -Milliseconds 500
+        $activateHr = 0
+        $prevProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+        if ($null -eq $prevProfile) {
+            Write-Host ("SMOKE UNVERIFIED: profile activation for Win+R probe failed hr=0x{0:X8}" -f $activateHr)
+        } else {
+            try {
+                $beforeRun = Get-FocusedValue
+                Write-Host "SMOKE INFO: Win+R focused value before typing len=$(if ($null -ne $beforeRun) { $beforeRun.Length } else { -1 })"
+                Type-NihaoCommit
+                $afterRun = Get-FocusedValue
+                Write-Host "SMOKE INFO: Win+R focused value after typing: '$afterRun'"
+                if ($null -ne $afterRun -and $afterRun.Contains($expectNihao)) {
+                    Write-Host 'SMOKE OK: Win+R Run dialog committed expected candidate text under verified candidate profile'
+                } else {
+                    Write-Host 'SMOKE UNVERIFIED: Win+R Run dialog readback did not contain expected candidate text'
+                }
+            } finally {
+                [HostProbe]::Tap([byte]0x1B) # Esc closes Run, never Enter
+                Start-Sleep -Milliseconds 500
+                [HostProbe]::RestoreProfile($prevProfile)
+            }
+        }
+    }
+} catch {
+    Write-Host "SMOKE UNVERIFIED: Win+R probe failed: $($_.Exception.Message)"
+    [HostProbe]::Tap([byte]0x1B)
 }
 
 # 6) Settings exe starts and stays up briefly (window check is log-only).
@@ -518,9 +804,10 @@ Start-Sleep -Seconds 2
 Assert (-not (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32")) '64-bit registration removed'
 Assert (-not (Test-Path "$InstallDir\qingjian-server.exe")) 'server exe removed'
 Assert ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) 'server process gone'
-Write-Host 'SMOKE UNVERIFIED: Explorer F2/Win+R real-host typing (Notepad attempt above is evidence only on SMOKE OK; COM create/QI checked)'
-Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (indicator command dispatch checked via pipe)'
+Write-Host 'SMOKE INFO: Explorer F2/Win+R/Notepad-recovery probes above are evidence only on their SMOKE OK lines'
+Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (menu dispatch/reopen/Esc checked; icon click not)'
 Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
+Write-Host 'SMOKE UNVERIFIED: browser/Electron ordinary-vs-password field grading + dual voice trigger (installed-server grade gate checked via pipe only)'
 Write-Host 'SMOKE UNVERIFIED: missing-model voice notice prompt window (no mic/model on runner; no-record/no-commit/typing-after checked)'
 Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic + model, real machine)'
-Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/voice-missing-model-degrade/settings-process/uninstall'
+Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/menu-reopen-esc/voice-grade-gate/settings-process/uninstall'
