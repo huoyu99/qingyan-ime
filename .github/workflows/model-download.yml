@@ -31,9 +31,7 @@ env:
 
 jobs:
   real-model-download:
-      env:
-      QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
-    runs-on: windows-latest
+  runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,7 +56,11 @@ jobs:
         run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2 e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
 
       - name: Real pinned model download, verify, install (B09)
+        env:
+        QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
         run: cargo test -p qingjian-settings --locked real_pinned_model_download_installs_verified_set -- --ignored --nocapture
 
       - name: Load recognizer from the downloaded model (B09)
+        env:
+        QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
         run: cargo test -p qingjian-voice-offline --locked real_downloaded_model_loads_and_decodes_silence -- --ignored --nocapture
