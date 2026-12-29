@@ -489,10 +489,10 @@ mod tests {
                 }
                 b"data" => {
                     samples = Some(
-                        body.chunks_exact(2)
-                            .map(|pair| {
-                                i16::from_le_bytes(pair.try_into().unwrap()) as f32 / 32768.0
-                            })
+                        body.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| i16::from_le_bytes(*pair) as f32 / 32768.0)
                             .collect::<Vec<f32>>(),
                     );
                 }
