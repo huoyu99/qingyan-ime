@@ -24,6 +24,42 @@ function Assert([bool]$Cond, [string]$Msg) {
     if (-not $Cond) { throw "SMOKE FAIL: $Msg" }
     Write-Host "SMOKE OK: $Msg"
 }
+# Full probe-error evidence: type, message, line, inner chain and stack.
+# A bare Exception.Message (e.g. 'Value cannot be null') does not locate
+# the throw site, so every evidence-only probe catch logs this instead.
+function Format-ProbeError($Err) {
+    try {
+        $ex = $Err.Exception
+        $parts = @()
+        if ($null -ne $ex) {
+            $parts += "type=$($ex.GetType().FullName)"
+            $parts += "message='$($ex.Message)'"
+            $inner = $ex.InnerException
+            while ($null -ne $inner) {
+                $parts += "inner=$($inner.GetType().FullName):'$($inner.Message)'"
+                $inner = $inner.InnerException
+            }
+        }
+        if ($null -ne $Err.InvocationInfo) {
+            $parts += "line=$($Err.InvocationInfo.ScriptLineNumber)"
+            $pos = ($Err.InvocationInfo.PositionMessage -replace '\s+', ' ').Trim()
+            if ($pos) { $parts += "at='$pos'" }
+        }
+        if ($Err.ScriptStackTrace) {
+            $parts += "stack='$(($Err.ScriptStackTrace -replace '\s+', ' ').Trim())'"
+        }
+        if ($parts.Count -eq 0) { return "error='$Err'" }
+        return ($parts -join ' ')
+    } catch { return "error='$Err' (formatter failed: $($_.Exception.Message))" }
+}
+# Server pids as a real array (0, 1 or many). Callers that need THE
+# server (kill/relaunch, prompt ownership) must check the count:
+# Get-Process returns an array when duplicated, and .Id on it is an
+# array, which silently breaks [uint32] casts and pid comparisons.
+function Get-ServerPidList {
+    return ,@(Get-Process qingjian-server -ErrorAction SilentlyContinue |
+        ForEach-Object { [uint32]$_.Id })
+}
 function Send-Frame($Pipe, [string]$Json) {
     $body = [Text.Encoding]::UTF8.GetBytes($Json)
     $len = [BitConverter]::GetBytes([uint32]$body.Length)
@@ -235,7 +271,10 @@ public static class WinProbe {
     }
 }
 '@
-$srvPid = [uint32](Get-Process qingjian-server).Id
+$srvPidList = Get-ServerPidList
+Write-Host "SMOKE INFO: server pids before indicator menu probe: $($srvPidList -join ',')"
+Assert ($srvPidList.Count -ge 1) 'server process present for indicator menu probe'
+$srvPid = [uint32]$srvPidList[0]
 [void][WinProbe]::AllowSetForegroundWindow($srvPid)
 Send-Frame $pipe '{"Indicator":{"session":4242,"command":{"ShowMenu":{"x":400,"y":400}}}}'
 $hostHwnd = $null; $menuSeen = $false
@@ -260,9 +299,10 @@ Assert ($left.Count -eq 0) 'indicator menu dismissed by WM_CANCELMODE'
 Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary","generation":1}}'
 $afterMenu = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
 Assert ($null -ne $afterMenu) 'server answers SyncMode after menu cancel'
-# 5b3) Menu reopen + physical Esc dismissal: ShowMenu again after the
-# cancel above, then a real Esc keystroke (not WM_CANCELMODE) must
-# dismiss it. Physical tray-icon click stays UNVERIFIED below; this
+# 5b3) Menu reopen + synthetic Esc dismissal: ShowMenu again after the
+# cancel above, then an injected Esc keystroke (keybd_event, not
+# WM_CANCELMODE and NOT a physical key) must dismiss it. Physical
+# tray-icon click and physical keys stay UNVERIFIED below; this
 # proves reopen-after-close and keyboard dismissal of the real menu.
 Send-Frame $pipe '{"Indicator":{"session":4242,"command":{"ShowMenu":{"x":400,"y":400}}}}'
 $hostHwnd2 = $null; $menuSeen2 = $false
@@ -282,9 +322,9 @@ do {
     $left2 = @([WinProbe]::ClassesOf($srvPid) | Where-Object { $_ -like '*:QingjianIndicatorMenuHost' -or $_ -like '*:#32768' })
 } while ($left2.Count -gt 0 -and (Get-Date) -lt $deadline)
 if ($left2.Count -eq 0) {
-    Write-Host 'SMOKE OK: indicator menu reopened and dismissed by physical Esc key'
+    Write-Host 'SMOKE OK: indicator menu reopened and dismissed by synthetic (injected) Esc key; not physical-key evidence'
 } else {
-    Write-Host 'SMOKE UNVERIFIED: menu not dismissed by physical Esc (focus may not be on menu); closing via WM_CANCELMODE'
+    Write-Host 'SMOKE UNVERIFIED: menu not dismissed by synthetic Esc (focus may not be on menu); closing via WM_CANCELMODE'
     [void][WinProbe]::PostMessageW($hostHwnd2, 0x001F, [IntPtr]::Zero, [IntPtr]::Zero)
     Start-Sleep -Seconds 1
 }
@@ -360,6 +400,47 @@ $pipe.Dispose()
 Assert ($null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)) `
     'server alive after IPC (no voice model on runner, typing unaffected)'
 
+
+# UIA helpers for the real-host probes (5d/5e/5f). All null-safe and
+# never throw: a missing pattern, a null Value or a vanished element
+# is reported as observed state, not as an opaque exception. Focus,
+# control type, IsPassword and value are logged before any synthetic
+# key is sent, so a probe that typed into the wrong field is visible
+# in the log instead of masquerading as an IME failure.
+function Add-UiaTypes {
+    Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+    Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+}
+function Get-ElementValue($El) {
+    try {
+        if ($null -eq $El) { return $null }
+        Add-UiaTypes
+        $pat = $null
+        if ($El.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
+            if ($null -eq $pat -or $null -eq $pat.Current) { return $null }
+            return $pat.Current.Value
+        }
+        return $null
+    } catch { return $null }
+}
+function Get-FocusedElementSafe {
+    try {
+        Add-UiaTypes
+        return [System.Windows.Automation.AutomationElement]::FocusedElement
+    } catch { return $null }
+}
+function Format-ElementInfo($El) {
+    try {
+        if ($null -eq $El) { return 'element=null' }
+        $cur = $El.Current
+        $val = Get-ElementValue $El
+        $valText = if ($null -eq $val) { '<null>' } else { "'$val'" }
+        return ("name='{0}' type={1} class='{2}' isPassword={3} hasKeyboardFocus={4} value={5}" -f
+            $cur.Name, $cur.ControlType.ProgrammaticName, $cur.ClassName,
+            $cur.IsPassword, $cur.HasKeyboardFocus, $valText)
+    } catch { return "element-info-failed: $($_.Exception.Message)" }
+}
+
 # 5d) Real TSF host attempt (B12/B17): drive Notepad with synthetic
 # keys and read the edit text back. This is evidence only when the
 # runner desktop is interactive AND this IME is the active profile:
@@ -415,6 +496,20 @@ public static class HostProbe {
         keybd_event(vk, 0, 0, IntPtr.Zero);
         System.Threading.Thread.Sleep(60);
         keybd_event(vk, 0, 2, IntPtr.Zero);
+    }
+    public static void CtrlTap(byte vk) {
+        keybd_event(0x11, 0, 0, IntPtr.Zero); // Ctrl down
+        System.Threading.Thread.Sleep(60);
+        keybd_event(vk, 0, 0, IntPtr.Zero);
+        System.Threading.Thread.Sleep(60);
+        keybd_event(vk, 0, 2, IntPtr.Zero);
+        keybd_event(0x11, 0, 2, IntPtr.Zero); // Ctrl up
+    }
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    public static uint PidOf(IntPtr hwnd) {
+        uint pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        return pid;
     }
     public static void WinR() {
         keybd_event(0x5B, 0, 0, IntPtr.Zero); // LWIN down
@@ -560,7 +655,7 @@ public static class HostProbe {
                     $baselineOk = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$baseline)
                     if (-not $baselineOk) {
                         Write-Host 'SMOKE UNVERIFIED: no Edit/RichEdit child or bounded WM_GETTEXT timed out; real TSF host typing NOT verified'
-                    } elseif ($baseline.Trim().Length -ne 0) {
+                    } elseif ($null -eq $baseline -or $baseline.Trim().Length -ne 0) {
                         Write-Host 'SMOKE UNVERIFIED: Notepad baseline not empty (session restore?); real TSF host typing NOT verified'
                     } else {
                         foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
@@ -575,56 +670,79 @@ public static class HostProbe {
                         # Exact expected candidate, bounded readback,
                         # and the candidate profile still active:
                         # all three, or it is not evidence.
-                        if ($readOk -and $stillActive -and $hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
-                            Write-Host 'SMOKE OK: real Notepad host committed expected candidate text under verified candidate profile'
+                        if ($readOk -and $stillActive -and $null -ne $hostText -and $hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
+                            Write-Host 'SMOKE OK: real Notepad host committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
                             # 5d2) Server kill + host recovery: kill the
                             # installed Server under the live Notepad
                             # session, then type again. The TSF DLL is
                             # expected to relaunch the Server and the
-                            # second commit must append exactly. Any
-                            # other outcome is UNVERIFIED with evidence,
-                            # never silently counted as recovery.
+                            # second commit must append exactly. Proof
+                            # requires ALL of: exactly one server pid
+                            # before, that pid gone, exactly one server
+                            # pid after with a DIFFERENT pid (relaunch,
+                            # not survival), candidate profile still
+                            # active, Notepad foreground, exact text.
+                            # Stage checkpoints + full error info keep a
+                            # failure locatable (a bare 'Value cannot
+                            # be null' proved nothing either way).
+                            $stage = 'before-kill'
                             try {
-                                $srvBefore = Get-Process qingjian-server -ErrorAction SilentlyContinue
-                                if ($null -eq $srvBefore) {
-                                    Write-Host 'SMOKE UNVERIFIED: no server process to kill; host recovery NOT verified'
+                                $pidsBefore = Get-ServerPidList
+                                Write-Host "SMOKE INFO: recovery stage=$stage serverPids=$($pidsBefore -join ',') focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
+                                if ($pidsBefore.Count -ne 1) {
+                                    Write-Host "SMOKE UNVERIFIED: expected exactly one server before kill, got $($pidsBefore.Count); host recovery NOT verified"
                                 } else {
-                                    Stop-Process -Id $srvBefore.Id -Force
+                                    $pidBefore = [uint32]$pidsBefore[0]
+                                    $stage = 'kill'
+                                    Stop-Process -Id $pidBefore -Force
                                     $deadline = (Get-Date).AddSeconds(5)
                                     do {
                                         Start-Sleep -Milliseconds 250
-                                        $gone = $null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)
+                                        $pidsGone = Get-ServerPidList
+                                        $gone = ($pidsGone.Count -eq 0)
                                     } while (-not $gone -and (Get-Date) -lt $deadline)
-                                    Write-Host "SMOKE INFO: server killed under live Notepad host, gone=$gone"
-                                    [void][HostProbe]::SetForegroundWindow($notepad.MainWindowHandle)
-                                    Start-Sleep -Milliseconds 500
-                                    $recovered = $false
-                                    foreach ($attempt in 1..2) {
-                                        foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
-                                            [HostProbe]::Tap([byte]$vk)
-                                            Start-Sleep -Milliseconds 450
-                                        }
-                                        [HostProbe]::Tap([byte]0x20)
-                                        Start-Sleep -Seconds 2
-                                        $hostText2 = $null
-                                        $readOk2 = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$hostText2)
-                                        $srvBack = $null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)
-                                        $expect2 = [string]::Concat([char]0x4F60, [char]0x597D, [char]0x4F60, [char]0x597D)
-                                        Write-Host "SMOKE INFO: recovery attempt $attempt readOk=$readOk2 serverBack=$srvBack len=$(if ($hostText2) { $hostText2.Trim().Length } else { -1 })"
-                                        if ($readOk2 -and $srvBack -and $hostText2.Trim() -eq $expect2) {
-                                            $recovered = $true
-                                            break
-                                        }
-                                        if ($readOk2 -and $hostText2.Trim().Length -gt 2) { break }
-                                    }
-                                    if ($recovered) {
-                                        Write-Host 'SMOKE OK: server killed under live Notepad host, relaunched, second commit appended exactly'
+                                    Write-Host "SMOKE INFO: recovery stage=$stage killedPid=$pidBefore gone=$gone serverPids=$($pidsGone -join ',')"
+                                    if (-not $gone) {
+                                        Write-Host 'SMOKE UNVERIFIED: server did not exit after kill; host recovery NOT verified'
                                     } else {
-                                        Write-Host 'SMOKE UNVERIFIED: server kill host recovery did not produce exact second commit; see attempt log above'
+                                        $stage = 'refocus'
+                                        [void][HostProbe]::SetForegroundWindow($notepad.MainWindowHandle)
+                                        Start-Sleep -Milliseconds 500
+                                        $fgOk = ([HostProbe]::GetForegroundWindow() -eq $notepad.MainWindowHandle)
+                                        $profOk = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                                        Write-Host "SMOKE INFO: recovery stage=$stage foregroundNotepad=$fgOk profileActive=$profOk focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
+                                        if (-not $fgOk -or -not $profOk) {
+                                            Write-Host 'SMOKE UNVERIFIED: Notepad foreground/profile lost after server kill; host recovery NOT verified'
+                                        } else {
+                                            $recovered = $false
+                                            foreach ($attempt in 1..2) {
+                                                $stage = "type-attempt-$attempt"
+                                                Type-NihaoCommit
+                                                Start-Sleep -Seconds 1
+                                                $stage = "readback-attempt-$attempt"
+                                                $hostText2 = $null
+                                                $readOk2 = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$hostText2)
+                                                $pidsAfter = Get-ServerPidList
+                                                $expect2 = [string]::Concat([char]0x4F60, [char]0x597D, [char]0x4F60, [char]0x597D)
+                                                $text2 = if ($null -eq $hostText2) { $null } else { $hostText2.Trim() }
+                                                Write-Host "SMOKE INFO: recovery stage=$stage readOk=$readOk2 textLen=$(if ($null -ne $text2) { $text2.Length } else { -1 }) serverPids=$($pidsAfter -join ',') pidBefore=$pidBefore"
+                                                if ($readOk2 -and $null -ne $text2 -and $text2 -eq $expect2 -and
+                                                    $pidsAfter.Count -eq 1 -and [uint32]$pidsAfter[0] -ne $pidBefore) {
+                                                    $recovered = $true
+                                                    break
+                                                }
+                                                if ($readOk2 -and $null -ne $text2 -and $text2.Length -gt 2) { break }
+                                            }
+                                            if ($recovered) {
+                                                Write-Host 'SMOKE OK: server killed under live Notepad host, relaunched with new pid, second commit appended exactly (synthetic keys)'
+                                            } else {
+                                                Write-Host 'SMOKE UNVERIFIED: server kill host recovery did not produce exact second commit under a relaunched server pid; see stage log above'
+                                            }
+                                        }
                                     }
                                 }
                             } catch {
-                                Write-Host "SMOKE UNVERIFIED: server kill host recovery attempt failed: $($_.Exception.Message)"
+                                Write-Host "SMOKE UNVERIFIED: server kill host recovery failed at stage=$stage $(Format-ProbeError $_)"
                             }
                         } else {
                             Write-Host "SMOKE UNVERIFIED: Notepad readback/profile check failed (readOk=$readOk stillActive=$stillActive len=$(if ($hostText) { $hostText.Length } else { -1 })); real TSF host typing NOT verified"
@@ -637,7 +755,7 @@ public static class HostProbe {
         }
     }
 } catch {
-    Write-Host "SMOKE UNVERIFIED: real Notepad host attempt failed: $($_.Exception.Message)"
+    Write-Host "SMOKE UNVERIFIED: real Notepad host attempt failed: $(Format-ProbeError $_)"
 } finally {
     if ($null -ne $notepad) {
         Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue
@@ -681,7 +799,10 @@ function Type-NihaoCommit {
     Start-Sleep -Seconds 1
 }
 $expectNihao = [string]::Concat([char]0x4F60, [char]0x597D)
-# Explorer F2 rename probe.
+# Explorer F2 rename probe (real shell host). Typing starts only
+# after the rename Edit is proven focused with the probe file name
+# in it; otherwise the observed focus is logged and the probe is
+# UNVERIFIED (keys into the file list prove nothing about the IME).
 $probeDir = Join-Path $env:TEMP 'qingyan-smoke-probe'
 $probeFile = Join-Path $probeDir 'probe.txt'
 $explorerHwnd = [IntPtr]::Zero
@@ -702,42 +823,94 @@ try {
     if ($explorerHwnd -eq [IntPtr]::Zero) {
         Write-Host 'SMOKE UNVERIFIED: Explorer window for probe folder not observed; F2 rename typing NOT verified'
     } else {
+        Write-Host "SMOKE INFO: Explorer hwnd=$explorerHwnd ownerPid=$([HostProbe]::PidOf($explorerHwnd))"
         [void][HostProbe]::SetForegroundWindow($explorerHwnd)
         Start-Sleep -Seconds 1
+        $fgOk = ([HostProbe]::GetForegroundWindow() -eq $explorerHwnd)
+        Write-Host "SMOKE INFO: Explorer foreground=$fgOk focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
         $activateHr = 0
         $prevProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
-        if ($null -eq $prevProfile) {
+        if (-not $fgOk) {
+            Write-Host 'SMOKE UNVERIFIED: Explorer did not take foreground; F2 rename typing NOT verified'
+        } elseif ($null -eq $prevProfile) {
             Write-Host ("SMOKE UNVERIFIED: profile activation for Explorer probe failed hr=0x{0:X8}" -f $activateHr)
         } else {
             try {
-                [HostProbe]::Tap([byte]0x71) # F2 rename
-                Start-Sleep -Seconds 1
-                $beforeRename = Get-FocusedValue
-                Write-Host "SMOKE INFO: Explorer F2 focused value before typing: '$beforeRename'"
-                Type-NihaoCommit
-                $afterRename = Get-FocusedValue
-                Write-Host "SMOKE INFO: Explorer F2 focused value after typing: '$afterRename'"
-                if ($null -ne $afterRename -and $afterRename.Contains($expectNihao)) {
-                    Write-Host 'SMOKE OK: Explorer F2 rename field committed expected candidate text under verified candidate profile'
-                } else {
-                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename readback did not contain expected candidate text'
+                # Select the probe item through UIA first: /select
+                # does not guarantee keyboard focus on the item, and
+                # F2 with focus elsewhere opens no rename edit.
+                Add-UiaTypes
+                $item = $null
+                foreach ($t in [System.Windows.Automation.ControlType]::ListItem,
+                               [System.Windows.Automation.ControlType]::DataItem) {
+                    foreach ($el in (Get-DescendantsByType $explorerHwnd $t)) {
+                        if ($el.Current.Name -eq 'probe.txt' -or $el.Current.Name -eq 'probe') { $item = $el }
+                    }
                 }
-                [HostProbe]::Tap([byte]0x1B) # Esc cancels rename
-                Start-Sleep -Milliseconds 500
+                Write-Host "SMOKE INFO: Explorer probe item found=$($null -ne $item) $(Format-ElementInfo $item)"
+                $renameReady = $false
+                foreach ($attempt in 1..2) {
+                    if ($null -ne $item) {
+                        try { $item.SetFocus() } catch { Write-Host "SMOKE INFO: item SetFocus failed: $(Format-ProbeError $_)" }
+                        $selPat = $null
+                        try {
+                            if ($item.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selPat) -and $null -ne $selPat) {
+                                $selPat.Select()
+                            }
+                        } catch { Write-Host "SMOKE INFO: item Select failed: $(Format-ProbeError $_)" }
+                        Start-Sleep -Milliseconds 500
+                    }
+                    [void][HostProbe]::SetForegroundWindow($explorerHwnd)
+                    Start-Sleep -Milliseconds 300
+                    [HostProbe]::Tap([byte]0x71) # F2 rename (synthetic)
+                    Start-Sleep -Seconds 1
+                    $focused = Get-FocusedElementSafe
+                    $beforeRename = Get-ElementValue $focused
+                    Write-Host "SMOKE INFO: Explorer F2 attempt $attempt focused=$(Format-ElementInfo $focused)"
+                    if ($null -ne $focused -and
+                        $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
+                        $null -ne $beforeRename -and $beforeRename.Contains('probe')) {
+                        $renameReady = $true
+                        break
+                    }
+                    [HostProbe]::Tap([byte]0x1B) # Esc: leave any partial rename state
+                    Start-Sleep -Milliseconds 500
+                }
+                if (-not $renameReady) {
+                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename Edit with probe name never took focus; typing NOT attempted, NOT verified'
+                } else {
+                    Type-NihaoCommit
+                    $focusedAfter = Get-FocusedElementSafe
+                    $afterRename = Get-ElementValue $focusedAfter
+                    $stillActive = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                    $fgAfter = ([HostProbe]::GetForegroundWindow() -eq $explorerHwnd)
+                    Write-Host "SMOKE INFO: Explorer F2 after typing focused=$(Format-ElementInfo $focusedAfter) profileActive=$stillActive foreground=$fgAfter"
+                    if ($null -ne $afterRename -and $afterRename.Contains($expectNihao) -and $stillActive -and $fgAfter) {
+                        Write-Host 'SMOKE OK: Explorer F2 rename field committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
+                    } else {
+                        Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename readback/profile/foreground check did not prove committed candidate text'
+                    }
+                    [HostProbe]::Tap([byte]0x1B) # Esc cancels rename, never Enter
+                    Start-Sleep -Milliseconds 500
+                }
             } finally {
                 [HostProbe]::RestoreProfile($prevProfile)
             }
         }
-        Write-Host "SMOKE INFO: probe file still original after Esc: $(Test-Path $probeFile)"
+        $names = @(Get-ChildItem $probeDir -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        Write-Host "SMOKE INFO: probe dir after Esc: $($names -join ',') originalPresent=$(Test-Path $probeFile)"
     }
 } catch {
-    Write-Host "SMOKE UNVERIFIED: Explorer F2 probe failed: $($_.Exception.Message)"
+    Write-Host "SMOKE UNVERIFIED: Explorer F2 probe failed: $(Format-ProbeError $_)"
 } finally {
     if ($explorerHwnd -ne [IntPtr]::Zero) {
         [void][WinProbe]::PostMessageW($explorerHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
     }
 }
-# Win+R Run dialog probe.
+# Win+R Run dialog probe (real shell host). The dialog's combo Edit
+# is focused through UIA and proven focused with an empty baseline
+# before typing; focus on the combo box shell alone is not typing
+# evidence. Esc closes, never Enter (nothing is run).
 $runHwnd = [IntPtr]::Zero
 try {
     [HostProbe]::WinR()
@@ -754,23 +927,66 @@ try {
     if ($runHwnd -eq [IntPtr]::Zero) {
         Write-Host 'SMOKE UNVERIFIED: Run dialog (#32770) not observed after Win+R; typing NOT verified'
     } else {
+        Write-Host "SMOKE INFO: Run dialog hwnd=$runHwnd ownerPid=$([HostProbe]::PidOf($runHwnd))"
         [void][HostProbe]::SetForegroundWindow($runHwnd)
         Start-Sleep -Milliseconds 500
+        $fgOk = ([HostProbe]::GetForegroundWindow() -eq $runHwnd)
+        Write-Host "SMOKE INFO: Run dialog foreground=$fgOk focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
         $activateHr = 0
         $prevProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
-        if ($null -eq $prevProfile) {
+        if (-not $fgOk) {
+            Write-Host 'SMOKE UNVERIFIED: Run dialog did not take foreground; typing NOT verified'
+            [HostProbe]::Tap([byte]0x1B)
+        } elseif ($null -eq $prevProfile) {
             Write-Host ("SMOKE UNVERIFIED: profile activation for Win+R probe failed hr=0x{0:X8}" -f $activateHr)
+            [HostProbe]::Tap([byte]0x1B)
         } else {
             try {
-                $beforeRun = Get-FocusedValue
-                Write-Host "SMOKE INFO: Win+R focused value before typing len=$(if ($null -ne $beforeRun) { $beforeRun.Length } else { -1 })"
-                Type-NihaoCommit
-                $afterRun = Get-FocusedValue
-                Write-Host "SMOKE INFO: Win+R focused value after typing: '$afterRun'"
-                if ($null -ne $afterRun -and $afterRun.Contains($expectNihao)) {
-                    Write-Host 'SMOKE OK: Win+R Run dialog committed expected candidate text under verified candidate profile'
+                Add-UiaTypes
+                $edits = Get-DescendantsByType $runHwnd ([System.Windows.Automation.ControlType]::Edit)
+                Write-Host "SMOKE INFO: Run dialog Edit descendants=$($edits.Count)"
+                foreach ($e in $edits) { Write-Host "SMOKE INFO: Run dialog edit candidate $(Format-ElementInfo $e)" }
+                $runEdit = if ($edits.Count -ge 1) { $edits[0] } else { $null }
+                if ($null -eq $runEdit) {
+                    Write-Host 'SMOKE UNVERIFIED: Run dialog has no UIA Edit descendant; typing NOT attempted, NOT verified'
                 } else {
-                    Write-Host 'SMOKE UNVERIFIED: Win+R Run dialog readback did not contain expected candidate text'
+                    try { $runEdit.SetFocus() } catch { Write-Host "SMOKE INFO: Run edit SetFocus failed: $(Format-ProbeError $_)" }
+                    Start-Sleep -Milliseconds 500
+                    $focused = Get-FocusedElementSafe
+                    $editFocused = ($null -ne $focused -and
+                        $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
+                        $runEdit.Current.HasKeyboardFocus)
+                    Write-Host "SMOKE INFO: Run dialog after SetFocus editFocused=$editFocused focused=$(Format-ElementInfo $focused)"
+                    if (-not $editFocused) {
+                        Write-Host 'SMOKE UNVERIFIED: Run dialog Edit did not take keyboard focus; typing NOT attempted, NOT verified'
+                    } else {
+                        $beforeRun = Get-ElementValue $runEdit
+                        if ($null -ne $beforeRun -and $beforeRun.Length -gt 0) {
+                            # Prefilled history text is not a baseline:
+                            # clear it inside the dialog (Esc still
+                            # cancels, nothing runs) and re-read.
+                            [HostProbe]::CtrlTap([byte]0x41) # Ctrl+A
+                            Start-Sleep -Milliseconds 300
+                            [HostProbe]::Tap([byte]0x2E) # Delete
+                            Start-Sleep -Milliseconds 500
+                            $beforeRun = Get-ElementValue $runEdit
+                        }
+                        Write-Host "SMOKE INFO: Win+R baseline value=$(if ($null -eq $beforeRun) { '<null>' } else { "'$beforeRun'" })"
+                        if ($null -eq $beforeRun -or $beforeRun.Length -ne 0) {
+                            Write-Host 'SMOKE UNVERIFIED: Win+R baseline not empty/readable; typing NOT attempted, NOT verified'
+                        } else {
+                            Type-NihaoCommit
+                            $afterRun = Get-ElementValue $runEdit
+                            $stillActive = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                            $fgAfter = ([HostProbe]::GetForegroundWindow() -eq $runHwnd)
+                            Write-Host "SMOKE INFO: Win+R after typing value=$(if ($null -eq $afterRun) { '<null>' } else { "'$afterRun'" }) profileActive=$stillActive foreground=$fgAfter focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
+                            if ($null -ne $afterRun -and $afterRun.Trim() -eq $expectNihao -and $stillActive -and $fgAfter) {
+                                Write-Host 'SMOKE OK: Win+R Run dialog committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
+                            } else {
+                                Write-Host 'SMOKE UNVERIFIED: Win+R Run dialog readback/profile/foreground check did not prove exact committed candidate text'
+                            }
+                        }
+                    }
                 }
             } finally {
                 [HostProbe]::Tap([byte]0x1B) # Esc closes Run, never Enter
@@ -780,8 +996,8 @@ try {
         }
     }
 } catch {
-    Write-Host "SMOKE UNVERIFIED: Win+R probe failed: $($_.Exception.Message)"
-    [HostProbe]::Tap([byte]0x1B)
+    Write-Host "SMOKE UNVERIFIED: Win+R probe failed: $(Format-ProbeError $_)"
+    try { [HostProbe]::Tap([byte]0x1B) } catch {}
 }
 
 # 5f) Dual-trigger real-host probe (#7 B01/B18): Edge ordinary text
@@ -791,16 +1007,31 @@ try {
 #  - Keyboard + Ordinary: Server cannot record, but must show the
 #    missing-model notice in the candidate window (voice_notice,
 #    3 s). Prompt appearance is positive evidence the DLL graded
-#    the field Ordinary, ate the hotkey and reached the Server.
+#    the field Ordinary, ate the hotkey and reached the Server --
+#    but only when the window is proven to be the real Edge this
+#    probe started (owner pid is msedge.exe at the launched path),
+#    the ordinary field is proven focused (UIA name, not password),
+#    the candidate profile is verified active, the prompt belongs
+#    to the same single Server pid before and after, no prompt was
+#    visible at baseline, and the field stays empty (hotkey eaten,
+#    no space inserted). The prompt window hwnd/title are logged
+#    as the dedicated voice-notice event; a generic candidate
+#    window from composition cannot occur here because nothing
+#    was typed into the field.
 #  - Keyboard + Private: DLL must not eat the hotkey and no prompt
 #    may appear. Only counted when the Ordinary positive above
-#    worked in the same run (absence alone proves nothing).
+#    worked in the same run, the password field is proven focused
+#    with IsPassword=true, and profile/foreground/Server pid are
+#    re-verified (absence alone proves nothing).
 #  - Mouse either field: mouse gate requires an available
 #    transcriber (mouse_gate_eligible_within), so with no model
 #    the right button is NOT taken over by design and the native
 #    context menu must appear with no voice prompt. That is
-#    negative/native evidence only; mouse-positive recording
-#    still needs a model + real machine (UNVERIFIED below).
+#    negative/native evidence only and gets NO SMOKE OK line;
+#    mouse-positive recording still needs a model + real machine.
+# All keys/buttons here are INJECTED (keybd_event/mouse_event).
+# Injected input is not physical input: physical hotkey and
+# physical long-press stay UNVERIFIED below.
 # Evidence only on SMOKE OK lines, same as 5d/5e: any window,
 # focus or UIA failure is UNVERIFIED and never fails the install.
 Add-Type -TypeDefinition @'
@@ -812,26 +1043,40 @@ public static class DualProbe {
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr hwnd, StringBuilder buf, int max);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
-    static bool AnyVisible(uint pid, string cls) {
-        bool found = false;
+    static string VisibleWindowOf(uint pid, string cls) {
+        string found = "";
         EnumWindows(delegate(IntPtr hwnd, IntPtr lp) {
             uint p; GetWindowThreadProcessId(hwnd, out p);
             if (pid != 0 && p != pid) return true;
             if (!IsWindowVisible(hwnd)) return true;
             var sb = new StringBuilder(256);
             GetClassNameW(hwnd, sb, 256);
-            if (sb.ToString() == cls) { found = true; return false; }
+            if (sb.ToString() == cls) {
+                var title = new StringBuilder(512);
+                GetWindowTextW(hwnd, title, 512);
+                found = hwnd.ToInt64() + "|" + title.ToString();
+                return false;
+            }
             return true;
         }, IntPtr.Zero);
         return found;
     }
-    // Voice notice / prompt reuses the candidate window.
-    public static bool PromptVisible(uint pid) { return AnyVisible(pid, "QingjianCandidateWindow"); }
-    public static bool MenuVisible() { return AnyVisible(0, "#32768"); }
+    // Voice notice / prompt reuses the candidate window. Returns
+    // "hwnd|title" of the visible prompt owned by the Server pid,
+    // or "" when absent: the dedicated voice-notice event record.
+    public static string PromptInfo(uint pid) { return VisibleWindowOf(pid, "QingjianCandidateWindow"); }
+    public static bool PromptVisible(uint pid) { return PromptInfo(pid).Length > 0; }
+    public static bool MenuVisible() { return VisibleWindowOf(0, "#32768").Length > 0; }
+    public static uint WindowPid(IntPtr hwnd) {
+        uint pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        return pid;
+    }
     public static void HotkeyDown() {
         keybd_event(0x11, 0, 0, IntPtr.Zero); // Ctrl
         System.Threading.Thread.Sleep(80);
@@ -852,18 +1097,22 @@ public static class DualProbe {
     public static void RightUp() { mouse_event(0x0010, 0, 0, 0, IntPtr.Zero); } // RIGHTUP
 }
 '@
-function Wait-PromptState([uint32]$Pid, [bool]$Want, [int]$TimeoutMs) {
+# NOTE: the parameter must not be named $Pid: PowerShell variable
+# names are case-insensitive and $PID is a read-only automatic
+# variable, so binding [uint32]$Pid throws 'Cannot overwrite
+# variable Pid' on every call and the whole probe silently
+# degrades to UNVERIFIED in the catch below.
+function Wait-PromptState([uint32]$ServerPid, [bool]$Want, [int]$TimeoutMs) {
     $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
     do {
-        if ([DualProbe]::PromptVisible($Pid) -eq $Want) { return $true }
+        if ([DualProbe]::PromptVisible($ServerPid) -eq $Want) { return $true }
         Start-Sleep -Milliseconds 200
     } while ((Get-Date) -lt $deadline)
-    return ([DualProbe]::PromptVisible($Pid) -eq $Want)
+    return ([DualProbe]::PromptVisible($ServerPid) -eq $Want)
 }
 function Get-EditByName([IntPtr]$Hwnd, [string]$Name) {
     try {
-        Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
-        Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+        Add-UiaTypes
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
         if ($null -eq $root) { return $null }
         $cond = New-Object System.Windows.Automation.PropertyCondition(
@@ -873,7 +1122,21 @@ function Get-EditByName([IntPtr]$Hwnd, [string]$Name) {
             if ($el.Current.Name -eq $Name) { return $el }
         }
         return $null
-    } catch { return $null }
+    } catch {
+        Write-Host "SMOKE INFO: Get-EditByName '$Name' failed: $(Format-ProbeError $_)"
+        return $null
+    }
+}
+# Re-verify the shared preconditions immediately before a trigger:
+# Edge foreground, candidate profile active, exactly the same
+# single Server pid. Returns $true only when all three hold.
+function Test-DualPreconditions([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [string]$Stage) {
+    $fg = ([HostProbe]::GetForegroundWindow() -eq $EdgeHwnd)
+    $prof = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+    $pids = Get-ServerPidList
+    $same = ($pids.Count -eq 1 -and [uint32]$pids[0] -eq $ServerPid)
+    Write-Host "SMOKE INFO: dual stage=$Stage foregroundEdge=$fg profileActive=$prof serverPids=$($pids -join ',') expectedServerPid=$ServerPid sameServer=$same focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
+    return ($fg -and $prof -and $same)
 }
 $edgeExe = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") |
@@ -894,13 +1157,20 @@ try {
        style="display:block;width:700px;height:90px;font-size:40px">
 </body></html>
 '@
-        $srvNow = Get-Process qingjian-server -ErrorAction SilentlyContinue
-        if ($null -eq $srvNow) { throw 'server not running for dual-trigger probe' }
-        $srvPidDual = [uint32]$srvNow.Id
+        $srvPidsDual = Get-ServerPidList
+        if ($srvPidsDual.Count -ne 1) {
+            throw "expected exactly one server for dual-trigger probe, got $($srvPidsDual.Count) ($($srvPidsDual -join ','))"
+        }
+        $srvPidDual = [uint32]$srvPidsDual[0]
+        Write-Host "SMOKE INFO: dual serverPid=$srvPidDual edgeExe='$edgeExe'"
         $edgeProc = Start-Process $edgeExe -PassThru -ArgumentList @(
             '--no-first-run', '--disable-extensions',
             "--user-data-dir=$edgeProfileDir",
             '--new-window', ([Uri]$probeHtml).AbsoluteUri)
+        # Accept only a window proven to belong to the real Edge:
+        # title/class match alone could be any Chromium browser, so
+        # the owner pid must be msedge.exe at the launched path.
+        $edgeOwnerPid = [uint32]0
         $deadline = (Get-Date).AddSeconds(20)
         do {
             Start-Sleep -Milliseconds 500
@@ -908,103 +1178,151 @@ try {
                 $parts = $w -split '\|', 3
                 if ($parts.Count -eq 3 -and $parts[1] -eq 'Chrome_WidgetWin_1' -and
                     $parts[2] -like '*qingyan-dual-probe*') {
-                    $edgeHwnd = [IntPtr][int64]$parts[0]
+                    $cand = [IntPtr][int64]$parts[0]
+                    $ownerPid = [DualProbe]::WindowPid($cand)
+                    $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                    $ownerPath = $null
+                    try { if ($null -ne $owner) { $ownerPath = $owner.Path } } catch {}
+                    Write-Host "SMOKE INFO: dual candidate window hwnd=$cand ownerPid=$ownerPid ownerName=$(if ($owner) { $owner.ProcessName } else { '<gone>' }) ownerPath='$ownerPath' startedPid=$($edgeProc.Id)"
+                    if ($null -ne $owner -and $owner.ProcessName -eq 'msedge' -and $ownerPath -eq $edgeExe) {
+                        $edgeHwnd = $cand
+                        $edgeOwnerPid = [uint32]$ownerPid
+                    }
                 }
             }
         } while ($edgeHwnd -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline)
         if ($edgeHwnd -eq [IntPtr]::Zero) {
-            Write-Host 'SMOKE UNVERIFIED: Edge probe window not observed; dual-trigger NOT verified'
+            Write-Host 'SMOKE UNVERIFIED: verified real Edge probe window (msedge.exe owner) not observed; dual-trigger NOT verified'
         } else {
+            Write-Host "SMOKE INFO: dual verified Edge window hwnd=$edgeHwnd ownerPid=$edgeOwnerPid startedPid=$($edgeProc.Id)"
             [void][HostProbe]::SetForegroundWindow($edgeHwnd)
             Start-Sleep -Seconds 1
+            $fgOk = ([HostProbe]::GetForegroundWindow() -eq $edgeHwnd)
             $activateHr = 0
             $dualProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
-            if ($null -eq $dualProfile) {
+            if (-not $fgOk) {
+                Write-Host 'SMOKE UNVERIFIED: Edge probe window did not take foreground; dual-trigger NOT verified'
+            } elseif ($null -eq $dualProfile) {
                 Write-Host ("SMOKE UNVERIFIED: profile activation for dual-trigger probe failed hr=0x{0:X8}" -f $activateHr)
             } elseif (-not (Wait-PromptState $srvPidDual $false 5000)) {
-                Write-Host 'SMOKE UNVERIFIED: candidate window already visible before dual-trigger probe; baseline not clean'
+                Write-Host "SMOKE UNVERIFIED: candidate window already visible before dual-trigger probe (prompt='$([DualProbe]::PromptInfo($srvPidDual))'); baseline not clean"
             } else {
                 $textEdit = Get-EditByName $edgeHwnd 'qingyan-text'
                 $passEdit = Get-EditByName $edgeHwnd 'qingyan-pass'
+                Write-Host "SMOKE INFO: dual textEdit=$(Format-ElementInfo $textEdit)"
+                Write-Host "SMOKE INFO: dual passEdit=$(Format-ElementInfo $passEdit)"
                 if ($null -eq $textEdit -or $null -eq $passEdit) {
                     Write-Host 'SMOKE UNVERIFIED: Edge text/password edits not found via UIA; dual-trigger NOT verified'
+                } elseif (-not $passEdit.Current.IsPassword) {
+                    Write-Host 'SMOKE UNVERIFIED: Edge password edit does not report IsPassword=true via UIA; private-field grading NOT verified'
                 } else {
-                    # Keyboard positive: ordinary field.
+                    # Keyboard positive: ordinary field, proven focused.
+                    $kbPositive = $false
                     $textEdit.SetFocus()
                     Start-Sleep -Seconds 1
-                    [DualProbe]::HotkeyDown()
-                    $kbPositive = Wait-PromptState $srvPidDual $true 2500
-                    [DualProbe]::HotkeyUp()
-                    if ($kbPositive) {
-                        Write-Host 'SMOKE OK: Edge ordinary field + Ctrl+Shift+Space showed voice notice prompt (DLL graded Ordinary, hotkey reached Server; no model so no recording)'
+                    $focused = Get-FocusedElementSafe
+                    $textFocused = ($null -ne $focused -and $focused.Current.Name -eq 'qingyan-text' -and
+                        -not $focused.Current.IsPassword -and $textEdit.Current.HasKeyboardFocus)
+                    $preOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'keyboard-ordinary-before'
+                    $baselineVal = Get-ElementValue $textEdit
+                    if (-not $textFocused -or -not $preOk) {
+                        Write-Host "SMOKE UNVERIFIED: Edge ordinary field focus/preconditions not proven (textFocused=$textFocused); keyboard-positive NOT verified"
+                    } elseif ($null -eq $baselineVal -or $baselineVal.Length -ne 0) {
+                        Write-Host "SMOKE UNVERIFIED: Edge ordinary field baseline not empty/readable (value='$baselineVal'); keyboard-positive NOT verified"
                     } else {
-                        Write-Host 'SMOKE UNVERIFIED: Edge ordinary field + Ctrl+Shift+Space showed no voice prompt; keyboard-positive NOT verified'
+                        [DualProbe]::HotkeyDown()
+                        $promptSeen = Wait-PromptState $srvPidDual $true 2500
+                        $promptInfo = [DualProbe]::PromptInfo($srvPidDual)
+                        [DualProbe]::HotkeyUp()
+                        $afterVal = Get-ElementValue $textEdit
+                        $postOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'keyboard-ordinary-after'
+                        Write-Host "SMOKE INFO: dual ordinary synthetic hotkey promptSeen=$promptSeen prompt='$promptInfo' fieldValueAfter='$afterVal'"
+                        if ($promptSeen -and $postOk -and $null -ne $afterVal -and $afterVal.Length -eq 0) {
+                            $kbPositive = $true
+                            Write-Host 'SMOKE OK: Edge ordinary field + synthetic (injected) Ctrl+Shift+Space showed voice notice prompt from same Server pid (DLL graded Ordinary, hotkey eaten and reached Server; no model so no recording; not physical-key evidence)'
+                        } else {
+                            Write-Host 'SMOKE UNVERIFIED: Edge ordinary field synthetic hotkey did not prove voice prompt under verified focus/profile/Server pid; keyboard-positive NOT verified'
+                        }
                     }
                     [void](Wait-PromptState $srvPidDual $false 6000)
                     # Mouse on ordinary field: no model => gate closed
-                    # by design, native menu, no prompt. Not positive
-                    # evidence; logged so a prompt here (gate taken
-                    # over without a transcriber) is visible.
-                    $pt = $textEdit.GetClickablePoint()
-                    [DualProbe]::RightDownAt([int]$pt.X, [int]$pt.Y)
-                    Start-Sleep -Milliseconds 800
-                    $mousePrompt = [DualProbe]::PromptVisible($srvPidDual)
-                    [DualProbe]::RightUp()
-                    Start-Sleep -Milliseconds 800
-                    $mouseMenu = [DualProbe]::MenuVisible()
-                    Write-Host "SMOKE INFO: Edge ordinary field right long-press (no model): prompt=$mousePrompt nativeMenu=$mouseMenu"
-                    if ($mousePrompt) {
-                        Write-Host 'SMOKE UNVERIFIED: voice prompt appeared on right long-press without a model; mouse gate state unexpected'
-                    }
-                    [HostProbe]::Tap([byte]0x1B) # Esc dismisses context menu
+                    # by design, native menu, no prompt. INFO only,
+                    # never an OK line (see header).
+                    $textEdit.SetFocus()
                     Start-Sleep -Milliseconds 500
+                    if (Test-DualPreconditions $edgeHwnd $srvPidDual 'mouse-ordinary-before') {
+                        $pt = $textEdit.GetClickablePoint()
+                        [DualProbe]::RightDownAt([int]$pt.X, [int]$pt.Y)
+                        Start-Sleep -Milliseconds 800
+                        $mousePrompt = [DualProbe]::PromptVisible($srvPidDual)
+                        [DualProbe]::RightUp()
+                        Start-Sleep -Milliseconds 800
+                        $mouseMenu = [DualProbe]::MenuVisible()
+                        Write-Host "SMOKE INFO: Edge ordinary field synthetic right-button hold (no model): prompt=$mousePrompt nativeMenu=$mouseMenu"
+                        if ($mousePrompt) {
+                            Write-Host 'SMOKE UNVERIFIED: voice prompt appeared on synthetic right-button hold without a model; mouse gate state unexpected'
+                        }
+                        [HostProbe]::Tap([byte]0x1B) # Esc dismisses context menu
+                        Start-Sleep -Milliseconds 500
+                    }
                     [void](Wait-PromptState $srvPidDual $false 6000)
-                    # Keyboard negative: password field.
+                    # Keyboard negative: password field, proven focused.
                     $passEdit.SetFocus()
                     Start-Sleep -Seconds 1
-                    $focusedName = $null
-                    try { $focusedName = [System.Windows.Automation.AutomationElement]::FocusedElement.Current.Name } catch {}
-                    if ($focusedName -ne 'qingyan-pass') {
-                        Write-Host "SMOKE UNVERIFIED: password field focus not confirmed via UIA (focused='$focusedName'); keyboard-negative NOT verified"
+                    $focused = Get-FocusedElementSafe
+                    $passFocused = ($null -ne $focused -and $focused.Current.Name -eq 'qingyan-pass' -and
+                        $focused.Current.IsPassword -and $passEdit.Current.HasKeyboardFocus)
+                    $preOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'keyboard-password-before'
+                    $baselineClean = Wait-PromptState $srvPidDual $false 3000
+                    if (-not $passFocused -or -not $preOk -or -not $baselineClean) {
+                        Write-Host "SMOKE UNVERIFIED: Edge password field focus/preconditions/baseline not proven (passFocused=$passFocused baselineClean=$baselineClean focused=$(Format-ElementInfo $focused)); keyboard-negative NOT verified"
                     } else {
                         [DualProbe]::HotkeyDown()
                         $passPrompt = Wait-PromptState $srvPidDual $true 2000
+                        $passPromptInfo = [DualProbe]::PromptInfo($srvPidDual)
                         [DualProbe]::HotkeyUp()
+                        $postOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'keyboard-password-after'
+                        Write-Host "SMOKE INFO: dual password synthetic hotkey promptSeen=$passPrompt prompt='$passPromptInfo'"
                         if ($passPrompt) {
-                            Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on Ctrl+Shift+Space; investigate before trusting B01'
-                        } elseif ($kbPositive) {
-                            Write-Host 'SMOKE OK: Edge password field + Ctrl+Shift+Space showed no voice prompt (same run where ordinary field did)'
+                            Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on synthetic Ctrl+Shift+Space; investigate before trusting B01'
+                        } elseif ($kbPositive -and $postOk) {
+                            Write-Host 'SMOKE OK: Edge password field (IsPassword) + synthetic (injected) Ctrl+Shift+Space showed no voice prompt, same run/Server pid where ordinary field did (not physical-key evidence)'
                         } else {
-                            Write-Host 'SMOKE UNVERIFIED: password field showed no prompt but ordinary positive also failed; absence proves nothing'
+                            Write-Host 'SMOKE UNVERIFIED: password field showed no prompt but ordinary positive/preconditions did not hold; absence proves nothing'
                         }
                         [void](Wait-PromptState $srvPidDual $false 6000)
-                        # Mouse negative: password field, native menu only.
-                        $pt2 = $passEdit.GetClickablePoint()
-                        [DualProbe]::RightDownAt([int]$pt2.X, [int]$pt2.Y)
-                        Start-Sleep -Milliseconds 800
-                        $passMousePrompt = [DualProbe]::PromptVisible($srvPidDual)
-                        [DualProbe]::RightUp()
-                        Start-Sleep -Milliseconds 800
-                        $passMouseMenu = [DualProbe]::MenuVisible()
-                        Write-Host "SMOKE INFO: Edge password field right long-press (no model): prompt=$passMousePrompt nativeMenu=$passMouseMenu"
-                        if ($passMousePrompt) {
-                            Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on right long-press; investigate before trusting B01'
-                        } elseif ($passMouseMenu) {
-                            Write-Host 'SMOKE OK: Edge password field right long-press gave native context menu and no voice prompt (weak: mouse gate closed without model)'
-                        } else {
-                            Write-Host 'SMOKE UNVERIFIED: password field right long-press gave neither menu nor prompt; mouse-negative NOT verified'
-                        }
-                        [HostProbe]::Tap([byte]0x1B)
+                        # Mouse negative: password field, native menu
+                        # only. INFO/UNVERIFIED only, no OK line:
+                        # with the mouse gate closed for lack of a
+                        # model this cannot prove password grading.
+                        $passEdit.SetFocus()
                         Start-Sleep -Milliseconds 500
+                        if (Test-DualPreconditions $edgeHwnd $srvPidDual 'mouse-password-before') {
+                            $pt2 = $passEdit.GetClickablePoint()
+                            [DualProbe]::RightDownAt([int]$pt2.X, [int]$pt2.Y)
+                            Start-Sleep -Milliseconds 800
+                            $passMousePrompt = [DualProbe]::PromptVisible($srvPidDual)
+                            [DualProbe]::RightUp()
+                            Start-Sleep -Milliseconds 800
+                            $passMouseMenu = [DualProbe]::MenuVisible()
+                            Write-Host "SMOKE INFO: Edge password field synthetic right-button hold (no model): prompt=$passMousePrompt nativeMenu=$passMouseMenu"
+                            if ($passMousePrompt) {
+                                Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on synthetic right-button hold; investigate before trusting B01'
+                            } else {
+                                Write-Host 'SMOKE UNVERIFIED: mouse trigger on password field not proven either way without a model (native menu only); mouse-positive/grading NOT verified'
+                            }
+                            [HostProbe]::Tap([byte]0x1B)
+                            Start-Sleep -Milliseconds 500
+                        }
                     }
                 }
             }
         }
     }
 } catch {
-    Write-Host "SMOKE UNVERIFIED: dual-trigger real-host probe failed: $($_.Exception.Message)"
-    try { [DualProbe]::HotkeyUp(); [DualProbe]::RightUp() } catch {}
+    Write-Host "SMOKE UNVERIFIED: dual-trigger real-host probe failed: $(Format-ProbeError $_)"
 } finally {
+    try { [DualProbe]::HotkeyUp(); [DualProbe]::RightUp() } catch {}
     if ($null -ne $dualProfile) { [HostProbe]::RestoreProfile($dualProfile) }
     if ($edgeHwnd -ne [IntPtr]::Zero) {
         [void][WinProbe]::PostMessageW($edgeHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
@@ -1040,6 +1358,7 @@ Write-Host 'SMOKE INFO: Explorer F2/Win+R/Notepad-recovery/dual-trigger probes a
 Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (menu dispatch/reopen/Esc checked; icon click not)'
 Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
 Write-Host 'SMOKE UNVERIFIED: Electron ordinary-vs-password grading + mouse-positive voice trigger (needs model; Edge keyboard dual-trigger probe is evidence-only above, pipe grade gate checked)'
+Write-Host 'SMOKE UNVERIFIED: physical Ctrl+Shift+Space hotkey + physical right-button long-press (all probe input above is synthetic/injected, which is not physical-input evidence)'
 Write-Host 'SMOKE INFO: missing-model voice notice prompt is checked only by the 5f Edge ordinary-field evidence line above'
 Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic + model, real machine)'
 Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/menu-reopen-esc/voice-grade-gate/settings-process/uninstall'
