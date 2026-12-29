@@ -133,20 +133,34 @@ impl FieldTracker {
     }
 }
 
-/// 探针查不到作用域的原因：只进日志帮真机定位是哪一步断的，
-/// 定级一律 `Unknown`，原因不同不改变放行结论。
+/// 探针查不到作用域的原因：只进日志帮真机定位是哪一步断的。
+/// 缺失（宿主没给这个范围声明作用域）与执行异常（查的时候
+/// 出错）必须分开：聚合时缺失可被另一范围的普通证据补上，
+/// 执行异常不行——出错的那个范围可能正是私密声明所在，
+/// 拿普通证据盖掉它就是 fail-open（见
+/// [`aggregate_range_evidence`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeUnknown {
     /// 选区拿不到（顶层上下文选区在子上下文、空上下文等）。
     NoSelection,
-    /// `GUID_PROP_INPUTSCOPE` 属性本身拿不到 / 读值失败。
+    /// `GUID_PROP_INPUTSCOPE` 属性本身拿不到：宿主不支持
+    /// 这个属性，属缺失。
     PropertyUnavailable,
-    /// 属性值不是 `ITfInputScope`（含 `VT_EMPTY`：该范围没设作用域）。
-    ValueNotInputScope,
-    /// `GetInputScopes` 失败或返回空数组。
-    ScopeListUnavailable,
-    /// 作用域列表为空：宿主没声明任何作用域，不是普通证据。
+    /// 属性值是 `VT_EMPTY`：该范围没设作用域，属缺失。
+    NoScopeDeclared,
+    /// 作用域列表为空：宿主没声明任何作用域，属缺失。
     EmptyScopeList,
+    /// 属性读值执行失败（`GetValue` 报错）：执行异常，
+    /// 不是「没声明」。
+    PropertyReadFailed,
+    /// 属性值不是 `ITfInputScope`（非空的错类型 / 空指针 /
+    /// 转接口失败）：执行异常，不是 `VT_EMPTY` 缺失。
+    ValueNotInputScope,
+    /// `GetInputScopes` 失败或返回空数组：执行异常。
+    ScopeListUnavailable,
+    /// 选区范围克隆 / 折叠失败：这个范围根本没查成，
+    /// 执行异常，不能静默省略当它没声明。
+    RangeUnavailable,
     /// 作用域含未知 / 未来值：无法确知非私密，不放行。
     UnknownScopeValue,
 }
@@ -156,11 +170,98 @@ impl ProbeUnknown {
         match self {
             Self::NoSelection => "no-selection",
             Self::PropertyUnavailable => "property-unavailable",
+            Self::NoScopeDeclared => "no-scope-declared",
+            Self::EmptyScopeList => "empty-scope-list",
+            Self::PropertyReadFailed => "property-read-failed",
             Self::ValueNotInputScope => "value-not-input-scope",
             Self::ScopeListUnavailable => "scope-list-unavailable",
-            Self::EmptyScopeList => "empty-scope-list",
+            Self::RangeUnavailable => "range-unavailable",
             Self::UnknownScopeValue => "unknown-scope-value",
         }
+    }
+
+    /// 宿主没给这个范围声明作用域（缺失），不是查询出错。
+    pub(crate) fn is_missing(self) -> bool {
+        matches!(
+            self,
+            Self::PropertyUnavailable | Self::NoScopeDeclared | Self::EmptyScopeList
+        )
+    }
+}
+
+/// 一个范围的作用域证据（选区 / 起点 / 终点各一份）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RangeEvidence {
+    /// 含私密作用域。
+    Secret,
+    /// 已知非私密作用域。
+    Ordinary,
+    /// 该范围没声明作用域（缺失）。
+    Missing(ProbeUnknown),
+    /// 作用域含未知 / 未来值。
+    UnknownValue,
+    /// 查询执行异常（读值 / 取列表失败、值形状不对）。
+    Failed(ProbeUnknown),
+}
+
+/// 三个范围的证据聚合（纯函数，任意顺序结果一致）：
+/// 任一私密即私密（私密优先于未知与异常）；否则含未知值
+/// 或执行异常一律未知——前一范围的缺失 / 空列表不许遮蔽
+/// 后一范围的未知值，普通证据也不许盖掉执行异常；只有
+/// 「至少一处普通、其余全是缺失」才确知普通。返回的
+/// 原因按未知值 > 执行异常 > 缺失取，供日志定位。
+pub(crate) fn aggregate_range_evidence(
+    ranges: &[RangeEvidence],
+) -> (Option<bool>, Option<ProbeUnknown>) {
+    let mut saw_secret = false;
+    let mut saw_ordinary = false;
+    let mut saw_unknown_value = false;
+    let mut first_failed: Option<ProbeUnknown> = None;
+    let mut first_missing: Option<ProbeUnknown> = None;
+    for range in ranges {
+        match range {
+            RangeEvidence::Secret => saw_secret = true,
+            RangeEvidence::Ordinary => saw_ordinary = true,
+            RangeEvidence::UnknownValue => saw_unknown_value = true,
+            RangeEvidence::Failed(reason) => {
+                if first_failed.is_none() {
+                    first_failed = Some(*reason);
+                }
+            }
+            RangeEvidence::Missing(reason) => {
+                if first_missing.is_none() {
+                    first_missing = Some(*reason);
+                }
+            }
+        }
+    }
+    if saw_secret {
+        return (Some(true), None);
+    }
+    if saw_unknown_value {
+        return (None, Some(ProbeUnknown::UnknownScopeValue));
+    }
+    if let Some(reason) = first_failed {
+        return (None, Some(reason));
+    }
+    if saw_ordinary {
+        return (Some(false), None);
+    }
+    (None, first_missing)
+}
+
+/// 禁键盘两个 compartment flag 的三态聚合：任一确知为真
+/// 即禁用（另一项读不到不许把已知禁用丢掉，按键透传与
+/// 语音定级都认这个真）；两者确知为假才确知没禁；其余
+/// （一项假一项读不到 / 都读不到）为未知。
+pub(crate) fn aggregate_keyboard_flags(
+    disabled: Option<bool>,
+    empty_context: Option<bool>,
+) -> Option<bool> {
+    match (disabled, empty_context) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     }
 }
 
@@ -473,5 +574,116 @@ mod tests {
         gate.invalidate();
         assert!(!gate.accept(third, epoch));
         assert!(gate.request(300, 2_080).is_some());
+    }
+    fn permutations3(items: [RangeEvidence; 3]) -> [[RangeEvidence; 3]; 6] {
+        let [a, b, c] = items;
+        [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ]
+    }
+
+    #[test]
+    fn range_evidence_aggregation_is_order_independent() {
+        use ProbeUnknown as U;
+        use RangeEvidence as R;
+        // 缺失 / 空列表在前不许遮蔽后面的未知值：有普通证据
+        // 也一律未知（旧 first_unknown 只记第一个原因，前一
+        // 范围缺失会把后一范围 UnknownScopeValue 盖掉误放行）。
+        for missing in [
+            R::Missing(U::PropertyUnavailable),
+            R::Missing(U::NoScopeDeclared),
+            R::Missing(U::EmptyScopeList),
+        ] {
+            for ranges in permutations3([missing, R::UnknownValue, R::Ordinary]) {
+                assert_eq!(
+                    aggregate_range_evidence(&ranges),
+                    (None, Some(U::UnknownScopeValue)),
+                    "{ranges:?}"
+                );
+            }
+        }
+        // 私密优先：与普通 / 未知值 / 执行异常冲突时都判私密。
+        for ranges in permutations3([R::Secret, R::Ordinary, R::UnknownValue]) {
+            assert_eq!(aggregate_range_evidence(&ranges), (Some(true), None));
+        }
+        for ranges in permutations3([
+            R::Secret,
+            R::Failed(U::PropertyReadFailed),
+            R::Missing(U::EmptyScopeList),
+        ]) {
+            assert_eq!(aggregate_range_evidence(&ranges), (Some(true), None));
+        }
+        // 普通 + 缺失 = 普通（同一字段只在一处范围声明作用域）。
+        for ranges in permutations3([
+            R::Ordinary,
+            R::Missing(U::NoScopeDeclared),
+            R::Missing(U::EmptyScopeList),
+        ]) {
+            assert_eq!(aggregate_range_evidence(&ranges), (Some(false), None));
+        }
+        // 普通 + 执行异常 = 未知：异常与缺失分开，出错的范围
+        // 可能正是私密声明所在，普通证据不许盖掉它。
+        for failed in [
+            R::Failed(U::PropertyReadFailed),
+            R::Failed(U::ValueNotInputScope),
+            R::Failed(U::ScopeListUnavailable),
+        ] {
+            for ranges in permutations3([R::Ordinary, failed, R::Missing(U::EmptyScopeList)]) {
+                let (result, reason) = aggregate_range_evidence(&ranges);
+                assert_eq!(result, None, "{ranges:?}");
+                assert!(reason.is_some_and(|r| !r.is_missing()), "{ranges:?}");
+            }
+        }
+        // 全缺失 / 全未知值 / 空输入：未知，不是普通。
+        assert_eq!(
+            aggregate_range_evidence(&[
+                R::Missing(U::NoScopeDeclared),
+                R::Missing(U::EmptyScopeList),
+                R::Missing(U::PropertyUnavailable),
+            ])
+            .0,
+            None
+        );
+        assert_eq!(
+            aggregate_range_evidence(&[R::UnknownValue, R::UnknownValue, R::UnknownValue]),
+            (None, Some(U::UnknownScopeValue))
+        );
+        assert_eq!(aggregate_range_evidence(&[]), (None, None));
+        // 单范围与两范围同样成立。
+        assert_eq!(
+            aggregate_range_evidence(&[R::Ordinary]),
+            (Some(false), None)
+        );
+        assert_eq!(
+            aggregate_range_evidence(&[R::Ordinary, R::UnknownValue]).0,
+            None
+        );
+    }
+
+    #[test]
+    fn keyboard_flags_known_true_wins_over_read_failure() {
+        // 任一确知禁用即禁用：另一项读不到不许把已知禁用
+        // 丢成未知 / 没禁（旧两个 `?` 会整份变 None，再被
+        // unwrap_or(false) 变成不透传，密码框里组句）。
+        assert_eq!(aggregate_keyboard_flags(Some(true), None), Some(true));
+        assert_eq!(aggregate_keyboard_flags(None, Some(true)), Some(true));
+        assert_eq!(
+            aggregate_keyboard_flags(Some(true), Some(false)),
+            Some(true)
+        );
+        // 两者确知没禁才确知没禁。
+        assert_eq!(
+            aggregate_keyboard_flags(Some(false), Some(false)),
+            Some(false)
+        );
+        // 一假一读不到 / 都读不到：未知，不当没禁。
+        assert_eq!(aggregate_keyboard_flags(Some(false), None), None);
+        assert_eq!(aggregate_keyboard_flags(None, Some(false)), None);
+        assert_eq!(aggregate_keyboard_flags(None, None), None);
     }
 }

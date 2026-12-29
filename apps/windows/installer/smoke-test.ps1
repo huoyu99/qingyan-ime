@@ -333,6 +333,15 @@ public static class HostProbe {
         if ([HostProbe]::GetForegroundWindow() -ne $notepad.MainWindowHandle) {
             Write-Host 'SMOKE UNVERIFIED: Notepad did not take foreground; real TSF host typing NOT verified'
         } else {
+            # Baseline must be empty: Win11 Notepad restores the
+            # previous session, so pre-existing non-ASCII text is
+            # NOT evidence this IME committed anything.
+            $baseline = [HostProbe]::EditText($notepad.MainWindowHandle)
+            $baselineEmpty = ($baseline.Trim().Length -eq 0)
+            if (-not $baselineEmpty) {
+                Write-Host "SMOKE UNVERIFIED: Notepad baseline not empty (session restore?); real TSF host typing NOT verified"
+            }
+            if ($baselineEmpty) {
             foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
                 [HostProbe]::Tap([byte]$vk)
                 Start-Sleep -Milliseconds 350
@@ -340,14 +349,14 @@ public static class HostProbe {
             [HostProbe]::Tap([byte]0x20)
             Start-Sleep -Seconds 1
             $hostText = [HostProbe]::EditText($notepad.MainWindowHandle)
-            $hasNonAscii = $false
-            foreach ($ch in $hostText.ToCharArray()) {
-                if ([int]$ch -gt 127) { $hasNonAscii = $true }
-            }
-            if ($hasNonAscii) {
-                Write-Host "SMOKE OK: real Notepad host committed non-ASCII candidate text (len=$($hostText.Length))"
+            # Exact expected first candidate for nihao+space only:
+            # any non-ASCII could come from another IME or restored
+            # text and must not be reported as this IME's commit.
+            if ($hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
+                Write-Host "SMOKE OK: real Notepad host committed expected candidate text"
             } else {
-                Write-Host "SMOKE UNVERIFIED: Notepad readback has no committed candidate (text='$hostText'); IME profile may not be active on runner, real TSF host typing NOT verified"
+                Write-Host "SMOKE UNVERIFIED: Notepad readback is not the expected candidate (len=$($hostText.Length)); IME profile may not be active on runner, real TSF host typing NOT verified"
+            }
             }
         }
     }

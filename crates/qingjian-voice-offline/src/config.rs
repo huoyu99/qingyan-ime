@@ -64,7 +64,10 @@ impl OfflineVoiceConfig {
     /// 本函数只是快照，真正加载时 worker 另持共享锁跨过
     /// 查文件 + 建识别器，关掉查与用之间的 TOCTOU 窗口。
     pub fn model_ready(&self) -> bool {
-        use qingjian_platform::voice_model_install::{model_set_consistent, try_read_guard};
+        use qingjian_platform::voice_model_install::try_read_guard;
+        // 缺目录 / 安装方持独占锁都拿不到守卫：直接未装好，
+        // 不通过空守卫查文件（安装方随后建目录整组安装时
+        // 空守卫挡不住它）。
         let guard = match try_read_guard(&self.model_dir) {
             Ok(Some(guard)) => guard,
             Ok(None) => return false,
@@ -73,6 +76,20 @@ impl OfflineVoiceConfig {
                 return false;
             }
         };
+        let ready = self.model_ready_locked();
+        // guard 在函数返回时释放：查完整性全程在共享锁内。
+        drop(guard);
+        ready
+    }
+
+    /// 已持读取共享锁时查整组完整性（事务状态 + 两文件
+    /// 非空），不再自己拿锁。`ensure_recognizer` 外层守卫
+    /// 跨过查文件 + 建识别器全程，内层若再拿一遍锁、查完
+    /// 释放，表面上外层还在，实际两把锁的语义靠平台细节
+    /// （同进程二次共享锁、缺目录空守卫时外层根本无句柄）
+    /// ——统一成一把外层守卫，查与加载同一快照。
+    pub(crate) fn model_ready_locked(&self) -> bool {
+        use qingjian_platform::voice_model_install::model_set_consistent;
         let consistent = match model_set_consistent(&self.model_dir) {
             Ok(consistent) => consistent,
             Err(error) => {
@@ -80,17 +97,14 @@ impl OfflineVoiceConfig {
                 false
             }
         };
-        let ready = consistent
+        consistent
             && [&self.model_path(), &self.tokens_path()]
                 .into_iter()
                 .all(|path| {
                     std::fs::metadata(path)
                         .map(|meta| meta.is_file() && meta.len() > 0)
                         .unwrap_or(false)
-                });
-        // guard 在函数返回时释放：查完整性全程在共享锁内。
-        drop(guard);
-        ready
+                })
     }
 }
 
@@ -145,6 +159,33 @@ mod tests {
         let guard = write_guard(&config.model_dir, Duration::ZERO).expect("write guard");
         assert!(!config.model_ready());
         drop(guard);
+        assert!(config.model_ready());
+        let _ = std::fs::remove_dir_all(&config.model_dir);
+    }
+    #[test]
+    fn missing_model_dir_is_not_ready() {
+        // 缺目录直接未装好，不通过空守卫查文件加载。
+        let config = scratch_config("missing");
+        let missing = config.model_dir.join("no-such-dir");
+        let config = OfflineVoiceConfig::new(missing);
+        assert!(!config.model_ready());
+        let _ = std::fs::remove_dir_all(config.model_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn readonly_manual_model_files_are_ready() {
+        // 只读合法手动模型（文件只读、无 journal）照常可用，
+        // 不因锁文件机制被误判未装好。
+        let config = scratch_config("readonly-manual");
+        for name in [
+            OfflineVoiceConfig::MODEL_FILE,
+            OfflineVoiceConfig::TOKENS_FILE,
+        ] {
+            let path = config.model_dir.join(name);
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
         assert!(config.model_ready());
         let _ = std::fs::remove_dir_all(&config.model_dir);
     }

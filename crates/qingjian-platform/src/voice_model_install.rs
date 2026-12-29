@@ -89,23 +89,61 @@ pub fn model_set_consistent(dir: &Path) -> io::Result<bool> {
     Ok(transaction_state(dir)? != ModelTransactionState::Uncommitted)
 }
 
-fn open_lock_file(dir: &Path) -> io::Result<Option<File>> {
+/// 打开锁文件。目录不存在返回 `Ok(None)`（没有模型可读，
+/// 调用方当未装好，绝不给空守卫：空守卫在手时安装方随后
+/// 建目录、拿独占锁整组安装，读取方却以为自己持着共享锁
+/// 继续加载，混搭窗口就这么开的）。
+///
+/// 只读合法手动模型兼容：模型目录只读（手动拷入后设只读、
+/// 只读共享等）时锁文件建不了 / 写打开不了。先退到只读
+/// 打开已有锁文件拿共享锁（与安装方独占锁仍互斥）；锁
+/// 文件也不存在且目录确实写不进时，本用户下的安装方同样
+/// 建不了 journal / 锁文件、进不了事务，才允许无锁读取
+/// （`Ok(Some(None))`，与缺目录的空守卫严格区分：这里
+/// 目录存在且已证写不进，安装方无法在读取期间新建事务）。
+fn open_lock_file(dir: &Path) -> io::Result<Option<Option<File>>> {
+    let lock_path = dir.join(INSTALL_LOCK_FILE);
     match std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(dir.join(INSTALL_LOCK_FILE))
+        .open(&lock_path)
     {
-        Ok(file) => Ok(Some(file)),
-        // 目录还不存在：没有模型可读、也没有事务在跑，
-        // 给空守卫，调用方按文件缺失处理。
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(file) => Ok(Some(Some(file))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // 锁文件建不了且报 NotFound：多半目录不存在。
+            // 目录真不存在当未装好；目录在却建不了锁文件是
+            // IO 错误向上报，不当不存在、更不给空守卫。
+            match dir.metadata() {
+                Err(meta) if meta.kind() == io::ErrorKind::NotFound => Ok(None),
+                Ok(_) => Err(error),
+                Err(meta) => Err(meta),
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            match std::fs::File::open(&lock_path) {
+                // 锁文件在但写打开不了（文件只读等）：只读
+                // 句柄照样能拿共享锁，与独占锁互斥不变。
+                // 锁路径不是普通文件（被目录占位等）是错误
+                // 状态，向上报，不走只读兼容。
+                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
+                    Ok(Some(Some(file)))
+                }
+                Ok(_) => Err(error),
+                // 锁文件不存在、目录写不进：只读手动模型，
+                // 本用户安装方进不了事务，允许无锁读取。
+                Err(open) if open.kind() == io::ErrorKind::NotFound => Ok(Some(None)),
+                Err(open) => Err(open),
+            }
+        }
         Err(error) => Err(error),
     }
 }
 
 /// 读取方守卫：持共享锁期间安装方进不了整组事务。
 /// 查完整性与加载识别器必须在同一守卫内做完。
+/// `_file` 为 `None` 只出现在已证目录写不进的只读手动
+/// 模型（见 `open_lock_file`）；缺目录永远拿不到守卫。
 #[derive(Debug)]
 pub struct ModelInstallReadGuard {
     _file: Option<File>,
@@ -117,10 +155,15 @@ impl Drop for ModelInstallReadGuard {
     }
 }
 
-/// 试拿读取共享锁。安装方正持独占锁时返回 `Ok(None)`
-/// （当未装好，不等、不读混搭）；IO 错误向上报。
+/// 试拿读取共享锁。目录不存在、或安装方正持独占锁时
+/// 返回 `Ok(None)`（当未装好，不等、不读混搭，更不通过
+/// 空守卫加载）；IO 错误向上报。
 pub fn try_read_guard(dir: &Path) -> io::Result<Option<ModelInstallReadGuard>> {
     let Some(file) = open_lock_file(dir)? else {
+        return Ok(None);
+    };
+    let Some(file) = file else {
+        // 只读目录、无锁文件：已证本用户安装方进不了事务。
         return Ok(Some(ModelInstallReadGuard { _file: None }));
     };
     match file.try_lock_shared() {
@@ -320,6 +363,67 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn read_guard_missing_dir_is_none_not_empty_guard() {
+        let dir = scratch_dir("missing-guard");
+        let missing = dir.join("no-such-dir");
+        // 缺目录直接当未装好：绝不给空守卫（旧逻辑空守卫
+        // 在手，安装方随后建目录整组安装，读取方还以为
+        // 持着共享锁继续加载，混搭窗口就这么开的）。
+        assert!(try_read_guard(&missing).unwrap().is_none());
+        // 安装方随后建目录并持独占锁：读取方仍拿不到，
+        // 不存在「先拿到空守卫、后被安装绕过」的路径。
+        std::fs::create_dir_all(&missing).unwrap();
+        let write = write_guard(&missing, Duration::ZERO).expect("write guard");
+        assert!(try_read_guard(&missing).unwrap().is_none());
+        drop(write);
+        assert!(try_read_guard(&missing).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_guard_readonly_manual_model_stays_readable() {
+        // 只读合法手动模型：模型文件只读、目录可写时锁
+        // 文件照常建，守卫与互斥不变。
+        let dir = scratch_dir("readonly-files");
+        std::fs::write(dir.join("model.int8.onnx"), b"model").unwrap();
+        std::fs::write(dir.join("tokens.txt"), b"tokens").unwrap();
+        for name in ["model.int8.onnx", "tokens.txt"] {
+            let mut perms = std::fs::metadata(dir.join(name)).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(dir.join(name), perms).unwrap();
+        }
+        let read = try_read_guard(&dir).unwrap().expect("read guard");
+        assert_eq!(
+            write_guard(&dir, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(read);
+        // 锁文件本身只读：退到只读句柄拿共享锁，仍互斥。
+        let lock = dir.join(INSTALL_LOCK_FILE);
+        let mut perms = std::fs::metadata(&lock).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&lock, perms).unwrap();
+        assert!(try_read_guard(&dir).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_guard_readonly_dir_without_lock_file_is_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        // 目录只读、锁文件不存在的手动模型：本用户安装方
+        // 同样建不了 journal / 锁文件、进不了事务，读取
+        // 守卫放行（与缺目录空守卫严格区分）。
+        let dir = scratch_dir("readonly-dir");
+        std::fs::write(dir.join("model.int8.onnx"), b"model").unwrap();
+        std::fs::write(dir.join("tokens.txt"), b"tokens").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let guard = try_read_guard(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(guard.unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

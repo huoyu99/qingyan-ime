@@ -1,40 +1,50 @@
 //! 组句起始时读应用光标前的文字，给本地整句模型当前文（对应 macOS 壳的 `surrounding_text`），
-//! 顺手按输入范围判这个输入框私密不私密（[`private_input`]）。在起组句的那次读写会话里做（此时选区还是原来的插入点，
+//! 顺手按输入范围判这个输入框私密不私密（[`context_private`] 三范围聚合）。在起组句的那次读写会话里做（此时选区还是原来的插入点，
 //! 拼音还没插进去），不另开会话。
 
 use std::mem::ManuallyDrop;
 
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Variant::VT_UNKNOWN;
+use windows::Win32::System::Variant::{VT_EMPTY, VT_UNKNOWN};
 use windows::Win32::UI::TextServices::{
     GUID_PROP_INPUTSCOPE, ITfContext, ITfInputScope, ITfRange, ITfReadOnlyProperty, InputScope,
     TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION,
 };
 use windows::core::Interface;
 
-use crate::com::field::{ProbeUnknown, ScopeEvidence, classify_scopes};
+use crate::com::field::{
+    ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence, classify_scopes,
+};
 
 /// 往前读多少字（与 macOS 壳的 `RESCORE_LOOKBACK` 一致）。
 const LOOKBACK: i32 = 64;
 
-/// 起组句时对输入框的判断：私密不私密，以及不私密时光标前的文字。
+/// 起组句时对输入框的判断：私密不私密，以及确知普通时光标前的文字。
 pub(crate) struct InputContext {
-    /// 输入范围声明了私密 / 密码 / PIN：不读前文，Server 侧不学不记不发云端。
+    /// 不是确知普通字段（私密，或查不到作用域的未知）：
+    /// 不读前文，Server 侧不学不记不发云端。键盘组句 / 上屏
+    /// 不受影响——未知只限学习、记录与前文（B01/B03/B20
+    /// 私密隔离），普通键盘可用性不降（B12）。旧逻辑只查
+    /// 折叠起点一个范围、查不到按不私密，未知字段仍会学、
+    /// 记、读前文，是 fail-open。
     pub(crate) private: bool,
 
-    /// 当前选区起点之前最多 [`LOOKBACK`] 个 UTF-16 单元的文本。私密、没有选区、读不到时为 `None`。
+    /// 当前选区起点之前最多 [`LOOKBACK`] 个 UTF-16 单元的文本。
+    /// 非确知普通、没有选区、读不到时为 `None`。
     pub(crate) before: Option<String>,
 }
 
-/// 起组句时读一次：先判私密，不私密再读前文。
+/// 起组句时读一次：先按三范围聚合判确知普通与否
+/// （与语音门控同一口径 [`context_private`]），确知普通
+/// 才读前文。
 pub(crate) fn input_context(context: &ITfContext, ec: u32) -> InputContext {
     let Some(range) = selection_start(context, ec) else {
         return InputContext {
-            private: false,
+            private: true,
             before: None,
         };
     };
-    if private_input(context, ec, &range) {
+    if context_private(context, ec).0 != Some(false) {
         return InputContext {
             private: true,
             before: None,
@@ -104,69 +114,60 @@ pub(crate) fn context_private(
     // 同一字段在不同宿主的证据形状不同：有的只在选区范围上
     // 声明作用域、折成插入点就 VT_EMPTY，有的反过来；光标
     // 停在字段边界时起点 / 终点还可能分属两边。三个范围都查，
-    // 合并口径 fail-closed：任一私密即私密；普通必须有已知
-    // 非私密作用域且没有任何未知值列表；其余一律未知。
+    // 合并口径 fail-closed（`aggregate_range_evidence`）：
+    // 任一私密即私密；普通必须有已知非私密作用域、且其余
+    // 范围全是缺失（没声明）；未知值与执行异常一律未知，
+    // 不被前一范围的缺失 / 空列表遮蔽。
     // 只查折叠起点一处会把本可确知的普通框误判 Unknown
     // （B18），只查选区又可能漏掉边界另一侧的私密声明。
     let mut ranges = Vec::new();
+    let mut range_failures = 0usize;
     for anchor in [TF_ANCHOR_START, TF_ANCHOR_END] {
-        if let Ok(collapsed) = unsafe { selection.Clone() }
-            && unsafe { collapsed.Collapse(ec, anchor) }.is_ok()
-        {
-            ranges.push(collapsed);
+        match unsafe { selection.Clone() } {
+            Ok(collapsed) if unsafe { collapsed.Collapse(ec, anchor) }.is_ok() => {
+                ranges.push(collapsed);
+            }
+            // 克隆 / 折叠失败的范围没查成：记执行异常参与
+            // 聚合，不静默省略（省略等于当它没声明，可能
+            // 正好漏掉边界另一侧的私密声明）。
+            _ => range_failures += 1,
         }
     }
     ranges.push(selection);
     // 指纹按作用域值并集算：同一字段在几个范围上重复声明
     // 同一作用域，指纹不变，不误触发代次递增作废录音。
+    // 三个范围全查完再聚合（不早退）：私密优先、未知值与
+    // 执行异常不被前一范围的缺失遮蔽，聚合口径见
+    // `aggregate_range_evidence` 纯函数（任意顺序一致）。
     let mut union: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
-    let mut saw_ordinary = false;
-    let mut first_unknown: Option<ProbeUnknown> = None;
+    let mut evidence: Vec<RangeEvidence> = Vec::with_capacity(ranges.len());
     for range in &ranges {
         match input_scopes(context, ec, range) {
             Ok(scopes) => {
                 let values: Vec<i32> = scopes.iter().map(|scope| scope.0).collect();
                 union.extend(values.iter().copied());
-                match classify_scopes(&values) {
-                    ScopeEvidence::Secret => {
-                        return (Some(true), scope_fingerprint(union.iter().copied()), None);
+                evidence.push(match classify_scopes(&values) {
+                    ScopeEvidence::Secret => RangeEvidence::Secret,
+                    ScopeEvidence::Ordinary => RangeEvidence::Ordinary,
+                    ScopeEvidence::Unknown if values.is_empty() => {
+                        RangeEvidence::Missing(ProbeUnknown::EmptyScopeList)
                     }
-                    ScopeEvidence::Ordinary => saw_ordinary = true,
-                    ScopeEvidence::Unknown => {
-                        if first_unknown.is_none() {
-                            first_unknown = Some(if values.is_empty() {
-                                ProbeUnknown::EmptyScopeList
-                            } else {
-                                ProbeUnknown::UnknownScopeValue
-                            });
-                        }
-                    }
-                }
+                    ScopeEvidence::Unknown => RangeEvidence::UnknownValue,
+                });
             }
-            Err(reason) => {
-                if first_unknown.is_none() {
-                    first_unknown = Some(reason);
-                }
+            Err(reason) if reason.is_missing() => {
+                evidence.push(RangeEvidence::Missing(reason));
             }
+            Err(reason) => evidence.push(RangeEvidence::Failed(reason)),
         }
     }
-    // 至少一处范围给出了已知非私密作用域，其余范围只是
-    // 没声明（VT_EMPTY / 空列表）：普通证据成立。
-    // 含未知值的列表不在此列——未知值可能是未来私密类。
-    if saw_ordinary
-        && matches!(
-            first_unknown,
-            None | Some(
-                ProbeUnknown::ValueNotInputScope
-                    | ProbeUnknown::PropertyUnavailable
-                    | ProbeUnknown::ScopeListUnavailable
-                    | ProbeUnknown::EmptyScopeList
-            )
-        )
-    {
-        (Some(false), scope_fingerprint(union.iter().copied()), None)
-    } else {
-        (None, 0, first_unknown)
+    for _ in 0..range_failures {
+        evidence.push(RangeEvidence::Failed(ProbeUnknown::RangeUnavailable));
+    }
+    let (result, reason) = aggregate_range_evidence(&evidence);
+    match result {
+        Some(_) => (result, scope_fingerprint(union.iter().copied()), None),
+        None => (None, 0, reason),
     }
 }
 
@@ -181,21 +182,6 @@ fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
     hash.max(1)
 }
 
-/// 输入框声明了私密类输入范围（密码 / PIN / `IS_PRIVATE`，
-/// 分类口径见 [`classify_scopes`]）。拿不到属性按不私密：
-/// 这条只决定读不读前文给本地模型，语音门控走
-/// [`context_private`] 的 fail-closed 口径，两者不混。
-fn private_input(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
-    match input_scopes(context, ec, range) {
-        Ok(scopes) => {
-            let values: Vec<i32> = scopes.iter().map(|scope| scope.0).collect();
-            classify_scopes(&values) == ScopeEvidence::Secret
-        }
-        // 不支持输入范围属性的应用（如记事本）GetValue 会失败，按不私密
-        Err(_) => false,
-    }
-}
-
 /// 应用给 `range` 声明的全部输入范围；哪一步拿不到就报哪一步的原因。
 /// 先查应用属性 `GetAppProperty`（Chromium 等走这条），拿不到
 /// 再查普通属性 `GetProperty`（部分宿主把作用域报在这边）；
@@ -205,18 +191,26 @@ fn input_scopes(
     ec: u32,
     range: &ITfRange,
 ) -> Result<Vec<InputScope>, ProbeUnknown> {
+    // 两边都失败时执行异常优先于缺失上报：聚合时缺失可被
+    // 普通证据补上、执行异常不行，先报缺失会把异常遮蔽掉。
     let mut first_error = ProbeUnknown::PropertyUnavailable;
     if let Ok(property) = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) } {
         match scopes_from_property(&property, ec, range) {
             Ok(scopes) => return Ok(scopes),
-            Err(reason) => first_error = reason,
+            Err(reason) => first_error = merge_probe_error(first_error, reason),
         }
     }
-    let property = unsafe { context.GetProperty(&GUID_PROP_INPUTSCOPE) }
-        .map_err(|_| first_error)?
-        .cast::<ITfReadOnlyProperty>()
-        .map_err(|_| first_error)?;
-    scopes_from_property(&property, ec, range)
+    let property = match unsafe { context.GetProperty(&GUID_PROP_INPUTSCOPE) } {
+        Ok(property) => match property.cast::<ITfReadOnlyProperty>() {
+            Ok(property) => property,
+            Err(_) => return Err(ProbeUnknown::ValueNotInputScope),
+        },
+        Err(_) => return Err(first_error),
+    };
+    match scopes_from_property(&property, ec, range) {
+        Ok(scopes) => Ok(scopes),
+        Err(reason) => Err(merge_probe_error(first_error, reason)),
+    }
 }
 
 fn scopes_from_property(
@@ -225,10 +219,16 @@ fn scopes_from_property(
     range: &ITfRange,
 ) -> Result<Vec<InputScope>, ProbeUnknown> {
     let value =
-        unsafe { property.GetValue(ec, range) }.map_err(|_| ProbeUnknown::PropertyUnavailable)?;
+        unsafe { property.GetValue(ec, range) }.map_err(|_| ProbeUnknown::PropertyReadFailed)?;
     // SAFETY: 只在 vt 是 VT_UNKNOWN 时读 punkVal 那个联合体成员。
     let scope: ITfInputScope = unsafe {
         let inner = &value.Anonymous.Anonymous;
+        // VT_EMPTY 是该范围没声明作用域（缺失）；其它非
+        // VT_UNKNOWN 类型是值形状不对（执行异常），两者分开，
+        // 不能把所有拿不到都当缺失被普通证据盖掉。
+        if inner.vt == VT_EMPTY {
+            return Err(ProbeUnknown::NoScopeDeclared);
+        }
         if inner.vt != VT_UNKNOWN {
             return Err(ProbeUnknown::ValueNotInputScope);
         }
@@ -252,5 +252,15 @@ fn scopes_from_property(
         let list = std::slice::from_raw_parts(scopes, count as usize).to_vec();
         CoTaskMemFree(Some(scopes.cast()));
         Ok(list)
+    }
+}
+
+/// 两处属性来源都失败时合并原因：执行异常优先于缺失，
+/// 缺失不许遮蔽异常（聚合口径不同，见 `field`）。
+fn merge_probe_error(current: ProbeUnknown, reason: ProbeUnknown) -> ProbeUnknown {
+    if !reason.is_missing() || current.is_missing() {
+        reason
+    } else {
+        current
     }
 }

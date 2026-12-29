@@ -348,7 +348,10 @@ fn ensure_recognizer(
                 return Err(OfflineVoiceError::ModelLoadFailed);
             }
         };
-    if !config.model_ready() {
+    // 查完整性在外层守卫内做（model_ready_locked 不再
+    // 自己拿锁）：守卫句柄跨过查文件 + 建识别器全程，
+    // 内层锁先释放、外层无句柄的窗口不存在。
+    if !config.model_ready_locked() {
         return Err(OfflineVoiceError::ModelMissing);
     }
     let model = config

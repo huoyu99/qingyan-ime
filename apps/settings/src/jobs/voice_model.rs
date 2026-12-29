@@ -213,8 +213,36 @@ pub fn model_dir(config: &VoiceConfig, user: Option<&UserDirs>) -> Option<PathBu
 /// 也只报 Incomplete；已提交只剩清理残局时新整组完整，报
 /// Installed，与下载完成 Done 一致（提交后清理失败不翻脸）。
 /// IO 错误不当不存在：文件 / 目录读不了报 Incomplete，
-/// 不报 Missing 诱导重下覆盖（B09）。
+/// 不报 Missing 诱导重下覆盖（B09）。metadata 与事务
+/// 状态在同一把读取共享锁内快照，不拼跨时刻状态。
 pub fn install_state(dir: &Path) -> ModelInstall {
+    use qingjian_platform::voice_model_install::try_read_guard;
+    // 文件 metadata 与事务状态必须在同一把读取共享锁内
+    // 快照：分开查时安装方可在两次查询之间整组换文件，
+    // 拼出「旧大小 + 新事务状态」的假 Installed。拿不到
+    // 守卫分两种：目录不存在是 Missing（还没下过）；
+    // 安装方正持独占锁整组安装是 Incomplete（装好与否
+    // 此刻无从确知，不报 Installed 也不报 Missing 诱导
+    // 重下）。守卫 IO 错误同样 Incomplete。只读合法手动
+    // 模型走守卫的只读兼容路径，照常报 Installed。
+    let guard = match try_read_guard(dir) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            return match dir.metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => ModelInstall::Missing,
+                _ => ModelInstall::Incomplete {
+                    model_bytes: None,
+                    tokens_bytes: None,
+                },
+            };
+        }
+        Err(_) => {
+            return ModelInstall::Incomplete {
+                model_bytes: None,
+                tokens_bytes: None,
+            };
+        }
+    };
     // Ok(None) 是明确不存在，Err 是读不了，两者不能混。
     let size = |name: &str| -> Result<Option<u64>, std::io::Error> {
         match std::fs::metadata(dir.join(name)) {
@@ -225,6 +253,8 @@ pub fn install_state(dir: &Path) -> ModelInstall {
     };
     let (model, tokens) = (size(MODEL_FILE), size(TOKENS_FILE));
     let consistent = qingjian_platform::voice_model_install::model_set_consistent(dir);
+    // 快照查完才释放守卫：metadata 与事务状态同一时刻。
+    drop(guard);
     match (model, tokens, consistent) {
         (Ok(model), Ok(tokens), Ok(true)) => classify(model, tokens),
         (model, tokens, _) => ModelInstall::Incomplete {
@@ -1617,5 +1647,45 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(MODEL_FILE)).unwrap(), b"old-model");
         assert_eq!(std::fs::read(dir.join(TOKENS_FILE)).unwrap(), b"old-tokens");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn install_state_snapshot_missing_locked_and_readonly_manual() {
+        // 目录不存在：Missing（还没下过），不报 Incomplete。
+        let dir = scratch_dir("install-state-snapshot");
+        assert_eq!(
+            install_state(&dir.join("no-such-dir")),
+            ModelInstall::Missing
+        );
+
+        // 只读合法手动模型（文件只读、无 journal）：Installed。
+        std::fs::write(dir.join(MODEL_FILE), b"manual-model").unwrap();
+        std::fs::write(dir.join(TOKENS_FILE), b"manual-tokens").unwrap();
+        for name in [MODEL_FILE, TOKENS_FILE] {
+            let path = dir.join(name);
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Installed { .. }
+        ));
+
+        // 安装方持独占锁整组安装期间：快照拿不到守卫，
+        // 报 Incomplete 不报 Installed（metadata 与事务
+        // 状态不在同一锁内拼凑）；锁释放后恢复 Installed。
+        let guard =
+            qingjian_platform::voice_model_install::write_guard(&dir, std::time::Duration::ZERO)
+                .expect("write guard");
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Incomplete { .. }
+        ));
+        drop(guard);
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Installed { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

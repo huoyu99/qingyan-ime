@@ -208,4 +208,67 @@ mod tests {
         assert!(!part.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// 本地 HTTP 服务器发固定字节：真实传输走完整
+    /// `download_verified`（连接、流式写、边下边算哈希），
+    /// 不是只测取消 / 哈希纯函数。模型下载的真实源是
+    /// HTTPS 大文件，CI 不下 240 MB，这条守传输层本身。
+    #[test]
+    fn real_http_download_verifies_and_installs_part_file() {
+        use std::io::{Read as _, Write as _};
+        let body: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+        let sha = hex(&Sha256::digest(&body));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_body = body.clone();
+        let server = std::thread::spawn(move || {
+            // 两趟请求：哈希对的一趟、哈希错的一趟。
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(&server_body).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "qingjian-verified-http-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("model.part");
+        let cancelled = AtomicBool::new(false);
+        let url = format!("http://{addr}/model.int8.onnx");
+        download_verified(
+            std::slice::from_ref(&url),
+            &part,
+            body.len() as u64,
+            &sha,
+            &cancelled,
+            &|_, _| {},
+        )
+        .expect("real http download with matching hash");
+        assert_eq!(std::fs::read(&part).unwrap(), body);
+        assert!(file_matches(&part, body.len() as u64, &sha));
+
+        // 哈希对不上：报错且半成品不留，旧文件不被冒充。
+        let bad = dir.join("bad.part");
+        let result = download_verified(
+            &[url],
+            &bad,
+            body.len() as u64,
+            "00",
+            &cancelled,
+            &|_, _| {},
+        );
+        assert!(matches!(result, Err(DownloadError::BadChecksum { .. })));
+        assert!(!bad.exists());
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
