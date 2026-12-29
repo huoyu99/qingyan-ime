@@ -31,7 +31,7 @@ env:
 
 jobs:
   real-model-download:
-  env:
+      env:
       QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
     runs-on: windows-latest
     timeout-minutes: 30
