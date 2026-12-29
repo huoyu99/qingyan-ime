@@ -969,6 +969,10 @@ fn backpressure_cancel_partial_exact_bytes_same_name_rounds() {
 /// 反复短等超时被取消，每次都必须报 would-block 且一字节不入缓冲；
 /// 放行排空后从同一偏移续写，Server 收到的序列逐字节精确——
 /// 取消若部分入缓冲，续写就会重复一段、偏移整体错位，这里当场暴露。
+/// 读满载荷后 Server 继续读到 EOF 独立核对尾部：取消 / 续写若多塞
+/// 任何额外尾字节，这里当场暴露，不靠「读满预期长度」掩盖。
+/// 每次取消的实际时延逐个量：短等 10 ms + 取消收尾必须远小于
+/// 生产 2 秒预算（极端取消不冻结宿主），最大值打进测试输出。
 /// 同名连跑 3 轮，长度与种子逐轮不同；续写阶段仍卡 2 秒预算，
 /// 不靠放宽截止把慢排空熬过去。
 #[test]
@@ -1006,15 +1010,37 @@ fn cancelled_writes_under_backpressure_do_not_duplicate_bytes_rounds() {
                     thread::sleep(Duration::from_millis(1));
                 }
             }
-            received
+            // 独立尾部核对：客户端已 drop，继续读到 EOF。
+            // 载荷之外多出任何一字节（取消部分入缓冲后又续写
+            // 重复的尾巴）都会在这里现形。
+            let mut extra = Vec::new();
+            let mut tail = [0u8; 8192];
+            loop {
+                match server_file.read(&mut tail) {
+                    Ok(0) => break,
+                    Ok(read) => extra.extend_from_slice(&tail[..read]),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::BrokenPipe
+                            || error.raw_os_error() == Some(109) =>
+                    {
+                        break;
+                    }
+                    Err(error) => panic!("round {round}: tail read failed: {error:?}"),
+                }
+            }
+            (received, extra)
         });
 
         let mut pipe = connect(&name).expect("cancel-write connect on same pipe name");
-        // 填满缓冲后连取消 12 次：每次重试的都是同一偏移的同一段，
+        // 填满缓冲后连取消 32 次：每次重试的都是同一偏移的同一段，
         // 取消必须整段未写（sent 不动），否则续写必然重复。
+        // 逐个量取消时延：极端连取消也不能把宿主冻到接近 2 秒预算。
         let mut sent = 0usize;
         let mut cancelled = 0usize;
-        while cancelled < 12 {
+        let mut max_cancel_latency = Duration::ZERO;
+        let cancel_phase_started = Instant::now();
+        while cancelled < 32 {
+            let write_started = Instant::now();
             match pipe.write(&payload[sent..]) {
                 Ok(written) => {
                     assert!(
@@ -1031,6 +1057,7 @@ fn cancelled_writes_under_backpressure_do_not_duplicate_bytes_rounds() {
                 }
                 Err(error) if error.raw_os_error() == Some(232) => {
                     cancelled += 1;
+                    max_cancel_latency = max_cancel_latency.max(write_started.elapsed());
                 }
                 Err(error) => {
                     panic!("round {round}: write failed at {sent} bytes: {error:?}")
@@ -1038,11 +1065,25 @@ fn cancelled_writes_under_backpressure_do_not_duplicate_bytes_rounds() {
             }
         }
         // 已接受量只作下限 sanity（管道配额的实际可用量可能小于
-        // 名义 64 KiB）；背压成立的证据是同一偏移连取消 12 次。
+        // 名义 64 KiB）；背压成立的证据是同一偏移连取消 32 次。
         assert!(
             sent >= BUFFER_SIZE as usize / 2,
             "round {round}: only {sent} bytes accepted before would-block, \
              pipe buffer was not filled"
+        );
+        // 极端取消时限：单次取消收尾远小于生产预算，连取消 32 次
+        // 的整段也不许接近冻结宿主的量级。阈值留足 CI 调度余量，
+        // 仍能抓住「取消等完成不受约束地挂住」这类回归。
+        assert!(
+            max_cancel_latency < Duration::from_millis(500),
+            "round {round}: slowest cancelled write took {max_cancel_latency:?}, \
+             must stay far below the {IO_TIMEOUT:?} budget"
+        );
+        assert!(
+            cancel_phase_started.elapsed() < IO_TIMEOUT,
+            "round {round}: 32 cancelled writes took {:?}, \
+             must stay below the {IO_TIMEOUT:?} budget",
+            cancel_phase_started.elapsed()
         );
 
         // 放行排空，从取消的同一偏移续写；would-block 就等一拍重试，
@@ -1081,15 +1122,24 @@ fn cancelled_writes_under_backpressure_do_not_duplicate_bytes_rounds() {
         );
         eprintln!(
             "cancel-write round {round}: payload={payload_len} \
-             cancelled_writes={cancelled} resume_elapsed={:?}",
+             cancelled_writes={cancelled} max_cancel_latency={max_cancel_latency:?} \
+             resume_elapsed={:?}",
             started.elapsed()
         );
         drop(pipe);
-        let received = server.join().expect("server thread");
+        let (received, extra) = server.join().expect("server thread");
         assert_exact_bytes(
             &format!("round {round} cancelled-write upload"),
             &payload,
             &received,
+        );
+        assert!(
+            extra.is_empty(),
+            "round {round}: receiver got {} extra tail bytes after the \
+             payload (first bytes: {:02x?}); cancelled writes must not \
+             leave tail bytes behind",
+            extra.len(),
+            &extra[..extra.len().min(16)]
         );
     }
 }

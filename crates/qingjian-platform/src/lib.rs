@@ -23,6 +23,7 @@ pub mod resources;
 mod scheme;
 pub mod shuangpin_schemes;
 mod user_dirs;
+pub mod voice_model_install;
 
 pub use config::{
     Appearance, AppsConfig, AutoPhraseConfig, AuxCodeConfig, CLIPBOARD_HISTORY_LIMITS,

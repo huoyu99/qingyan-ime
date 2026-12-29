@@ -271,6 +271,94 @@ $pipe.Dispose()
 Assert ($null -ne (Get-Process qingjian-server -ErrorAction SilentlyContinue)) `
     'server alive after IPC (no voice model on runner, typing unaffected)'
 
+# 5d) Real TSF host attempt (B12/B17): drive Notepad with synthetic
+# keys and read the edit text back. This is evidence only when the
+# runner desktop is interactive AND this IME is the active profile:
+# a committed non-ASCII candidate proves Activate + composition +
+# commit inside a real host. Anything else (no window, focus lost,
+# another IME active, literal pinyin) is logged UNVERIFIED, never
+# counted as pass and never fails the install smoke -- the fake-ops
+# state machine tests plus pipe commit above remain the CI gate,
+# real-host acceptance stays with the concentrated manual pass.
+$notepad = $null
+try {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class HostProbe {
+    delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr w, StringBuilder l);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    public static void Tap(byte vk) {
+        keybd_event(vk, 0, 0, IntPtr.Zero);
+        System.Threading.Thread.Sleep(60);
+        keybd_event(vk, 0, 2, IntPtr.Zero);
+    }
+    public static string EditText(IntPtr parent) {
+        string found = null;
+        EnumChildWindows(parent, delegate(IntPtr hwnd, IntPtr lp) {
+            var cls = new StringBuilder(256);
+            GetClassNameW(hwnd, cls, 256);
+            string name = cls.ToString();
+            if (name == "Edit" || name.StartsWith("RichEdit")) {
+                var text = new StringBuilder(4096);
+                SendMessageW(hwnd, 0x000D, (IntPtr)4096, text); // WM_GETTEXT
+                if (text.Length > 0) { found = text.ToString(); return false; }
+            }
+            return true;
+        }, IntPtr.Zero);
+        if (found != null) return found;
+        var top = new StringBuilder(4096);
+        SendMessageW(parent, 0x000D, (IntPtr)4096, top);
+        return top.ToString();
+    }
+}
+'@
+    $notepad = Start-Process notepad.exe -PassThru
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        Start-Sleep -Milliseconds 500
+        $notepad.Refresh()
+    } while ($notepad.MainWindowHandle -eq 0 -and (Get-Date) -lt $deadline)
+    if ($notepad.MainWindowHandle -eq 0) {
+        Write-Host 'SMOKE UNVERIFIED: Notepad window not observed (non-interactive runner); real TSF host typing NOT verified'
+    } else {
+        [void][HostProbe]::SetForegroundWindow($notepad.MainWindowHandle)
+        Start-Sleep -Seconds 1
+        if ([HostProbe]::GetForegroundWindow() -ne $notepad.MainWindowHandle) {
+            Write-Host 'SMOKE UNVERIFIED: Notepad did not take foreground; real TSF host typing NOT verified'
+        } else {
+            foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
+                [HostProbe]::Tap([byte]$vk)
+                Start-Sleep -Milliseconds 350
+            }
+            [HostProbe]::Tap([byte]0x20)
+            Start-Sleep -Seconds 1
+            $hostText = [HostProbe]::EditText($notepad.MainWindowHandle)
+            $hasNonAscii = $false
+            foreach ($ch in $hostText.ToCharArray()) {
+                if ([int]$ch -gt 127) { $hasNonAscii = $true }
+            }
+            if ($hasNonAscii) {
+                Write-Host "SMOKE OK: real Notepad host committed non-ASCII candidate text (len=$($hostText.Length))"
+            } else {
+                Write-Host "SMOKE UNVERIFIED: Notepad readback has no committed candidate (text='$hostText'); IME profile may not be active on runner, real TSF host typing NOT verified"
+            }
+        }
+    }
+} catch {
+    Write-Host "SMOKE UNVERIFIED: real Notepad host attempt failed: $($_.Exception.Message)"
+} finally {
+    if ($null -ne $notepad) {
+        Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # 6) Settings exe starts and stays up briefly (window check is log-only).
 $set = Start-Process "$InstallDir\qingjian-settings.exe" -PassThru
 Start-Sleep -Seconds 5
@@ -291,7 +379,7 @@ Start-Sleep -Seconds 2
 Assert (-not (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32")) '64-bit registration removed'
 Assert (-not (Test-Path "$InstallDir\qingjian-server.exe")) 'server exe removed'
 Assert ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) 'server process gone'
-Write-Host 'SMOKE UNVERIFIED: TSF Activate + typing inside Notepad (needs interactive desktop + IME activation; COM create/QI checked)'
+Write-Host 'SMOKE UNVERIFIED: Explorer F2/Win+R real-host typing (Notepad attempt above is evidence only on SMOKE OK; COM create/QI checked)'
 Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (indicator command dispatch checked via pipe)'
 Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
 Write-Host 'SMOKE UNVERIFIED: missing-model voice notice prompt window (no mic/model on runner; no-record/no-commit/typing-after checked)'

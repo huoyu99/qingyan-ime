@@ -323,6 +323,12 @@ fn terminal_queued(pending: &VecDeque<Command>, current: u64) -> bool {
 }
 
 /// 识别器不在就加载。先查文件再建，`create()` 失败无详情，文件齐全性是唯一能先排的因。
+///
+/// 查文件 + 建识别器全程持与设置页安装方共用的读取共享锁
+/// （B09）：安装方整组换文件要独占锁，进不来，加载读到的
+/// 始终是完整同一版本；安装方正持独占锁时这里拿不到共享
+/// 锁、报模型未装好，不读新旧之间。只在 `model_ready()`
+/// 快照里查 journal 挡不住查完到 `create()` 之间的换文件。
 fn ensure_recognizer(
     config: &OfflineVoiceConfig,
     recognizer: &mut Option<OfflineRecognizer>,
@@ -330,6 +336,18 @@ fn ensure_recognizer(
     if recognizer.is_some() {
         return Ok(());
     }
+    let _read_guard =
+        match qingjian_platform::voice_model_install::try_read_guard(&config.model_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                tracing::warn!("离线语音模型正在安装，暂不加载");
+                return Err(OfflineVoiceError::ModelMissing);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "离线语音模型目录读取锁拿不到");
+                return Err(OfflineVoiceError::ModelLoadFailed);
+            }
+        };
     if !config.model_ready() {
         return Err(OfflineVoiceError::ModelMissing);
     }

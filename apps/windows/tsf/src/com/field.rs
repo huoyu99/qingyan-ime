@@ -38,6 +38,43 @@ impl FieldIdentity {
     };
 }
 
+/// 输入作用域列表的证据分类（B01/B18 可信字段级证据）：
+/// 只有宿主明确声明了已知非私密作用域才算普通证据。
+/// 空列表、未知 / 未来作用域值、短语类作用域（负值）都不
+/// 构成「非私密」证据——旧逻辑「没查出私密 = 普通」会把
+/// 空列表与未知值放行，是 fail-open。私密作用域优先于一切。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeEvidence {
+    /// 含密码 / PIN / 私密作用域。
+    Secret,
+    /// 全部是已知非私密作用域（`IS_DEFAULT` 等）。
+    Ordinary,
+    /// 空列表 / 含未知值：没有可信非私密证据。
+    Unknown,
+}
+
+/// 私密作用域值（inputscope.h）：`IS_PASSWORD`、
+/// `IS_PRIVATE`、`IS_NUMERIC_PASSWORD`、`IS_NUMERIC_PIN`、
+/// `IS_ALPHANUMERIC_PIN`、`IS_ALPHANUMERIC_PIN_SET`。
+/// 旧表漏了锁屏 PIN 的 `IS_ALPHANUMERIC_PIN_SET`。
+const SECRET_SCOPE_VALUES: [i32; 6] = [31, 61, 63, 64, 65, 66];
+
+/// 已知非私密作用域值域：`IS_DEFAULT`(0) 到
+/// `IS_CHAT_WITHOUT_EMOJI`(68) 之间除私密值外的全部。
+/// 域外值（未来新增、短语类负值）一律未知，不放行。
+pub(crate) fn classify_scopes(scopes: &[i32]) -> ScopeEvidence {
+    if scopes
+        .iter()
+        .any(|scope| SECRET_SCOPE_VALUES.contains(scope))
+    {
+        return ScopeEvidence::Secret;
+    }
+    if !scopes.is_empty() && scopes.iter().all(|scope| (0..=68).contains(scope)) {
+        return ScopeEvidence::Ordinary;
+    }
+    ScopeEvidence::Unknown
+}
+
 /// 按探针结果定级。`probe` 外层 `None` = 没查过 / 已过期；
 /// 内层 `None` = 查过但查不到作用域。两者都是未知，不是普通。
 /// `composing` 只作记录：组句中不豁免、不强判，判定与非组句一致。
@@ -108,6 +145,10 @@ pub(crate) enum ProbeUnknown {
     ValueNotInputScope,
     /// `GetInputScopes` 失败或返回空数组。
     ScopeListUnavailable,
+    /// 作用域列表为空：宿主没声明任何作用域，不是普通证据。
+    EmptyScopeList,
+    /// 作用域含未知 / 未来值：无法确知非私密，不放行。
+    UnknownScopeValue,
 }
 
 impl ProbeUnknown {
@@ -117,6 +158,8 @@ impl ProbeUnknown {
             Self::PropertyUnavailable => "property-unavailable",
             Self::ValueNotInputScope => "value-not-input-scope",
             Self::ScopeListUnavailable => "scope-list-unavailable",
+            Self::EmptyScopeList => "empty-scope-list",
+            Self::UnknownScopeValue => "unknown-scope-value",
         }
     }
 }
@@ -305,6 +348,30 @@ mod tests {
         );
         // 探针没回来同样未知。
         assert_eq!(grade_from_probe(None, false, false), FieldGrade::Unknown);
+    }
+
+    #[test]
+    fn scope_evidence_requires_known_non_secret_scope() {
+        // 已知非私密作用域（IS_DEFAULT / IS_TEXT / IS_SEARCH）是普通证据。
+        assert_eq!(classify_scopes(&[0]), ScopeEvidence::Ordinary);
+        assert_eq!(classify_scopes(&[57, 50]), ScopeEvidence::Ordinary);
+        // 私密作用域优先：混在普通作用域里也判私密，
+        // 含旧表漏掉的锁屏 PIN（66）。
+        for secret in [31, 61, 63, 64, 65, 66] {
+            assert_eq!(
+                classify_scopes(&[0, secret]),
+                ScopeEvidence::Secret,
+                "secret scope {secret} must win"
+            );
+        }
+        // 空列表不是普通证据（旧 fail-open：GetInputScopes
+        // 返回空数组被当「没查出私密 = 普通」放行）。
+        assert_eq!(classify_scopes(&[]), ScopeEvidence::Unknown);
+        // 未知 / 未来值、短语类负值不放行，哪怕混着 IS_DEFAULT。
+        assert_eq!(classify_scopes(&[999]), ScopeEvidence::Unknown);
+        assert_eq!(classify_scopes(&[0, 999]), ScopeEvidence::Unknown);
+        assert_eq!(classify_scopes(&[-1]), ScopeEvidence::Unknown);
+        assert_eq!(classify_scopes(&[69]), ScopeEvidence::Unknown);
     }
 
     #[test]

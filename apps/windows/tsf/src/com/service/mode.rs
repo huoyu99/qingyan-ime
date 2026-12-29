@@ -314,8 +314,16 @@ impl TextService_Impl {
         if self.shared.is_private() {
             return (FieldGrade::Private, observe(identity, FieldGrade::Private));
         }
-        if crate::com::context::keyboard_disabled(&context) {
-            return (FieldGrade::Private, observe(identity, FieldGrade::Private));
+        match crate::com::context::keyboard_disabled_state(&context) {
+            Some(true) => {
+                return (FieldGrade::Private, observe(identity, FieldGrade::Private));
+            }
+            // 禁键盘 compartment 读不到：不能当没禁继续走作用域
+            // 放行（密码框正是靠这条禁用文本服务），按未知不放行。
+            None => {
+                return (FieldGrade::Unknown, observe(identity, FieldGrade::Unknown));
+            }
+            Some(false) => {}
         }
         // 私密判定不能信旧值：同一文档从普通框点进密码 / 无痕框，
         // 起组句时记的 is_private 还是假。现查输入作用域（异步探针），

@@ -12,6 +12,9 @@ workspace = true
 
 [dependencies]
 qingjian-core.workspace = true
+# 与设置页安装方共用模型安装事务一致性保护（voice_model_install，B09）：
+# 识别加载持读取共享锁、安装持独占锁，跨进程不读新旧混搭整组。
+qingjian-platform.workspace = true
 # 官方绑定，默认 static feature 静态链接预编译库（win-x64 为 static-MT，
 # 与根 .cargo/config.toml 的 +crt-static 对齐）；写死版本防链接形态被 feature unification 改掉。
 # 只允许 Server 依赖本 crate，绝不能进 TSF DLL。

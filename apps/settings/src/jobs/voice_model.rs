@@ -208,29 +208,30 @@ pub fn model_dir(config: &VoiceConfig, user: Option<&UserDirs>) -> Option<PathBu
 }
 
 /// 现查模型目录装没装好（每次建页都查，下完不用重启设置就能看到）。
-/// 目录里有安装事务 journal / 提交标记时整组可能正处在新旧之间
-/// （或崩溃残局未恢复），哪怕两个文件都非空也只报 Incomplete，
-/// 读者不把半套 / 混搭当装好（B09 读者与安装并发）。
+/// 事务口径与识别方共用 `qingjian_platform::voice_model_install`：
+/// 未提交 journal 在场时整组可能新旧混搭，哪怕两个文件都非空
+/// 也只报 Incomplete；已提交只剩清理残局时新整组完整，报
+/// Installed，与下载完成 Done 一致（提交后清理失败不翻脸）。
+/// IO 错误不当不存在：文件 / 目录读不了报 Incomplete，
+/// 不报 Missing 诱导重下覆盖（B09）。
 pub fn install_state(dir: &Path) -> ModelInstall {
-    let size = |name: &str| {
-        std::fs::metadata(dir.join(name))
-            .ok()
-            .map(|meta| meta.len())
+    // Ok(None) 是明确不存在，Err 是读不了，两者不能混。
+    let size = |name: &str| -> Result<Option<u64>, std::io::Error> {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     };
-    let state = classify(size(MODEL_FILE), size(TOKENS_FILE));
-    let in_transaction = std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with(COMMIT_MARKER_PREFIX) || name.starts_with(JOURNAL_PREFIX)
-        })
-    });
-    if in_transaction && matches!(state, ModelInstall::Installed { .. }) {
-        return ModelInstall::Incomplete {
-            model_bytes: size(MODEL_FILE),
-            tokens_bytes: size(TOKENS_FILE),
-        };
+    let (model, tokens) = (size(MODEL_FILE), size(TOKENS_FILE));
+    let consistent = qingjian_platform::voice_model_install::model_set_consistent(dir);
+    match (model, tokens, consistent) {
+        (Ok(model), Ok(tokens), Ok(true)) => classify(model, tokens),
+        (model, tokens, _) => ModelInstall::Incomplete {
+            model_bytes: model.ok().flatten(),
+            tokens_bytes: tokens.ok().flatten(),
+        },
     }
-    state
 }
 
 /// 核对 SHA256：期望值为空是「下载源未配置」，对不上作废。
@@ -469,7 +470,7 @@ fn lock_dir(dir: &Path) -> Result<DirLock, FailReason> {
 /// 逐个记下本趟要装的文件与它原先有没有旧文件（`had_old`）。
 /// 没有 journal 就分不清「新装的文件」与「还没轮到备份的旧文件」，
 /// 断电后整组回滚会漏删新装的那个、留下新旧混搭 / 半套。
-const JOURNAL_PREFIX: &str = ".qingjian-voice-model.journal-";
+const JOURNAL_PREFIX: &str = qingjian_platform::voice_model_install::JOURNAL_PREFIX;
 
 /// 安装事务提交标记名前缀：整组新文件都就位后先落标记、再删
 /// 备份。备份被占用删不掉（Server 正开着旧模型）时标记留着，
@@ -477,7 +478,7 @@ const JOURNAL_PREFIX: &str = ".qingjian-voice-model.journal-";
 /// 标记 / journal / 备份都带同一事务后缀（进程号 + 事务号），
 /// 恢复只认同后缀的一组：别趟的残留标记不许替本趟未提交的
 /// 备份做主（全局认标记会把后来未提交事务的备份误删、留混搭）。
-const COMMIT_MARKER_PREFIX: &str = ".qingjian-voice-model.committed-";
+const COMMIT_MARKER_PREFIX: &str = qingjian_platform::voice_model_install::COMMIT_MARKER_PREFIX;
 
 fn commit_marker(dir: &Path, txn: u64) -> PathBuf {
     dir.join(format!(
@@ -511,8 +512,13 @@ fn io_fail(error: std::io::Error) -> FailReason {
 fn remove_confirmed(path: &Path) -> Result<(), FailReason> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(_) if path.symlink_metadata().is_err() => Ok(()),
-        Err(error) => Err(io_fail(error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // 删失败但复查明确不存在（竞态下已被清掉）算成功；
+        // 复查本身读不了是 IO 错误，不当不存在放行（B09）。
+        Err(error) => match path.symlink_metadata() {
+            Err(check) if check.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(io_fail(error)),
+        },
     }
 }
 
@@ -567,14 +573,20 @@ fn parse_journal(text: &str) -> Result<Vec<(&'static str, bool)>, FailReason> {
 fn recover_leftovers(dir: &Path) -> Result<(), FailReason> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(_) => return Ok(()),
+        // 目录明确不存在才算没残局；读不了报错中止，
+        // 不当不存在带着未知残局继续下载（B09）。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_fail(error)),
     };
     // (路径, 后缀, 修改时间)
     let mut journals: Vec<(PathBuf, String, std::time::SystemTime)> = Vec::new();
     let mut markers: Vec<(PathBuf, String, std::time::SystemTime)> = Vec::new();
     // (备份路径, 正式位置, 修改时间)
     let mut backups: Vec<(PathBuf, PathBuf, std::time::SystemTime)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        // 条目读不了报错中止，不跳过当不存在（B09）：
+        // 跳过的可能正是 journal，带着它继续会搅混两趟事务。
+        let entry = entry.map_err(io_fail)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let modified = entry
             .metadata()
@@ -611,11 +623,17 @@ fn recover_leftovers(dir: &Path) -> Result<(), FailReason> {
             if committed {
                 remove_confirmed(&backup)?;
             } else if had_old {
-                if backup.symlink_metadata().is_ok() {
-                    remove_confirmed(&dest)?;
-                    std::fs::rename(&backup, &dest).map_err(io_fail)?;
+                match backup.symlink_metadata() {
+                    Ok(_) => {
+                        remove_confirmed(&dest)?;
+                        std::fs::rename(&backup, &dest).map_err(io_fail)?;
+                    }
+                    // 无备份：还没轮到备份、或上次恢复已恢复好，旧文件原地不动。
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    // 备份在不在都读不了：报错留 journal 下趟再恢复，
+                    // 不当无备份放行（B09）。
+                    Err(error) => return Err(io_fail(error)),
                 }
-                // 无备份：还没轮到备份、或上次恢复已恢复好，旧文件原地不动。
             } else {
                 // 原先没这个文件：正式位置上有什么都是本趟装的半套，删掉。
                 remove_confirmed(&backup)?;
@@ -674,7 +692,18 @@ fn download(
 ) -> Result<(), FailReason> {
     std::fs::create_dir_all(dir).map_err(|error| FailReason::Io(error.to_string()))?;
     let _lock = lock_dir(dir)?;
-    recover_leftovers(dir)?;
+    // 恢复残局会动正式文件：与识别方共用安装独占锁，
+    // 等正在加载的识别器读完旧整组再恢复（B09 跨进程同步）。
+    // 下载阶段只写 .part，不持独占锁，旧模型照常可用；
+    // 整组安装时 install_all 再拿独占锁。
+    {
+        let _install_guard = qingjian_platform::voice_model_install::write_guard(
+            dir,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(io_fail)?;
+        recover_leftovers(dir)?;
+    }
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut done_before = 0u64;
     let result = (|| -> Result<(), FailReason> {
@@ -747,10 +776,24 @@ fn install_all(staged: &[(PathBuf, PathBuf)], txn: u64) -> Result<(), FailReason
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    let had_old: Vec<bool> = staged
-        .iter()
-        .map(|(_, dest)| dest.symlink_metadata().is_ok())
-        .collect();
+    // 整组事务期间持与识别方共用的安装独占锁：识别方查
+    // 完整性 + 加载期间持共享锁，这里等它读完旧整组再换，
+    // 换的期间识别方拿不到共享锁、当未装好，不读混搭（B09）。
+    let _install_guard = qingjian_platform::voice_model_install::write_guard(
+        &dir,
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(io_fail)?;
+    // 旧文件在不在必须确知：读不了报错中止，不当没有旧文件
+    // 写进 journal（回滚会误删原有文件，B09）。
+    let mut had_old: Vec<bool> = Vec::with_capacity(staged.len());
+    for (_, dest) in staged {
+        match dest.symlink_metadata() {
+            Ok(_) => had_old.push(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => had_old.push(false),
+            Err(error) => return Err(io_fail(error)),
+        }
+    }
     // journal 先落盘再动正式文件：写不进去就整趟中止，什么都没改。
     let journal = journal_path(&dir, txn);
     let mut text = String::new();
@@ -1528,17 +1571,34 @@ mod tests {
             install_state(&dir),
             ModelInstall::Installed { .. }
         ));
-        // 事务 journal 在：哪怕两文件都在也只报未装好，读者不认混搭。
+        // 未提交 journal 在：哪怕两文件都在也只报未装好，读者不认混搭。
         std::fs::write(journal_path(&dir, 7), b"").unwrap();
         assert!(matches!(
             install_state(&dir),
             ModelInstall::Incomplete { .. }
         ));
-        std::fs::remove_file(journal_path(&dir, 7)).unwrap();
-        // 提交标记在（已提交、清理未完）同样不报装好。
+        // 同后缀提交标记落下（已提交、清理失败残局）：新整组
+        // 完整，报 Installed 与下载 Done 一致，不翻脸 Incomplete。
         std::fs::write(commit_marker(&dir, 7), b"").unwrap();
         assert!(matches!(
             install_state(&dir),
+            ModelInstall::Installed { .. }
+        ));
+        // journal 清掉只剩标记：仍是已提交待清理，报 Installed。
+        std::fs::remove_file(journal_path(&dir, 7)).unwrap();
+        assert!(matches!(
+            install_state(&dir),
+            ModelInstall::Installed { .. }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // 目录读不了（路径是普通文件）报 Incomplete，
+        // 不当 Missing 诱导重下覆盖。
+        let dir = scratch_dir("install-state-io");
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(matches!(
+            install_state(&file),
             ModelInstall::Incomplete { .. }
         ));
         std::fs::remove_dir_all(&dir).unwrap();
