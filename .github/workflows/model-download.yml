@@ -1,0 +1,63 @@
+# B09 真实固定源模型下载验证：从写死的 HF 固定 revision 真下约 240 MB，
+# 字节数 + SHA256 校验、整组事务安装后，再用同一份产物加载识别器。
+# 不进普通 CI（外部网络 + 大文件会让每趟 PR 变慢变脆）：测试分支上
+# 改到下载/加载相关文件时跑，另可手动 dispatch。合入 main 后把
+# push 分支触发换成 schedule（每周）+ workflow_dispatch。
+# 模型目录故意不缓存：缓存命中会跳过真实传输，测的就不是下载了。
+name: model-download
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [test/b18-b02-b11-20261228]
+    paths:
+      - '.github/workflows/model-download.yml'
+      - 'apps/settings/src/jobs/voice_model.rs'
+      - 'crates/qingjian-download/src/verified.rs'
+      - 'crates/qingjian-download/src/http.rs'
+      - 'crates/qingjian-voice-offline/src/worker.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-download-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+  QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
+  QINGJIAN_UIACCESS: '0'
+
+jobs:
+  real-model-download:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # 识别器加载测试要 sherpa 静态库，与 ci.yml windows job 同一归档
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2-e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2 e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+
+      - name: Real pinned model download, verify, install (B09)
+        run: cargo test -p qingjian-settings --locked real_pinned_model_download_installs_verified_set -- --ignored --nocapture
+
+      - name: Load recognizer from the downloaded model (B09)
+        run: cargo test -p qingjian-voice-offline --locked real_downloaded_model_loads_and_decodes_silence -- --ignored --nocapture
