@@ -1,11 +1,11 @@
 # 个人自用测试安装包（非公开发布）：只在专用测试分支 push 时构建 Windows x64 安装包，
 # 产物只传到未发布的 draft Release（仅仓库维护者可见），不建正式版本标签、不发布、
-# 不更新官网、不合并 main。基线 main 5e3eb4c + overlapped 管道 hotfix；构建后必须过静默安装烟测才传 draft。
+# 不更新官网、不合并 main。基线为 main 5e3eb4c 之上的测试分支；构建后必须过静默安装烟测才传 draft，draft tag 按构建 commit SHA 唯一生成、已存在则拒绝覆盖。
 name: personal-test-installer
 
 on:
   push:
-    branches: [hotfix/pipe-overlapped-20261227]
+    branches: [hotfix/pipe-overlapped-20261227, test/b18-b02-b11-20261228]
     paths: ['.github/workflows/personal-test-installer.yml', 'apps/windows/installer/smoke-test.ps1', 'apps/windows/installer/qingjian.iss']
 
 permissions:
@@ -95,7 +95,7 @@ jobs:
           "$hash  $($exe.Name)" | Out-File -Encoding ascii target\installer\SHA256SUMS.txt
           @"
           Qingyan personal test installer (development build, unsigned, NOT a public release)
-          Source baseline: main 5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96 + hotfix/pipe-overlapped-20261227 (overlapped pipe IO, installer smoke-tested on the runner)
+          Source baseline: main 5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96 + test branch $env:GITHUB_REF_NAME (installer smoke-tested on the runner)
           Build commit: $env:GITHUB_SHA
           File: $($exe.Name)
           SHA256: $hash
@@ -107,8 +107,8 @@ jobs:
           - User data in %APPDATA%\Qingjian is kept by install/uninstall, but back it up before installing anyway.
           - Unsigned: SmartScreen may warn; choose More info -> Run anyway only if the SHA256 above matches. Do not disable system protection.
           - uiAccess is off (unsigned build): candidate window may be covered in taskbar search / Settings.
-          - Old input_log default migration is not finished and unknown-field voice privacy is not closed yet: do not use voice input in sensitive/confidential fields during this private test.
-          - Offline voice model is not bundled and first-download is not wired: reuse the existing SenseVoice model under %LOCALAPPDATA%\Qingjian\downloads\models\sensevoice (or the configured model_dir). No model = voice unavailable, typing still works.
+          - Voice privacy fail-closed handling is not closed yet (old input_log default migration / unknown-field handling): do not use voice input in sensitive/confidential fields during this private test.
+          - Offline voice model is not bundled, but can be downloaded from Settings; or reuse the existing SenseVoice model under %LOCALAPPDATA%\Qingjian\downloads\models\sensevoice (or the configured model_dir). No model = voice unavailable, typing still works.
           - After install, log out/in (or restart apps) so the new TSF DLL loads everywhere.
           - Uninstall: Windows Settings -> Apps -> Qingjian. User data %APPDATA%\Qingjian remains. Rollback: reinstall the previous installer/build; there is no automatic rollback.
           "@ | Out-File -Encoding utf8 target\installer\INSTALL-NOTES.txt
@@ -119,11 +119,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag="qingyan-personal-test-hotfix-20261227"
-          title="Qingyan personal test installer hotfix 20261227 (draft, do not publish)"
-          notes="Personal-use development test build: main 5e3eb4c + overlapped-pipe hotfix, silent-install smoke test passed on the Windows runner (registration/IPC/pinyin/settings/uninstall). Unsigned, not a public release, do not publish. See INSTALL-NOTES.txt. Actions run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          short_sha="${GITHUB_SHA::7}"; tag="qingyan-personal-test-$short_sha"
+          title="Qingyan personal test installer $short_sha (draft, do not publish)"
+          notes="Personal-use development test build $short_sha: main 5e3eb4c + test branch $GITHUB_REF_NAME ($GITHUB_SHA), silent-install smoke test passed on the Windows runner (registration/IPC/pinyin/settings/uninstall). Unsigned, not a public release, do not publish. See INSTALL-NOTES.txt. Actions run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" target/installer/*.exe target/installer/SHA256SUMS.txt target/installer/INSTALL-NOTES.txt --clobber
+            echo "Draft release $tag already exists; refusing to overwrite." >&2; exit 1
           else
             gh release create "$tag" target/installer/*.exe target/installer/SHA256SUMS.txt target/installer/INSTALL-NOTES.txt --draft --target "$GITHUB_SHA" --title "$title" --notes "$notes"
           fi
