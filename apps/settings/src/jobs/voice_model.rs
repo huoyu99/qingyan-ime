@@ -1690,4 +1690,61 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// B09 真实固定源下载（约 240 MB，联网）：默认忽略，
+    /// 只在 model-download workflow / 手动 `--ignored` 时跑。
+    /// 走生产 `download()` 全程（固定 revision、字节数 +
+    /// SHA256 边下边核对、整组事务安装），不是只验 URL。
+    /// 目录由 `QINGYAN_MODEL_DOWNLOAD_DIR` 指定时不删，
+    /// 供下一步识别器加载测试共用同一份下载产物。
+    #[test]
+    #[ignore = "联网从固定源下载约 240 MB 模型（B09）"]
+    fn real_pinned_model_download_installs_verified_set() {
+        let (dir, keep) = match std::env::var_os("QINGYAN_MODEL_DOWNLOAD_DIR") {
+            Some(dir) => (PathBuf::from(dir), true),
+            None => (scratch_dir("real-download"), false),
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        // 前提是空目录首装：已有文件会被 file_matches 跳过，
+        // 那样测的就不是真实传输，必须当场失败而不是假绿。
+        for file in &FILES {
+            assert!(
+                !dir.join(file.name).exists(),
+                "real-download test needs a fresh dir, {} already exists",
+                file.name
+            );
+        }
+        let cancel = AtomicBool::new(false);
+        download(&dir, &cancel, 1, &|_| {}).expect("real pinned model download");
+        for file in &FILES {
+            let path = dir.join(file.name);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), file.bytes);
+            assert!(
+                qingjian_download::file_matches(&path, file.bytes, file.sha256),
+                "{} sha256 mismatch after install",
+                file.name
+            );
+        }
+        assert_eq!(
+            install_state(&dir),
+            ModelInstall::Installed {
+                model_bytes: MODEL_BYTES,
+                tokens_bytes: TOKENS_BYTES,
+            }
+        );
+        // 事务残局不许留：.part / 备份 / journal / 提交标记；
+        // 两个锁文件按设计留着（见 lock_dir / INSTALL_LOCK_FILE）。
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".part-")
+                    && !name.contains(".old-")
+                    && !name.contains(".journal-")
+                    && !name.contains(".committed-"),
+                "leftover transaction file: {name}"
+            );
+        }
+        if !keep {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

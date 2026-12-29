@@ -458,4 +458,23 @@ mod tests {
         ));
         assert!(!terminal_queued(&VecDeque::new(), 3));
     }
+    /// B09：真实下载产物能被识别器加载。目录由
+    /// `QINGYAN_MODEL_DOWNLOAD_DIR` 指定（model-download
+    /// workflow 先跑设置页真实下载测试下到同一目录），
+    /// 默认忽略。静音解码只证明 create + decode 管线通，
+    /// 不证明语音识别准确率（那要真机 + 真人声）。
+    #[test]
+    #[ignore = "需要 QINGYAN_MODEL_DOWNLOAD_DIR 指向真实下载的模型目录（B09）"]
+    fn real_downloaded_model_loads_and_decodes_silence() {
+        let dir = std::env::var_os("QINGYAN_MODEL_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("QINGYAN_MODEL_DOWNLOAD_DIR must point at the downloaded model dir");
+        let config = OfflineVoiceConfig::new(dir);
+        assert!(config.model_ready(), "downloaded model set not ready");
+        let mut recognizer = None;
+        ensure_recognizer(&config, &mut recognizer).expect("recognizer loads downloaded model");
+        let recognizer = recognizer.expect("recognizer present after ensure");
+        let silence = vec![0.0f32; 16_000];
+        let _ = decode(&recognizer, 16_000, &silence);
+    }
 }

@@ -784,6 +784,238 @@ try {
     [HostProbe]::Tap([byte]0x1B)
 }
 
+# 5f) Dual-trigger real-host probe (#7 B01/B18): Edge ordinary text
+# field vs password field, keyboard hotkey (Ctrl+Shift+Space) and
+# right-button long press. The runner has no voice model, and that
+# splits what can be proven here:
+#  - Keyboard + Ordinary: Server cannot record, but must show the
+#    missing-model notice in the candidate window (voice_notice,
+#    3 s). Prompt appearance is positive evidence the DLL graded
+#    the field Ordinary, ate the hotkey and reached the Server.
+#  - Keyboard + Private: DLL must not eat the hotkey and no prompt
+#    may appear. Only counted when the Ordinary positive above
+#    worked in the same run (absence alone proves nothing).
+#  - Mouse either field: mouse gate requires an available
+#    transcriber (mouse_gate_eligible_within), so with no model
+#    the right button is NOT taken over by design and the native
+#    context menu must appear with no voice prompt. That is
+#    negative/native evidence only; mouse-positive recording
+#    still needs a model + real machine (UNVERIFIED below).
+# Evidence only on SMOKE OK lines, same as 5d/5e: any window,
+# focus or UIA failure is UNVERIFIED and never fails the install.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class DualProbe {
+    delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, uint dx, uint dy, uint data, IntPtr extra);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    static bool AnyVisible(uint pid, string cls) {
+        bool found = false;
+        EnumWindows(delegate(IntPtr hwnd, IntPtr lp) {
+            uint p; GetWindowThreadProcessId(hwnd, out p);
+            if (pid != 0 && p != pid) return true;
+            if (!IsWindowVisible(hwnd)) return true;
+            var sb = new StringBuilder(256);
+            GetClassNameW(hwnd, sb, 256);
+            if (sb.ToString() == cls) { found = true; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    // Voice notice / prompt reuses the candidate window.
+    public static bool PromptVisible(uint pid) { return AnyVisible(pid, "QingjianCandidateWindow"); }
+    public static bool MenuVisible() { return AnyVisible(0, "#32768"); }
+    public static void HotkeyDown() {
+        keybd_event(0x11, 0, 0, IntPtr.Zero); // Ctrl
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x10, 0, 0, IntPtr.Zero); // Shift
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x20, 0, 0, IntPtr.Zero); // Space
+    }
+    public static void HotkeyUp() {
+        keybd_event(0x20, 0, 2, IntPtr.Zero);
+        keybd_event(0x10, 0, 2, IntPtr.Zero);
+        keybd_event(0x11, 0, 2, IntPtr.Zero);
+    }
+    public static void RightDownAt(int x, int y) {
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(150);
+        mouse_event(0x0008, 0, 0, 0, IntPtr.Zero); // RIGHTDOWN
+    }
+    public static void RightUp() { mouse_event(0x0010, 0, 0, 0, IntPtr.Zero); } // RIGHTUP
+}
+'@
+function Wait-PromptState([uint32]$Pid, [bool]$Want, [int]$TimeoutMs) {
+    $deadline = (Get-Date).AddMilliseconds($TimeoutMs)
+    do {
+        if ([DualProbe]::PromptVisible($Pid) -eq $Want) { return $true }
+        Start-Sleep -Milliseconds 200
+    } while ((Get-Date) -lt $deadline)
+    return ([DualProbe]::PromptVisible($Pid) -eq $Want)
+}
+function Get-EditByName([IntPtr]$Hwnd, [string]$Name) {
+    try {
+        Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
+        Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+        if ($null -eq $root) { return $null }
+        $cond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            [System.Windows.Automation.ControlType]::Edit)
+        foreach ($el in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)) {
+            if ($el.Current.Name -eq $Name) { return $el }
+        }
+        return $null
+    } catch { return $null }
+}
+$edgeExe = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+             "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+$edgeProc = $null; $edgeHwnd = [IntPtr]::Zero; $dualProfile = $null
+$probeHtml = Join-Path $env:TEMP 'qingyan-dual-probe.html'
+$edgeProfileDir = Join-Path $env:TEMP 'qingyan-dual-edge-profile'
+try {
+    if (-not $edgeExe) {
+        Write-Host 'SMOKE UNVERIFIED: msedge.exe not found; dual-trigger real-host probe NOT verified'
+    } else {
+        Set-Content -Path $probeHtml -Encoding ASCII -Value @'
+<!DOCTYPE html><html><head><title>qingyan-dual-probe</title></head>
+<body style="margin:0">
+<input type="text" aria-label="qingyan-text" autofocus
+       style="display:block;width:700px;height:90px;font-size:40px">
+<input type="password" aria-label="qingyan-pass"
+       style="display:block;width:700px;height:90px;font-size:40px">
+</body></html>
+'@
+        $srvNow = Get-Process qingjian-server -ErrorAction SilentlyContinue
+        if ($null -eq $srvNow) { throw 'server not running for dual-trigger probe' }
+        $srvPidDual = [uint32]$srvNow.Id
+        $edgeProc = Start-Process $edgeExe -PassThru -ArgumentList @(
+            '--no-first-run', '--disable-extensions',
+            "--user-data-dir=$edgeProfileDir",
+            '--new-window', ([Uri]$probeHtml).AbsoluteUri)
+        $deadline = (Get-Date).AddSeconds(20)
+        do {
+            Start-Sleep -Milliseconds 500
+            foreach ($w in [WinProbe]::AllTop()) {
+                $parts = $w -split '\|', 3
+                if ($parts.Count -eq 3 -and $parts[1] -eq 'Chrome_WidgetWin_1' -and
+                    $parts[2] -like '*qingyan-dual-probe*') {
+                    $edgeHwnd = [IntPtr][int64]$parts[0]
+                }
+            }
+        } while ($edgeHwnd -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline)
+        if ($edgeHwnd -eq [IntPtr]::Zero) {
+            Write-Host 'SMOKE UNVERIFIED: Edge probe window not observed; dual-trigger NOT verified'
+        } else {
+            [void][HostProbe]::SetForegroundWindow($edgeHwnd)
+            Start-Sleep -Seconds 1
+            $activateHr = 0
+            $dualProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+            if ($null -eq $dualProfile) {
+                Write-Host ("SMOKE UNVERIFIED: profile activation for dual-trigger probe failed hr=0x{0:X8}" -f $activateHr)
+            } elseif (-not (Wait-PromptState $srvPidDual $false 5000)) {
+                Write-Host 'SMOKE UNVERIFIED: candidate window already visible before dual-trigger probe; baseline not clean'
+            } else {
+                $textEdit = Get-EditByName $edgeHwnd 'qingyan-text'
+                $passEdit = Get-EditByName $edgeHwnd 'qingyan-pass'
+                if ($null -eq $textEdit -or $null -eq $passEdit) {
+                    Write-Host 'SMOKE UNVERIFIED: Edge text/password edits not found via UIA; dual-trigger NOT verified'
+                } else {
+                    # Keyboard positive: ordinary field.
+                    $textEdit.SetFocus()
+                    Start-Sleep -Seconds 1
+                    [DualProbe]::HotkeyDown()
+                    $kbPositive = Wait-PromptState $srvPidDual $true 2500
+                    [DualProbe]::HotkeyUp()
+                    if ($kbPositive) {
+                        Write-Host 'SMOKE OK: Edge ordinary field + Ctrl+Shift+Space showed voice notice prompt (DLL graded Ordinary, hotkey reached Server; no model so no recording)'
+                    } else {
+                        Write-Host 'SMOKE UNVERIFIED: Edge ordinary field + Ctrl+Shift+Space showed no voice prompt; keyboard-positive NOT verified'
+                    }
+                    [void](Wait-PromptState $srvPidDual $false 6000)
+                    # Mouse on ordinary field: no model => gate closed
+                    # by design, native menu, no prompt. Not positive
+                    # evidence; logged so a prompt here (gate taken
+                    # over without a transcriber) is visible.
+                    $pt = $textEdit.GetClickablePoint()
+                    [DualProbe]::RightDownAt([int]$pt.X, [int]$pt.Y)
+                    Start-Sleep -Milliseconds 800
+                    $mousePrompt = [DualProbe]::PromptVisible($srvPidDual)
+                    [DualProbe]::RightUp()
+                    Start-Sleep -Milliseconds 800
+                    $mouseMenu = [DualProbe]::MenuVisible()
+                    Write-Host "SMOKE INFO: Edge ordinary field right long-press (no model): prompt=$mousePrompt nativeMenu=$mouseMenu"
+                    if ($mousePrompt) {
+                        Write-Host 'SMOKE UNVERIFIED: voice prompt appeared on right long-press without a model; mouse gate state unexpected'
+                    }
+                    [HostProbe]::Tap([byte]0x1B) # Esc dismisses context menu
+                    Start-Sleep -Milliseconds 500
+                    [void](Wait-PromptState $srvPidDual $false 6000)
+                    # Keyboard negative: password field.
+                    $passEdit.SetFocus()
+                    Start-Sleep -Seconds 1
+                    $focusedName = $null
+                    try { $focusedName = [System.Windows.Automation.AutomationElement]::FocusedElement.Current.Name } catch {}
+                    if ($focusedName -ne 'qingyan-pass') {
+                        Write-Host "SMOKE UNVERIFIED: password field focus not confirmed via UIA (focused='$focusedName'); keyboard-negative NOT verified"
+                    } else {
+                        [DualProbe]::HotkeyDown()
+                        $passPrompt = Wait-PromptState $srvPidDual $true 2000
+                        [DualProbe]::HotkeyUp()
+                        if ($passPrompt) {
+                            Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on Ctrl+Shift+Space; investigate before trusting B01'
+                        } elseif ($kbPositive) {
+                            Write-Host 'SMOKE OK: Edge password field + Ctrl+Shift+Space showed no voice prompt (same run where ordinary field did)'
+                        } else {
+                            Write-Host 'SMOKE UNVERIFIED: password field showed no prompt but ordinary positive also failed; absence proves nothing'
+                        }
+                        [void](Wait-PromptState $srvPidDual $false 6000)
+                        # Mouse negative: password field, native menu only.
+                        $pt2 = $passEdit.GetClickablePoint()
+                        [DualProbe]::RightDownAt([int]$pt2.X, [int]$pt2.Y)
+                        Start-Sleep -Milliseconds 800
+                        $passMousePrompt = [DualProbe]::PromptVisible($srvPidDual)
+                        [DualProbe]::RightUp()
+                        Start-Sleep -Milliseconds 800
+                        $passMouseMenu = [DualProbe]::MenuVisible()
+                        Write-Host "SMOKE INFO: Edge password field right long-press (no model): prompt=$passMousePrompt nativeMenu=$passMouseMenu"
+                        if ($passMousePrompt) {
+                            Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on right long-press; investigate before trusting B01'
+                        } elseif ($passMouseMenu) {
+                            Write-Host 'SMOKE OK: Edge password field right long-press gave native context menu and no voice prompt (weak: mouse gate closed without model)'
+                        } else {
+                            Write-Host 'SMOKE UNVERIFIED: password field right long-press gave neither menu nor prompt; mouse-negative NOT verified'
+                        }
+                        [HostProbe]::Tap([byte]0x1B)
+                        Start-Sleep -Milliseconds 500
+                    }
+                }
+            }
+        }
+    }
+} catch {
+    Write-Host "SMOKE UNVERIFIED: dual-trigger real-host probe failed: $($_.Exception.Message)"
+    try { [DualProbe]::HotkeyUp(); [DualProbe]::RightUp() } catch {}
+} finally {
+    if ($null -ne $dualProfile) { [HostProbe]::RestoreProfile($dualProfile) }
+    if ($edgeHwnd -ne [IntPtr]::Zero) {
+        [void][WinProbe]::PostMessageW($edgeHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
+        Start-Sleep -Seconds 1
+    }
+    if ($null -ne $edgeProc -and -not $edgeProc.HasExited) {
+        # Only the Edge tree this probe started (own user-data-dir).
+        Start-Process taskkill.exe -ArgumentList '/PID', $edgeProc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+    }
+}
+
 # 6) Settings exe starts and stays up briefly (window check is log-only).
 $set = Start-Process "$InstallDir\qingjian-settings.exe" -PassThru
 Start-Sleep -Seconds 5
@@ -804,10 +1036,10 @@ Start-Sleep -Seconds 2
 Assert (-not (Test-Path "HKLM:\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32")) '64-bit registration removed'
 Assert (-not (Test-Path "$InstallDir\qingjian-server.exe")) 'server exe removed'
 Assert ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) 'server process gone'
-Write-Host 'SMOKE INFO: Explorer F2/Win+R/Notepad-recovery probes above are evidence only on their SMOKE OK lines'
+Write-Host 'SMOKE INFO: Explorer F2/Win+R/Notepad-recovery/dual-trigger probes above are evidence only on their SMOKE OK lines'
 Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (menu dispatch/reopen/Esc checked; icon click not)'
 Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
-Write-Host 'SMOKE UNVERIFIED: browser/Electron ordinary-vs-password field grading + dual voice trigger (installed-server grade gate checked via pipe only)'
-Write-Host 'SMOKE UNVERIFIED: missing-model voice notice prompt window (no mic/model on runner; no-record/no-commit/typing-after checked)'
+Write-Host 'SMOKE UNVERIFIED: Electron ordinary-vs-password grading + mouse-positive voice trigger (needs model; Edge keyboard dual-trigger probe is evidence-only above, pipe grade gate checked)'
+Write-Host 'SMOKE INFO: missing-model voice notice prompt is checked only by the 5f Edge ordinary-field evidence line above'
 Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic + model, real machine)'
 Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/menu-reopen-esc/voice-grade-gate/settings-process/uninstall'
