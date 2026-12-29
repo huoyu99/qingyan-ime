@@ -108,7 +108,7 @@ pub(crate) fn context_private(
     // 非私密作用域且没有任何未知值列表；其余一律未知。
     // 只查折叠起点一处会把本可确知的普通框误判 Unknown
     // （B18），只查选区又可能漏掉边界另一侧的私密声明。
-    let mut ranges = vec![selection.clone()];
+    let mut ranges = Vec::new();
     for anchor in [TF_ANCHOR_START, TF_ANCHOR_END] {
         if let Ok(collapsed) = unsafe { selection.Clone() }
             && unsafe { collapsed.Collapse(ec, anchor) }.is_ok()
@@ -116,6 +116,7 @@ pub(crate) fn context_private(
             ranges.push(collapsed);
         }
     }
+    ranges.push(selection);
     // 指纹按作用域值并集算：同一字段在几个范围上重复声明
     // 同一作用域，指纹不变，不误触发代次递增作废录音。
     let mut union: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
@@ -128,24 +129,24 @@ pub(crate) fn context_private(
                 union.extend(values.iter().copied());
                 match classify_scopes(&values) {
                     ScopeEvidence::Secret => {
-                        return (
-                            Some(true),
-                            scope_fingerprint(&union.iter().copied().collect::<Vec<_>>()),
-                            None,
-                        );
+                        return (Some(true), scope_fingerprint(union.iter().copied()), None);
                     }
                     ScopeEvidence::Ordinary => saw_ordinary = true,
                     ScopeEvidence::Unknown => {
-                        first_unknown.get_or_insert(if values.is_empty() {
-                            ProbeUnknown::EmptyScopeList
-                        } else {
-                            ProbeUnknown::UnknownScopeValue
-                        });
+                        if first_unknown.is_none() {
+                            first_unknown = Some(if values.is_empty() {
+                                ProbeUnknown::EmptyScopeList
+                            } else {
+                                ProbeUnknown::UnknownScopeValue
+                            });
+                        }
                     }
                 }
             }
             Err(reason) => {
-                first_unknown.get_or_insert(reason);
+                if first_unknown.is_none() {
+                    first_unknown = Some(reason);
+                }
             }
         }
     }
@@ -163,11 +164,7 @@ pub(crate) fn context_private(
             )
         )
     {
-        (
-            Some(false),
-            scope_fingerprint(&union.iter().copied().collect::<Vec<_>>()),
-            None,
-        )
+        (Some(false), scope_fingerprint(union.iter().copied()), None)
     } else {
         (None, 0, first_unknown)
     }
@@ -175,10 +172,10 @@ pub(crate) fn context_private(
 
 /// 输入作用域列表指纹：顺序敏感的 FNV-1a，空列表也给非零值
 /// （「查过、作用域为空」与「查不到」在身份上要分开）。
-fn scope_fingerprint(scopes: &[i32]) -> u64 {
+fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for scope in scopes {
-        hash ^= u64::from(*scope as u32);
+        hash ^= u64::from(scope as u32);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash.max(1)

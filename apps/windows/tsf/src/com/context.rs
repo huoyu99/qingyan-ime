@@ -32,5 +32,5 @@ pub(crate) fn keyboard_disabled_state(context: &ITfContext) -> Option<bool> {
 fn flag(manager: &ITfCompartmentMgr, guid: &GUID) -> Option<bool> {
     let compartment = unsafe { manager.GetCompartment(guid) }.ok()?;
     let variant = unsafe { compartment.GetValue() }.ok()?;
-    Some(i32::try_from(&variant).map_or(false, |value| value != 0))
+    Some(i32::try_from(&variant).is_ok_and(|value| value != 0))
 }
