@@ -122,6 +122,14 @@ impl VoiceSession {
         self.transcriber.available()
     }
 
+    /// 空闲时自愈识别方（worker 死了重建）：available 门控挡在
+    /// start 前面，不先 recover 死了就永远唤不起（B18）。
+    pub fn recover_if_idle(&mut self) {
+        if self.phase == Phase::Idle {
+            self.transcriber.recover();
+        }
+    }
+
     /// 这个会话正在录音或等最终结果。
     pub fn is_active_for(&self, session: SessionId) -> bool {
         matches!(
@@ -929,9 +937,11 @@ mod tests {
     /// `stop` 后发 `Stopped`。真麦克风换成可复现的采样源，
     /// 其余全走生产链路：`VoiceSession` 状态机 +
     /// `OfflineTranscriber` + worker + 真模型。
+    type ControlledQueue =
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(Vec<Vec<i16>>, Duration)>>>;
+
     struct ControlledRecorder {
-        queue:
-            std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(Vec<Vec<i16>>, Duration)>>>,
+        queue: ControlledQueue,
         stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     }
 

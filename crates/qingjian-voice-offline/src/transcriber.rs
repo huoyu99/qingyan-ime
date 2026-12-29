@@ -315,6 +315,12 @@ impl OfflineTranscriber {
 }
 
 impl Transcriber for OfflineTranscriber {
+    fn recover(&mut self) {
+        if self.current.is_none() {
+            self.ensure_worker();
+        }
+    }
+
     fn available(&self) -> bool {
         // 线程已结束（崩溃）时报不可用：门控不接管触发，
         // 下次 start / preload 重建后恢复，不假装可用开一段哑录音。
@@ -618,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn dead_worker_reports_unavailable_and_preload_respawns() {
+    fn dead_worker_reports_unavailable_and_recover_respawns() {
         // 模拟 worker 崩溃：线程结束、通道还在。available 必须
         // 报假（门控不接管），preload 必须重建出活线程。
         let mut transcriber = OfflineTranscriber::new(missing_model_dir());
@@ -631,8 +637,8 @@ mod tests {
         }
         assert!(!transcriber.worker_alive(), "worker 应已退出");
         assert!(!transcriber.available());
-        transcriber.preload();
-        assert!(transcriber.worker_alive(), "preload 应重建 worker");
+        transcriber.recover();
+        assert!(transcriber.worker_alive(), "recover 应重建 worker");
     }
 
     #[test]

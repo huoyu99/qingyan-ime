@@ -162,6 +162,7 @@ impl Router {
     /// 目标会话就是模式会话。处理消息与 tick 后调，状态一变门控立刻跟上；
     /// 按下途中门控关了，钩子那边会把那一记恢复原样 / 发松开收尾。
     pub(super) fn sync_mouse_gate(&mut self) {
+        self.voice.recover_if_idle();
         // 键盘触发的语音进行中关鼠标门控：右键照常出菜单，别被钩子吞了
         // 又被来源仲裁忽略。右键自己触发的一段不能关，关了钩子发 Up 掐段。
         let session = if self.voice_trigger == Some(VoiceTrigger::Keyboard) {

@@ -1416,3 +1416,5 @@ Write-Host 'SMOKE UNVERIFIED: physical Ctrl+Shift+Space hotkey + physical right-
 Write-Host 'SMOKE INFO: missing-model voice notice prompt is checked only by the 5f Edge ordinary-field evidence line above'
 Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic + model, real machine)'
 Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/menu-reopen-esc/voice-grade-gate/settings-process/uninstall'
+
+# B18 retrigger package
