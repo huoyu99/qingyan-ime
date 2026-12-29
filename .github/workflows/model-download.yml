@@ -27,11 +27,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
-  QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
   QINGJIAN_UIACCESS: '0'
 
 jobs:
   real-model-download:
+  env:
+      QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
