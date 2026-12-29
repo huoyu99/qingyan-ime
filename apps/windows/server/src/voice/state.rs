@@ -1050,10 +1050,11 @@ mod tests {
             }
         };
 
-        // 1) 正常音量：0.5 秒一块、块间隔 350 ms 喂，留出
-        // Partial 解码时间；浮窗必须出现过真 Partial。
-        let chunks: Vec<Vec<i16>> = speech.chunks(8_000).map(<[i16]>::to_vec).collect();
-        let (prompts, outcome) = run(chunks, Duration::from_millis(350), Duration::from_secs(7));
+        // 1) 正常音量：10 ms 一块（160 采样，与生产录音回调
+        // 同量级）、块间隔 10 ms 实时喂；浮窗必须出现过真
+        // Partial。旧版 0.5 秒大块喂法测不出分块边界问题。
+        let chunks: Vec<Vec<i16>> = speech.chunks(160).map(<[i16]>::to_vec).collect();
+        let (prompts, outcome) = run(chunks, Duration::from_millis(10), Duration::from_secs(8));
         eprintln!("normal-volume prompts: {prompts:?}");
         assert!(
             prompts
@@ -1083,8 +1084,9 @@ mod tests {
         // 有声累计不够 100 ms，浮窗不许出幻听字。
         let mut silence = vec![0i16; SAMPLE_RATE as usize];
         silence[..80].fill(16_384);
+        let silence_chunks: Vec<Vec<i16>> = silence.chunks(160).map(<[i16]>::to_vec).collect();
         let (prompts, outcome) = run(
-            vec![silence],
+            silence_chunks,
             Duration::from_millis(10),
             Duration::from_millis(1500),
         );
@@ -1111,8 +1113,8 @@ mod tests {
             .iter()
             .map(|s| (f64::from(*s) * factor) as i16)
             .collect();
-        let chunks: Vec<Vec<i16>> = quiet.chunks(8_000).map(<[i16]>::to_vec).collect();
-        let (prompts, outcome) = run(chunks, Duration::from_millis(350), Duration::from_secs(7));
+        let chunks: Vec<Vec<i16>> = quiet.chunks(160).map(<[i16]>::to_vec).collect();
+        let (prompts, outcome) = run(chunks, Duration::from_millis(10), Duration::from_secs(8));
         eprintln!("low-volume prompts: {prompts:?} outcome: {outcome:?}");
         match outcome {
             VoiceOutcome::Final { text, .. } => {

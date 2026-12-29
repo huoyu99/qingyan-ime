@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use qingjian_core::{Transcriber, TranscriptEvent};
 
@@ -24,6 +25,39 @@ const AUDIO_FLUSH_SAMPLES: usize = 4_000;
 /// 本侧音频缓冲上限（90 秒）：worker 长时间不收就丢最旧的，
 /// 内存有界，日志计数。
 const AUDIO_BUFFER_CAP: usize = 90 * 16_000;
+
+/// worker 重建失败后的退避：`recover_if_idle` 在每条消息 / 每拍
+/// tick 都可能被调，spawn 持续失败时不能高频重试拖住 Router。
+const SPAWN_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// idle recover 的纯判定：活着不用动；死了但线程还没结束
+/// （通道断了、解码挂着）绝不 join 等它、也不再 spawn 一条
+/// 并行 worker 抢模型内存，等它真结束后的下一拍再重建；
+/// 上次 spawn 失败未过退避期也不重试。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoverDecision {
+    Alive,
+    WaitForExit,
+    Backoff,
+    Respawn,
+}
+
+fn recover_decision(
+    alive: bool,
+    worker_finished: bool,
+    since_spawn_failure: Option<Duration>,
+) -> RecoverDecision {
+    if alive {
+        return RecoverDecision::Alive;
+    }
+    if !worker_finished {
+        return RecoverDecision::WaitForExit;
+    }
+    if since_spawn_failure.is_some_and(|age| age < SPAWN_RETRY_BACKOFF) {
+        return RecoverDecision::Backoff;
+    }
+    RecoverDecision::Respawn
+}
 
 pub struct OfflineTranscriber {
     config: OfflineVoiceConfig,
@@ -51,6 +85,9 @@ pub struct OfflineTranscriber {
     next_session: u64,
     /// 线程开不起来等本地就能定的错误，先攒在这里等 `poll`。
     pending: VecDeque<TranscriptEvent>,
+    /// 上次 spawn 失败时刻：退避期内 recover 不重试（见
+    /// [`SPAWN_RETRY_BACKOFF`]）。
+    last_spawn_failure: Option<Instant>,
 }
 
 impl OfflineTranscriber {
@@ -72,6 +109,7 @@ impl OfflineTranscriber {
             current: None,
             next_session: 1,
             pending: VecDeque::new(),
+            last_spawn_failure: None,
         };
         transcriber.spawn_worker();
         transcriber
@@ -95,11 +133,13 @@ impl OfflineTranscriber {
                 self.commands = Some(command_sender);
                 self.events = events;
                 self.worker = Some(worker);
+                self.last_spawn_failure = None;
             }
             Err(error) => {
                 tracing::error!(%error, "开不了离线语音识别线程");
                 self.commands = None;
                 self.worker = None;
+                self.last_spawn_failure = Some(Instant::now());
             }
         }
     }
@@ -115,17 +155,32 @@ impl OfflineTranscriber {
                 .is_some_and(|worker| worker.is_finished())
     }
 
-    /// worker 死了就重建（join 回收旧线程）：`start` / `preload`
-    /// 共用，一次崩溃不该让语音永久不可用、也不用重启 Server。
+    /// worker 死了就重建：`start` / `preload` / idle recover 共用，
+    /// 一次崩溃不该让语音永久不可用、也不用重启 Server。
+    /// 线程还没结束（通道断了但解码挂着）时绝不 join——join 会把
+    /// Router 线程无限期堵在挂死的解码上；也不并行 spawn 第二条
+    /// worker 抢模型内存。这一拍先报不可用，等它真结束后的下一拍
+    /// recover 再重建。spawn 失败有退避，不高频重试。
     fn ensure_worker(&mut self) {
-        if self.worker_alive() {
-            return;
+        let worker_finished = self
+            .worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished());
+        match recover_decision(
+            self.worker_alive(),
+            worker_finished,
+            self.last_spawn_failure.map(|at| at.elapsed()),
+        ) {
+            RecoverDecision::Alive | RecoverDecision::WaitForExit | RecoverDecision::Backoff => {}
+            RecoverDecision::Respawn => {
+                if let Some(worker) = self.worker.take() {
+                    // 已确认结束，join 只是回收，不会等。
+                    let _ = worker.join();
+                }
+                tracing::warn!("离线语音 worker 已死，重建");
+                self.spawn_worker();
+            }
         }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        tracing::warn!("离线语音 worker 已死，重建");
-        self.spawn_worker();
     }
 
     /// 发一条命令，不阻塞：通道满返回命令本身等重试，
@@ -519,6 +574,7 @@ mod tests {
             current: None,
             next_session: 1,
             pending: VecDeque::new(),
+            last_spawn_failure: None,
         };
         (transcriber, receiver)
     }
@@ -639,6 +695,31 @@ mod tests {
         assert!(!transcriber.available());
         transcriber.recover();
         assert!(transcriber.worker_alive(), "recover 应重建 worker");
+    }
+
+    #[test]
+    fn recover_never_joins_unfinished_worker_and_backs_off_spawn_failure() {
+        // 活着：不动。
+        assert_eq!(recover_decision(true, false, None), RecoverDecision::Alive);
+        // 通道断了但线程没结束（解码挂着）：不 join、不并行 spawn。
+        assert_eq!(
+            recover_decision(false, false, None),
+            RecoverDecision::WaitForExit
+        );
+        // 线程已结束且没失败过：重建。
+        assert_eq!(
+            recover_decision(false, true, None),
+            RecoverDecision::Respawn
+        );
+        // spawn 刚失败：退避期内不重试，过了退避才重试。
+        assert_eq!(
+            recover_decision(false, true, Some(Duration::from_secs(1))),
+            RecoverDecision::Backoff
+        );
+        assert_eq!(
+            recover_decision(false, true, Some(SPAWN_RETRY_BACKOFF)),
+            RecoverDecision::Respawn
+        );
     }
 
     #[test]

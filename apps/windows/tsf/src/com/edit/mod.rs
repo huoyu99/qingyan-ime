@@ -12,6 +12,6 @@ pub(crate) use self::selection::request_selection;
 pub(crate) use self::surrounding::{InputContext, input_context};
 pub(crate) use self::update::{request_pair_backspace, request_update};
 pub(crate) use self::voice_anchor::{
-    clear_privacy_probe, note_server_protocol, privacy_probe_fresh, request_privacy_probe,
-    request_voice_anchor,
+    clear_privacy_probe, note_server_protocol, privacy_probe_diagnostic, privacy_probe_fresh,
+    request_privacy_probe, request_voice_anchor,
 };

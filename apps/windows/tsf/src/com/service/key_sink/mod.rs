@@ -58,15 +58,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         // VK_END，只有后者带标志），见 VoiceHotkey::is_main_key。
         // 热键命中先记下击键上下文再定级：pic 是这一刻的权威字段，
         // 记下的旧上下文（同文档上一个字段）探针缓存不能判它。
-        if !self.shared.is_private()
-            && self
-                .voice_hotkey()
-                .is_some_and(|hotkey| hotkey.matches(&event, is_extended(lparam)))
-            && pic.ok().is_ok_and(|context| {
-                self.note_key_context(context);
-                self.editable_focus()
-            })
-        {
+        if self.voice_hotkey_decision(&pic, &event, is_extended(lparam), "test") {
             return Ok(TRUE);
         }
         if let Some(eat) = self
@@ -109,14 +101,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(TRUE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
-        if !self.shared.is_private()
-            && let Some(hotkey) = self
-                .voice_hotkey()
-                .filter(|hotkey| hotkey.matches(&event, is_extended(lparam)))
-            && pic.ok().is_ok_and(|context| {
-                self.note_key_context(context);
-                self.editable_focus()
-            })
+        if let Some(hotkey) = self.voice_hotkey()
+            && hotkey.matches(&event, is_extended(lparam))
+            && self.voice_hotkey_decision(&pic, &event, is_extended(lparam), "down")
         {
             self.press_voice_key(&pic, hotkey);
             return Ok(TRUE);
@@ -304,6 +291,51 @@ impl TextService_Impl {
             }
         }
         disabled
+    }
+
+    /// 语音热键这一记吃不吃，并记脱敏诊断事件（B18 链路定位）：
+    /// 热键命中时记 grade / generation / 探针结果与原因；缺省组合
+    /// 到达但 Server 没下发触发键时也记一条，分清 synthetic 键
+    /// 没到 TSF、设置没下发、字段 Unknown 三种断点。不记键内容
+    /// 之外的任何用户数据（组合本身是配置，不是输入内容）。
+    fn voice_hotkey_decision(
+        &self,
+        pic: &Ref<ITfContext>,
+        event: &KeyEvent,
+        extended: bool,
+        stage: &str,
+    ) -> bool {
+        let Some(hotkey) = self.voice_hotkey() else {
+            if is_default_voice_combo(event) {
+                log(&format!(
+                    "voice hotkey {stage}: default combo reached TSF but no hotkey issued by server (settings not delivered or voice disabled)"
+                ));
+            }
+            return false;
+        };
+        if !hotkey.matches(event, extended) {
+            return false;
+        }
+        if self.shared.is_private() {
+            log(&format!(
+                "voice hotkey {stage}: matched but shared private flag set, not eaten"
+            ));
+            return false;
+        }
+        let Ok(context) = pic.ok() else {
+            log(&format!(
+                "voice hotkey {stage}: matched but no context, not eaten"
+            ));
+            return false;
+        };
+        self.note_key_context(context);
+        let (grade, generation) = self.field_grade();
+        let eat = grade == qingjian_platform::protocol::FieldGrade::Ordinary;
+        log(&format!(
+            "voice hotkey {stage}: matched grade={grade:?} generation={generation} eat={eat} {}",
+            crate::com::edit::privacy_probe_diagnostic(context)
+        ));
+        eat
     }
 
     /// Server 下发的语音触发键；语音关 / 没配时为 `None`，DLL 不吃这个组合。
@@ -847,6 +879,13 @@ impl TextService_Impl {
             (Next::Abort, _) => false,
         }
     }
+}
+
+/// 缺省语音组合 Ctrl+Shift+Space（只用于诊断日志：组合到达
+/// TSF 但 Server 没下发触发键时定位设置下发断点）。
+fn is_default_voice_combo(event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    event.virtual_key == VK_SPACE.0 as u32 && m.ctrl && m.shift && !m.alt && !m.win
 }
 
 fn is_shift(vk: u32) -> bool {

@@ -271,13 +271,6 @@ impl TextService_Impl {
         }
     }
 
-    /// 这一刻光标在确知普通的可编辑输入框里（见 [`Self::field_grade`]）：
-    /// 桌面空白、网页非输入区、查不到作用域、组句中但探针未确知，
-    /// 都报假，Server 门控不开、键盘触发不吃。
-    pub(super) fn editable_focus(&self) -> bool {
-        self.field_grade().0 == FieldGrade::Ordinary
-    }
-
     /// 字段三级 + 代次：只有探针确知输入作用域非私密才 `Ordinary`；
     /// 私密作用域 / 禁键盘 / 已知私密是 `Private`；查不到作用域
     /// （记事本等）、探针没回来、没上下文、非前台、排除宿主都是
@@ -288,6 +281,23 @@ impl TextService_Impl {
     /// 指纹，见 `com::field`）递增：同一 `ITfContext` 被不同字段
     /// 复用时身份仍会变；焦点 / 上下文栈变化另有及时失效。
     pub(super) fn field_grade(&self) -> (FieldGrade, u64) {
+        let (grade, generation) = self.field_grade_inner();
+        // 脱敏诊断事件：等级 / 代次变化才记（轮询每拍不刷屏），
+        // 与探针原因日志、热键判定日志拼同一条链。只记状态。
+        thread_local! {
+            static LAST_LOGGED: std::cell::Cell<Option<(FieldGrade, u64)>> =
+                const { std::cell::Cell::new(None) };
+        }
+        LAST_LOGGED.with(|slot| {
+            if slot.get() != Some((grade, generation)) {
+                slot.set(Some((grade, generation)));
+                log(&format!("field grade={grade:?} generation={generation}"));
+            }
+        });
+        (grade, generation)
+    }
+
+    fn field_grade_inner(&self) -> (FieldGrade, u64) {
         use crate::com::field::{FieldIdentity, grade_from_probe, observe};
 
         // 桌面（Explorer）与终端（PowerShell / Windows Terminal 等）也有

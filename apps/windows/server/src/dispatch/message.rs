@@ -72,14 +72,23 @@ impl Router {
                 // （切到另一个字段）或非确知普通（私密 / 未知）立即
                 // 作废，同 SyncMode 逻辑；必须在 handle_poll 取待上屏
                 // 文本之前，迟到文本才不会赶在作废前被这一拍交付出去。
+                let prev_generation = self
+                    .sessions
+                    .get(&session)
+                    .map_or(0, |info| info.generation);
                 self.note_field_report(session, grade, generation);
-                // Poll 期不发 SyncMode：确知普通这一拍本身就是
-                // 可编辑真值（DLL 侧 editable 即 grade==Ordinary），
-                // 刷新新鲜期。否则长录音后 editable 停在开录前，
-                // 交付后立刻再长按赶在 SyncMode 恢复前会被判过期
-                // 丢弃（B18 多次长按概率唤不起）。Unknown/Private
-                // 不刷新，门控照旧关。
-                if grade == qingjian_platform::protocol::FieldGrade::Ordinary {
+                // Poll 期不发 SyncMode：同代次确知普通这一拍本身
+                // 就是可编辑真值（DLL 侧 grade==Ordinary 只在前台
+                // 且探针 700 ms 内确知非私密时成立），刷新新鲜期。
+                // 否则长录音后 editable 停在开录前，交付后立刻再
+                // 长按赶在 SyncMode 恢复前会被判过期丢弃（B18）。
+                // 跨代次（换字段）的 Ordinary 不刷新：新字段证据
+                // 不能给旧字段延寿、也不能凭一拍 Poll 立刻放行，
+                // 等 SyncMode 同代次确认。Unknown/Private 不刷新。
+                if grade == qingjian_platform::protocol::FieldGrade::Ordinary
+                    && prev_generation != 0
+                    && prev_generation == generation
+                {
                     self.note_editable(session, true);
                 }
                 self.note_ime_activity();

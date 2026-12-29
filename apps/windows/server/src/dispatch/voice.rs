@@ -46,6 +46,12 @@ const PROMPT_RESHOW: Duration = Duration::from_millis(3_000);
 /// 对着没提示的录音说话。键盘触发锚点随按下就来，不走这条等待。
 const PROMPT_ANCHOR_WAIT: Duration = Duration::from_millis(600);
 
+/// Finishing 期间记下的再触发最长保留多久：交付后开新段靠它，
+/// 但按下证据不能无限期延寿——收尾异常拖过这个时长，用户多半
+/// 已松开 / 切走，旧按下作废，松开重按即可。长录音收尾解码
+/// 正常远短于它。
+const RETRIGGER_MAX_AGE: Duration = Duration::from_secs(30);
+
 /// 这一段语音是哪条路触发的：键盘与右键同时按住时，先开始的那条说了算，
 /// 另一条的按下 / 松开都忽略，免得右键松开把键盘录着的一段掐掉（反之亦然）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,7 +345,7 @@ impl Router {
         if self
             .voice_retrigger
             .as_ref()
-            .is_some_and(|(owner, _, _)| *owner == session)
+            .is_some_and(|(owner, _, _, _, _)| *owner == session)
         {
             self.voice_retrigger = None;
         }
@@ -380,6 +386,10 @@ impl Router {
         let field_changed = prev_generation != 0 && generation != prev_generation;
         let not_ordinary = grade != FieldGrade::Ordinary;
         let voice_here = self.voice.is_active_for(session)
+            || self
+                .voice_retrigger
+                .as_ref()
+                .is_some_and(|(owner, _, _, _, _)| *owner == session)
             || self
                 .voice_pending
                 .as_ref()
@@ -424,6 +434,25 @@ impl Router {
             && self.field_class(session, None) == FieldClass::Ordinary
     }
 
+    /// 记一记 Finishing 期间的再触发：绑定当前字段代次与按下
+    /// 时刻，交付时复核（见 `advance_voice`）。代次取开录绑定
+    /// 的那一份，没有绑定时取会话当前上报。
+    fn note_retrigger(
+        &mut self,
+        session: SessionId,
+        source: VoiceTrigger,
+        rect: Option<ScreenRect>,
+    ) {
+        let generation = match self.voice_field {
+            Some((owner, generation)) if owner == session => generation,
+            _ => self
+                .sessions
+                .get(&session)
+                .map_or(0, |info| info.generation),
+        };
+        self.voice_retrigger = Some((session, source, rect, generation, Instant::now()));
+    }
+
     /// 触发按下 / 抬起：DLL 协议 `VoiceKey` 与右键长按钩子共用这一条。
     /// 已在语音中的会话再收到按下，是 DLL 量到光标后补发的锚点更新，
     /// 只换浮窗锚点，不重复走开录音（组句前缀已交回过，不能再交一次）。
@@ -456,6 +485,9 @@ impl Router {
         if down && !anchor_only {
             // 定位误触发报告（左键双击弹提示等）：每记真实触发按下记
             // 来源 / 会话 / 宿主，不记文本与音频。锚点补发不记（常规路径）。
+            // 脱敏诊断事件：只记状态，不记文本 / 路径。CI 烟测靠它
+            // 分清触发到达 Server 后卡在哪一段（等级 / 代次 / 模式
+            // 会话 / 识别可用），与 DLL 侧 hotkey 判定日志对齐。
             tracing::info!(
                 ?session,
                 ?source,
@@ -465,7 +497,14 @@ impl Router {
                     .and_then(|info| info.app.as_deref())
                     .unwrap_or_default(),
                 available = self.voice.available(),
-                "语音触发按下"
+                grade = ?self.sessions.get(&session).map(|info| info.grade),
+                generation = self
+                    .sessions
+                    .get(&session)
+                    .map_or(0, |info| info.generation),
+                mode_session = ?self.mode_session,
+                ime_active = self.ime_active,
+                "voice trigger down received"
             );
         }
         if down {
@@ -509,7 +548,7 @@ impl Router {
                 // 按住，交付后立刻开新一段（见 advance_voice），不吞话。
                 // 录音中的重复按下（自动重复）不记。
                 if self.voice_trigger == Some(source) && self.voice.is_finishing_for(session) {
-                    self.voice_retrigger = Some((session, source, rect));
+                    self.note_retrigger(session, source, rect);
                     tracing::debug!(?session, ?source, "收尾期间再按下，交付后立即开新段");
                 }
                 // 已在语音中：只有同一条触发路、同一会话的重复按下才更新锚点；
@@ -544,7 +583,7 @@ impl Router {
             if self
                 .voice_retrigger
                 .as_ref()
-                .is_some_and(|(owner, trigger, _)| *owner == session && *trigger == source)
+                .is_some_and(|(owner, trigger, _, _, _)| *owner == session && *trigger == source)
             {
                 self.voice_retrigger = None;
             }
@@ -696,6 +735,10 @@ impl Router {
             {
                 self.voice.set_status(reason.clone());
                 self.voice_notice = Some((reason, Instant::now() + Duration::from_secs(3)));
+                tracing::info!(
+                    ?session,
+                    "voice notice set: recognizer unavailable, prompt pending anchor"
+                );
                 // 先等光标锚点补发再显示，免得先贴鼠标再跳光标（真机）；
                 // 超时没补发用退路锚点显示，同右键浮窗等待。
                 self.voice_prompt_anchor_wait = Some(Instant::now());
@@ -726,6 +769,10 @@ impl Router {
                 let status = status.to_owned();
                 self.voice_notice = Some((status, Instant::now() + Duration::from_secs(3)));
                 self.voice_prompt_anchor_wait = Some(Instant::now());
+                tracing::info!(
+                    ?session,
+                    "voice notice set: recording failed to start, prompt pending anchor"
+                );
             }
             if let Some(text) = prefix {
                 // 没开始成（录音开不起来）：落定的拼音照样交回，别丢字。
@@ -765,7 +812,7 @@ impl Router {
                         if self.voice_trigger == Some(VoiceTrigger::Mouse)
                             && self.voice.is_finishing_for(session)
                         {
-                            self.voice_retrigger = Some((session, VoiceTrigger::Mouse, Some(rect)));
+                            self.note_retrigger(session, VoiceTrigger::Mouse, Some(rect));
                             tracing::info!(?session, "收尾期间再按下门控暂不成立，记再触发待复核");
                         } else {
                             tracing::info!(?session, "右键长按触发时无可编辑焦点，丢弃不录音");
@@ -850,11 +897,29 @@ impl Router {
         // Finishing 期间又按下且交付这一刻仍按住：立即开新一段，
         // 用户这句话不吞。开不成（私密 / 焦点已走）记日志收尾，
         // 浮窗不显示，用户松开重按即可。
-        if let Some((session, source, rect)) = self.voice_retrigger.take() {
-            if rect.is_some() {
-                self.voice_prompt_rect = rect;
+        if let Some((session, source, rect, generation, pressed_at)) = self.voice_retrigger.take() {
+            // 再触发绑定复核：按下后换了字段（代次变）或按下证据
+            // 过期，旧按下不许在新字段延寿开录；等级 / 模式会话 /
+            // 活跃标记由 voice_key_down_checked 再判一道。
+            let generation_ok = self
+                .sessions
+                .get(&session)
+                .is_some_and(|info| info.generation == generation);
+            if !generation_ok || pressed_at.elapsed() > RETRIGGER_MAX_AGE {
+                tracing::info!(
+                    ?session,
+                    ?source,
+                    generation,
+                    generation_ok,
+                    age_ms = pressed_at.elapsed().as_millis(),
+                    "voice retrigger dropped: field changed or press expired"
+                );
+            } else {
+                if rect.is_some() {
+                    self.voice_prompt_rect = rect;
+                }
+                self.voice_key_down_checked(session, None, true);
             }
-            self.voice_key_down_checked(session, None, true);
             if self.voice.is_active_for(session) {
                 self.voice_trigger = Some(source);
                 // 右键再触发的新段同样先等光标锚点；这一段 voice_active
@@ -889,7 +954,7 @@ impl Router {
         if self
             .voice_retrigger
             .as_ref()
-            .is_some_and(|(owner, _, _)| *owner == session)
+            .is_some_and(|(owner, _, _, _, _)| *owner == session)
         {
             self.voice_retrigger = None;
         }
@@ -1386,6 +1451,41 @@ mod tests {
             generation: 1,
         });
         assert!(!router.mouse_gate_eligible(session));
+        // 跨代次 Poll Ordinary 不刷新：新字段的普通证据不能给旧
+        // 字段延寿，也不能凭一拍 Poll 就让新字段立刻可触发，
+        // 等 SyncMode 同代次确认。
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(30)) {
+            router.sessions.get_mut(&session).unwrap().editable = Some(past);
+        }
+        let _ = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Ordinary,
+            generation: 2,
+        });
+        assert!(
+            !router.mouse_gate_eligible(session),
+            "generation-changed Poll must not refresh editable"
+        );
+    }
+
+    #[test]
+    fn retrigger_is_cancelled_when_field_generation_changes() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+
+        // Finishing 期间记下的再触发绑定旧代次；字段换代次的
+        // Poll 一到必须清掉，交付后不许在新字段开录。
+        let (mut router, session) = router_with("chrome.exe");
+        router.note_retrigger(session, VoiceTrigger::Keyboard, None);
+        assert!(router.voice_retrigger.is_some());
+        let _ = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Ordinary,
+            generation: 2,
+        });
+        assert!(
+            router.voice_retrigger.is_none(),
+            "generation change must cancel pending retrigger"
+        );
     }
 
     #[test]

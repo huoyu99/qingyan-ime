@@ -239,10 +239,18 @@ pub struct Router {
     /// 不靠 Poll / SyncMode 的作废时序兜底。段结束 / 作废时清。
     voice_field: Option<(SessionId, u64)>,
 
-    /// Finishing 期间又按下并仍按住的触发（会话、来源、锚点）：
-    /// 这一段交付后若还按住，立刻开新一段，不吞掉用户这句话；
-    /// 期间松开就清掉（见 `dispatch::voice`）。
-    voice_retrigger: Option<(SessionId, voice::VoiceTrigger, Option<ScreenRect>)>,
+    /// Finishing 期间又按下并仍按住的触发（会话、来源、锚点、
+    /// 绑定字段代次、按下时刻）：这一段交付后若还按住、代次没变
+    /// 且没过期，立刻开新一段，不吞掉用户这句话；期间松开、换
+    /// 字段或过期就清掉，绝不凭旧按下在新字段无条件延寿开录
+    /// （见 `dispatch::voice`）。
+    voice_retrigger: Option<(
+        SessionId,
+        voice::VoiceTrigger,
+        Option<ScreenRect>,
+        u64,
+        Instant,
+    )>,
 
     /// `configure_voice` 上次真正装配的 `[voice]`；与新配置及用户目录
     /// 都没变时早退，不重构造识别方、不作废正在进行的一段。不能拿

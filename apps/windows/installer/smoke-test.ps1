@@ -60,6 +60,40 @@ function Get-ServerPidList {
     return ,@(Get-Process qingjian-server -ErrorAction SilentlyContinue |
         ForEach-Object { [uint32]$_.Id })
 }
+# Expected committed candidate text, built by joining chars.
+# [string]::Concat([char]a, [char]b, ...) throws on the readback
+# path in Windows PowerShell (install #10 line 768), so never use
+# Concat with char arguments in this script.
+$expectNihao = -join @([char]0x4F60, [char]0x597D)
+# Desanitized diagnostic log tail: only state-event lines matching
+# the voice-chain allowlist, paths/user profile stripped, capped.
+# Never dumps raw logs (they may contain typed text at debug level).
+function Write-DiagnosticLogTail([string]$Stage) {
+    try {
+        $logDir = Join-Path $env:LOCALAPPDATA 'Qingjian\logs'
+        $today = Get-Date -Format 'yyyy-MM-dd'
+        foreach ($prefix in 'tsf','server') {
+            $file = Join-Path $logDir "$prefix.$today.log"
+            if (-not (Test-Path $file)) {
+                Write-Host "SMOKE INFO: diag stage=$Stage $prefix log not present"
+                continue
+            }
+            $lines = @(Get-Content $file -Tail 400 -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=' } |
+                Select-Object -Last 40)
+            Write-Host "SMOKE INFO: diag stage=$Stage $prefix log matched $($lines.Count) state-event lines"
+            foreach ($line in $lines) {
+                $clean = $line -replace [regex]::Escape($env:USERPROFILE), '<userprofile>'
+                $clean = $clean -replace [regex]::Escape($env:LOCALAPPDATA), '<localappdata>'
+                $clean = $clean -replace [regex]::Escape($env:APPDATA), '<appdata>'
+                if ($clean.Length -gt 300) { $clean = $clean.Substring(0,300) }
+                Write-Host "SMOKE DIAG: $clean"
+            }
+        }
+    } catch {
+        Write-Host "SMOKE INFO: diag stage=$Stage log tail failed: $(Format-ProbeError $_)"
+    }
+}
 function Send-Frame($Pipe, [string]$Json) {
     $body = [Text.Encoding]::UTF8.GetBytes($Json)
     $len = [BitConverter]::GetBytes([uint32]$body.Length)
@@ -140,6 +174,31 @@ public static class TsfProbe {
 '@
 $hr = [TsfProbe]::CreateAndQuery($Clsid, '{AA80E7F7-2021-11D2-93E0-0060B067B86E}')
 Assert ($hr -eq 0) ("TSF DLL CoCreateInstance + QI ITfTextInputProcessor hr=0x{0:X8}" -f $hr)
+
+# 3c) Diagnostic config: fresh runner only. Debug log level makes
+# the TSF DLL write its desanitized state-event log (hotkey
+# decision, probe result/reason, generation) and the Server log
+# the VoiceKey/notice chain, so a synthetic-hotkey failure is
+# locatable from CI output. Never overwrite an existing config:
+# on a developer machine this probe must not touch user settings.
+$smokeConfig = Join-Path $env:APPDATA 'Qingjian\config.toml'
+if (Test-Path $smokeConfig) {
+    Write-Host 'SMOKE INFO: existing config.toml present; diagnostic debug config NOT written'
+} else {
+    New-Item -ItemType Directory -Force -Path (Split-Path $smokeConfig) | Out-Null
+    Set-Content -Path $smokeConfig -Encoding ASCII -Value @'
+[general]
+log_level = "debug"
+input_log = false
+input_log_migrated = true
+[voice]
+enabled = true
+provider = "offline"
+mouse_trigger = true
+hotkey = "control+shift+space"
+'@
+    Write-Host 'SMOKE INFO: diagnostic config written (log_level=debug, voice hotkey explicit, input_log off)'
+}
 
 # 4) Explicit Server start (silent install does not start it by design).
 $before = Get-Process qingjian-server -ErrorAction SilentlyContinue
@@ -712,7 +771,7 @@ public static class HostProbe {
                         # Exact expected candidate, bounded readback,
                         # and the candidate profile still active:
                         # all three, or it is not evidence.
-                        if ($readOk -and $stillActive -and $null -ne $hostText -and $hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
+                        if ($readOk -and $stillActive -and $null -ne $hostText -and $hostText.Trim() -eq $expectNihao) {
                             Write-Host 'SMOKE OK: real Notepad host committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
                             # 5d2) Server kill + host recovery: kill the
                             # installed Server under the live Notepad
@@ -765,7 +824,7 @@ public static class HostProbe {
                                                 $hostText2 = $null
                                                 $readOk2 = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$hostText2)
                                                 $pidsAfter = Get-ServerPidList
-                                                $expect2 = [string]::Concat([char]0x4F60, [char]0x597D, [char]0x4F60, [char]0x597D)
+                                                $expect2 = $expectNihao + $expectNihao
                                                 $text2 = if ($null -eq $hostText2) { $null } else { $hostText2.Trim() }
                                                 Write-Host "SMOKE INFO: recovery stage=$stage readOk=$readOk2 textLen=$(if ($null -ne $text2) { $text2.Length } else { -1 }) serverPids=$($pidsAfter -join ',') pidBefore=$pidBefore"
                                                 if ($readOk2 -and $null -ne $text2 -and $text2 -eq $expect2 -and
@@ -832,7 +891,6 @@ function Get-FocusedValue {
         return $null
     } catch { return $null }
 }
-$expectNihao = [string]::Concat([char]0x4F60, [char]0x597D)
 # Explorer F2 rename probe (real shell host). Typing starts only
 # after the rename Edit is proven focused with the probe file name
 # in it; otherwise the observed focus is logged and the probe is
@@ -901,8 +959,16 @@ try {
                     $focused = Get-FocusedElementSafe
                     $beforeRename = Get-ElementValue $focused
                     Write-Host "SMOKE INFO: Explorer F2 attempt $attempt focused=$(Format-ElementInfo $focused)"
-                    if ($null -ne $focused -and
-                        $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
+                    # Real focus here is UIRenameTextElement
+                    # (ControlType.Pane) on current Windows, not
+                    # Edit (install #10): accept Edit, or that
+                    # exact rename element class, only with
+                    # keyboard focus and the probe name as value.
+                    $isRenameField = ($null -ne $focused -and $focused.Current.HasKeyboardFocus -and
+                        ($focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -or
+                         ($focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Pane -and
+                          $focused.Current.ClassName -eq 'UIRenameTextElement')))
+                    if ($isRenameField -and
                         $null -ne $beforeRename -and $beforeRename.Contains('probe')) {
                         $renameReady = $true
                         break
@@ -911,7 +977,7 @@ try {
                     Start-Sleep -Milliseconds 500
                 }
                 if (-not $renameReady) {
-                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename Edit with probe name never took focus; typing NOT attempted, NOT verified'
+                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename field (Edit or UIRenameTextElement Pane) with probe name never took focus; typing NOT attempted, NOT verified'
                 } else {
                     Type-NihaoCommit
                     $focusedAfter = Get-FocusedElementSafe
@@ -977,22 +1043,48 @@ try {
         } else {
             try {
                 Add-UiaTypes
-                $edits = Get-DescendantsByType $runHwnd ([System.Windows.Automation.ControlType]::Edit)
-                Write-Host "SMOKE INFO: Run dialog Edit descendants=$($edits.Count)"
+                # The Run dialog combo may expose no Edit
+                # descendant at all (install #10): candidates are
+                # Edit and ComboBox descendants, plus the already
+                # focused element when it carries a readable value.
+                $edits = @(Get-DescendantsByType $runHwnd ([System.Windows.Automation.ControlType]::Edit)) +
+                         @(Get-DescendantsByType $runHwnd ([System.Windows.Automation.ControlType]::ComboBox))
+                Write-Host "SMOKE INFO: Run dialog Edit/ComboBox descendants=$($edits.Count)"
                 foreach ($e in $edits) { Write-Host "SMOKE INFO: Run dialog edit candidate $(Format-ElementInfo $e)" }
-                $runEdit = if ($edits.Count -ge 1) { $edits[0] } else { $null }
-                if ($null -eq $runEdit) {
-                    Write-Host 'SMOKE UNVERIFIED: Run dialog has no UIA Edit descendant; typing NOT attempted, NOT verified'
-                } else {
-                    try { $runEdit.SetFocus() } catch { Write-Host "SMOKE INFO: Run edit SetFocus failed: $(Format-ProbeError $_)" }
+                $runEdit = $null
+                foreach ($cand in $edits) {
+                    try { $cand.SetFocus() } catch { Write-Host "SMOKE INFO: Run candidate SetFocus failed: $(Format-ProbeError $_)" }
                     Start-Sleep -Milliseconds 500
+                    $candFocused = Get-FocusedElementSafe
+                    # After SetFocus the real text element may be
+                    # a child Edit of the combo: prefer the focused
+                    # element itself when it has a readable value.
+                    if ($null -ne $candFocused -and $candFocused.Current.HasKeyboardFocus -and
+                        $null -ne (Get-ElementValue $candFocused)) {
+                        $runEdit = $candFocused
+                        break
+                    }
+                    if ($cand.Current.HasKeyboardFocus -and $null -ne (Get-ElementValue $cand)) {
+                        $runEdit = $cand
+                        break
+                    }
+                }
+                if ($null -eq $runEdit) {
+                    $alreadyFocused = Get-FocusedElementSafe
+                    if ($null -ne $alreadyFocused -and $alreadyFocused.Current.HasKeyboardFocus -and
+                        $null -ne (Get-ElementValue $alreadyFocused)) {
+                        $runEdit = $alreadyFocused
+                    }
+                }
+                if ($null -eq $runEdit) {
+                    Write-Host 'SMOKE UNVERIFIED: Run dialog has no focusable Edit/ComboBox with readable value; typing NOT attempted, NOT verified'
+                } else {
                     $focused = Get-FocusedElementSafe
-                    $editFocused = ($null -ne $focused -and
-                        $focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -and
-                        $runEdit.Current.HasKeyboardFocus)
+                    $editFocused = ($runEdit.Current.HasKeyboardFocus -and
+                        $null -ne (Get-ElementValue $runEdit))
                     Write-Host "SMOKE INFO: Run dialog after SetFocus editFocused=$editFocused focused=$(Format-ElementInfo $focused)"
                     if (-not $editFocused) {
-                        Write-Host 'SMOKE UNVERIFIED: Run dialog Edit did not take keyboard focus; typing NOT attempted, NOT verified'
+                        Write-Host 'SMOKE UNVERIFIED: Run dialog text element did not take keyboard focus; typing NOT attempted, NOT verified'
                     } else {
                         $beforeRun = Get-ElementValue $runEdit
                         if ($null -ne $beforeRun -and $beforeRun.Length -gt 0) {
@@ -1284,13 +1376,23 @@ try {
                     } elseif ($null -eq $baselineVal -or $baselineVal.Length -ne 0) {
                         Write-Host "SMOKE UNVERIFIED: Edge ordinary field baseline not empty/readable (value='$baselineVal'); keyboard-positive NOT verified"
                     } else {
-                        [DualProbe]::HotkeyDown()
-                        $promptSeen = Wait-PromptState $srvPidDual $true 2500
-                        $promptInfo = [DualProbe]::PromptInfo($srvPidDual)
-                        [DualProbe]::HotkeyUp()
-                        $afterVal = Get-ElementValue $textEdit
-                        $postOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'keyboard-ordinary-after'
-                        Write-Host "SMOKE INFO: dual ordinary synthetic hotkey promptSeen=$promptSeen prompt='$promptInfo' fieldValueAfter='$afterVal'"
+                        # Up to 3 attempts, 1 s apart: separates
+                        # 'probe had not landed on first press'
+                        # from 'field grades Unknown every time'.
+                        $promptSeen = $false; $promptInfo = ''; $afterVal = $null; $postOk = $false
+                        foreach ($attempt in 1..3) {
+                            [DualProbe]::HotkeyDown()
+                            $promptSeen = Wait-PromptState $srvPidDual $true 2500
+                            $promptInfo = [DualProbe]::PromptInfo($srvPidDual)
+                            [DualProbe]::HotkeyUp()
+                            $afterVal = Get-ElementValue $textEdit
+                            $postOk = Test-DualPreconditions $edgeHwnd $srvPidDual "keyboard-ordinary-after-$attempt"
+                            Write-Host "SMOKE INFO: dual ordinary synthetic hotkey attempt=$attempt promptSeen=$promptSeen prompt='$promptInfo' fieldValueAfter='$afterVal'"
+                            if ($promptSeen) { break }
+                            [void](Wait-PromptState $srvPidDual $false 3000)
+                            $textEdit.SetFocus()
+                            Start-Sleep -Seconds 1
+                        }
                         if ($promptSeen -and $postOk -and $null -ne $afterVal -and $afterVal.Length -eq 0) {
                             $kbPositive = $true
                             Write-Host 'SMOKE OK: Edge ordinary field + synthetic (injected) Ctrl+Shift+Space showed voice notice prompt from same Server pid (DLL graded Ordinary, hotkey eaten and reached Server; no model so no recording; not physical-key evidence)'
@@ -1387,6 +1489,10 @@ try {
         Start-Process taskkill.exe -ArgumentList '/PID', $edgeProc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
     }
 }
+
+# Diagnostic state-event tail for the whole dual-trigger chain:
+# TSF hotkey decision + probe reason, Server VoiceKey + notice.
+Write-DiagnosticLogTail 'after-dual-trigger'
 
 # 6) Settings exe starts and stays up briefly (window check is log-only).
 $set = Start-Process "$InstallDir\qingjian-settings.exe" -PassThru

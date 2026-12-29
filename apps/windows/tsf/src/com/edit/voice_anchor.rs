@@ -41,6 +41,12 @@ thread_local! {
 
     /// 探针在途去重的单调时钟起点（只算差值，不读墙钟）。
     static PROBE_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+
+    /// 最近一次探针的脱敏诊断（上下文裸指针, 时刻, 结果, 原因,
+    /// 指纹）：热键命中时记进日志，分清 synthetic 键没到 TSF、
+    /// 设置没下发、还是字段判 Unknown（及哪一步断的）。
+    static PROBE_DIAGNOSTIC: Cell<Option<(isize, Instant, Option<bool>, Option<&'static str>, u64)>> =
+        const { Cell::new(None) };
 }
 
 fn probe_now_ms() -> u64 {
@@ -81,6 +87,15 @@ pub(crate) fn privacy_probe_fresh(
 }
 
 fn note_privacy_probe(context: &ITfContext, result: Option<bool>, fingerprint: u64) {
+    note_privacy_probe_with_reason(context, result, fingerprint, None);
+}
+
+fn note_privacy_probe_with_reason(
+    context: &ITfContext,
+    result: Option<bool>,
+    fingerprint: u64,
+    reason: Option<&'static str>,
+) {
     use windows::core::Interface;
     PRIVACY_PROBE.with(|slot| {
         slot.set(Some((
@@ -90,12 +105,47 @@ fn note_privacy_probe(context: &ITfContext, result: Option<bool>, fingerprint: u
             fingerprint,
         )))
     });
+    PROBE_DIAGNOSTIC.with(|slot| {
+        slot.set(Some((
+            context.as_raw() as isize,
+            Instant::now(),
+            result,
+            reason,
+            fingerprint,
+        )))
+    });
+}
+
+/// 这个上下文最近一次探针的脱敏诊断串（热键判定日志用）：
+/// 结果分 ordinary/private/unknown，原因只记分类标签，
+/// 指纹只记有无，不记作用域原文与任何用户内容。
+pub(crate) fn privacy_probe_diagnostic(context: &ITfContext) -> String {
+    use windows::core::Interface;
+    PROBE_DIAGNOSTIC.with(|slot| match slot.get() {
+        Some((raw, at, result, reason, fingerprint))
+            if raw == context.as_raw() as isize =>
+        {
+            let result = match result {
+                Some(false) => "ordinary-scope",
+                Some(true) => "private-scope",
+                None => "unknown",
+            };
+            format!(
+                "probe_result={result} probe_reason={} probe_age_ms={} scope_fingerprint_present={}",
+                reason.unwrap_or("none"),
+                at.elapsed().as_millis(),
+                fingerprint != 0
+            )
+        }
+        _ => "probe_result=none probe_reason=no-probe-for-context".to_owned(),
+    })
 }
 
 /// 字段失效时清探针缓存：在途探针由序号门作废，缓存里的旧结果
 /// 也不许再给新字段当「新鲜探针」用。
 pub(crate) fn clear_privacy_probe() {
     PRIVACY_PROBE.with(|slot| slot.set(None));
+    PROBE_DIAGNOSTIC.with(|slot| slot.set(None));
 }
 
 /// 把探针查到的私密状态落到共享状态并报 Server（变了才真发，客户端去重）。
@@ -149,7 +199,12 @@ impl ITfEditSession_Impl for PrivacyProbeSession_Impl {
                 )),
                 None => log(&format!("privacy probe: result={private:?}")),
             }
-            note_privacy_probe(&self.context, private, fingerprint);
+            note_privacy_probe_with_reason(
+                &self.context,
+                private,
+                fingerprint,
+                unknown.map(|reason| reason.label()),
+            );
             if let Some(private) = private {
                 apply_privacy(&self.shared, &self.engine, private);
             }
@@ -231,7 +286,12 @@ impl ITfEditSession_Impl for VoiceAnchorSession_Impl {
                     reason.label()
                 ));
             }
-            note_privacy_probe(&self.context, private, fingerprint);
+            note_privacy_probe_with_reason(
+                &self.context,
+                private,
+                fingerprint,
+                unknown.map(|reason| reason.label()),
+            );
             if let Some(private) = private {
                 apply_privacy(&self.shared, &self.engine, private);
             }
