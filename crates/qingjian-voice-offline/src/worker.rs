@@ -232,13 +232,14 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                         .samples
                         .len()
                         .saturating_sub(MAX_PARTIAL_SECONDS * rate);
-                    let decoded = match guarded(|| {
-                        decode(
-                            recognizer,
-                            current.sample_rate,
-                            &current.samples[window_start..],
-                        )
-                    }) {
+                    // 静音门控与 Final 同口径：窗口内没有足够有声
+                    // 采样就不解码，免得模型对静音幻听出字进浮窗。
+                    let window = &current.samples[window_start..];
+                    let decoded = match if has_voiced_speech(window, current.sample_rate) {
+                        guarded(|| decode(recognizer, current.sample_rate, window))
+                    } else {
+                        Some(None)
+                    } {
                         Some(decoded) => decoded,
                         None => {
                             partial_panicked = true;
@@ -387,9 +388,38 @@ fn ensure_recognizer(
     Ok(())
 }
 
+/// 有声判定与 Server 静音幻听门控同口径：约 5 ms 一块，
+/// RMS 过 0.01（约 -40 dBFS）算有声，有声累计至少约
+/// 100 ms 才算真说话。SenseVoice 对纯静音会幻听出字
+/// （实测 1 秒全零出「그.」），模型层不保证静音出空，
+/// 门控必须在送识别前，不能只靠 Server 收尾过滤——
+/// Partial 浮窗和其它调用方同样要挡。
+fn has_voiced_speech(samples: &[f32], sample_rate: u32) -> bool {
+    let rate = sample_rate.max(1) as usize;
+    let chunk = (rate / 200).max(1);
+    let mut voiced = 0usize;
+    for part in samples.chunks(chunk) {
+        let mean_square = part
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum::<f64>()
+            / part.len() as f64;
+        if mean_square.sqrt() > 0.01 {
+            voiced += part.len();
+            if voiced >= rate / 10 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn decode_final(recognizer: &OfflineRecognizer, session: &Session) -> TranscriptEvent {
-    // 不足 0.2 秒的录音多半是误触，不送识别。
-    if session.samples.len() < session.sample_rate.max(1) as usize / 5 {
+    // 不足 0.2 秒的录音多半是误触，不送识别；全程无有声
+    // 采样同样不送，静音幻听在源头挡掉。
+    if session.samples.len() < session.sample_rate.max(1) as usize / 5
+        || !has_voiced_speech(&session.samples, session.sample_rate)
+    {
         return TranscriptEvent::Error(OfflineVoiceError::NoSpeech.describe());
     }
     match decode(recognizer, session.sample_rate, &session.samples) {
@@ -506,13 +536,27 @@ mod tests {
         samples
     }
 
+    #[test]
+    fn voiced_speech_gate_matches_server_thresholds() {
+        // 纯静音 / 底噪：无有声。
+        assert!(!has_voiced_speech(&vec![0.0f32; 16_000], 16_000));
+        assert!(!has_voiced_speech(&vec![0.001f32; 16_000], 16_000));
+        // 一记短点击（5 ms 大声）累计不够 100 ms，不放行。
+        let mut click = vec![0.0f32; 16_000];
+        click[..80].fill(0.5);
+        assert!(!has_voiced_speech(&click, 16_000));
+        // 100 ms 正常音量放行；恰在 RMS 阈值不算有声。
+        assert!(has_voiced_speech(&vec![0.05f32; 1_600], 16_000));
+        assert!(!has_voiced_speech(&vec![0.01f32; 16_000], 16_000));
+    }
+
     /// B09：真实下载产物能被识别器加载并真解码。目录由
     /// `QINGYAN_MODEL_DOWNLOAD_DIR` 指定（model-download
     /// workflow 先跑设置页真实下载测试下到同一目录），
     /// 默认忽略。两条断言都不许弱化：
-    /// 1. 静音 decode 必须返回 `Some` 且文本为空——返回
-    ///    `None` 说明 get_result 管线断了，静音出字说明
-    ///    模型/词表装错或解码串话；
+    /// 1. 静音走产品入口 `decode_final` 必须报没听到——
+    ///    模型对纯静音会幻听（实测「그.」），raw decode
+    ///    不保证出空，门控在 worker 层挡；
     /// 2. 官方测试语音 decode 必须逐字等于预期转写。
     ///    音频是 sherpa-onnx 官方 SenseVoice 模型包的
     ///    `test_wavs/zh.wav`（源自 FunAudioLLM/SenseVoice
@@ -537,15 +581,20 @@ mod tests {
         ensure_recognizer(&config, &mut recognizer).expect("recognizer loads downloaded model");
         let recognizer = recognizer.expect("recognizer present after ensure");
 
-        let silence = vec![0.0f32; 16_000];
-        let silence_text = decode(&recognizer, 16_000, &silence)
-            .expect("decode of silence must return Some, not None");
-        eprintln!("silence transcript: {silence_text:?}");
-        assert_eq!(
-            silence_text.trim(),
-            "",
-            "silence must decode to empty text, got {silence_text:?}"
-        );
+        let silence_session = Session {
+            id: 0,
+            sample_rate: 16_000,
+            samples: vec![0.0f32; 16_000],
+            next_partial_at: Instant::now(),
+            last_partial_len: 0,
+            last_partial_text: String::new(),
+        };
+        match decode_final(&recognizer, &silence_session) {
+            TranscriptEvent::Error(message) => {
+                assert_eq!(message, OfflineVoiceError::NoSpeech.describe());
+            }
+            other => panic!("silence must be gated as no-speech, got {other:?}"),
+        }
 
         let speech = read_pcm16_mono_16k_wav(&wav);
         let speech_text =
