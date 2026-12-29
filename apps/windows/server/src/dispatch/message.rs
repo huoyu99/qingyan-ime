@@ -73,6 +73,15 @@ impl Router {
                 // 作废，同 SyncMode 逻辑；必须在 handle_poll 取待上屏
                 // 文本之前，迟到文本才不会赶在作废前被这一拍交付出去。
                 self.note_field_report(session, grade, generation);
+                // Poll 期不发 SyncMode：确知普通这一拍本身就是
+                // 可编辑真值（DLL 侧 editable 即 grade==Ordinary），
+                // 刷新新鲜期。否则长录音后 editable 停在开录前，
+                // 交付后立刻再长按赶在 SyncMode 恢复前会被判过期
+                // 丢弃（B18 多次长按概率唤不起）。Unknown/Private
+                // 不刷新，门控照旧关。
+                if grade == qingjian_platform::protocol::FieldGrade::Ordinary {
+                    self.note_editable(session, true);
+                }
                 self.note_ime_activity();
                 Some(self.handle_poll(session))
             }

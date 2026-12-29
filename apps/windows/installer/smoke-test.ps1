@@ -441,6 +441,48 @@ function Format-ElementInfo($El) {
     } catch { return "element-info-failed: $($_.Exception.Message)" }
 }
 
+# All UIA descendants of a window with one control type, as a real
+# array (0, 1 or many: callers use .Count and [0]). Never throws:
+# a vanished window / broken tree returns an empty array and the
+# caller logs UNVERIFIED with the observed state. Defined here,
+# before the first real-host probe: install #8 called this (and
+# Type-NihaoCommit below) before any definition existed, so the
+# recovery/F2/Win+R probes died on CommandNotFoundException and
+# proved nothing either way.
+function Get-DescendantsByType([IntPtr]$Hwnd, $ControlType) {
+    try {
+        Add-UiaTypes
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+        if ($null -eq $root) { return ,@() }
+        $cond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+            $ControlType)
+        return ,@($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond))
+    } catch {
+        Write-Host "SMOKE INFO: Get-DescendantsByType failed: $(Format-ProbeError $_)"
+        return ,@()
+    }
+}
+# Type nihao + Space (synthetic keys; HostProbe is Add-Type'd in
+# 5d below, before the first call). Defined before 5d because the
+# Notepad recovery probe inside 5d is its first caller.
+function Type-NihaoCommit {
+    foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
+        [HostProbe]::Tap([byte]$vk)
+        Start-Sleep -Milliseconds 350
+    }
+    [HostProbe]::Tap([byte]0x20)
+    Start-Sleep -Seconds 1
+}
+# Helper self-check: every probe helper must resolve before the
+# first probe runs, so a missing/renamed helper fails loudly here
+# instead of silently degrading a probe to UNVERIFIED.
+foreach ($helper in 'Add-UiaTypes', 'Get-ElementValue', 'Get-FocusedElementSafe',
+                    'Format-ElementInfo', 'Get-DescendantsByType', 'Type-NihaoCommit') {
+    Assert ($null -ne (Get-Command $helper -ErrorAction SilentlyContinue)) "probe helper defined: $helper"
+}
+Write-Host 'SMOKE OK: probe helpers defined before first use (Get-DescendantsByType, Type-NihaoCommit)'
+
 # 5d) Real TSF host attempt (B12/B17): drive Notepad with synthetic
 # keys and read the edit text back. This is evidence only when the
 # runner desktop is interactive AND this IME is the active profile:
@@ -789,14 +831,6 @@ function Get-FocusedValue {
         }
         return $null
     } catch { return $null }
-}
-function Type-NihaoCommit {
-    foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
-        [HostProbe]::Tap([byte]$vk)
-        Start-Sleep -Milliseconds 350
-    }
-    [HostProbe]::Tap([byte]0x20)
-    Start-Sleep -Seconds 1
 }
 $expectNihao = [string]::Concat([char]0x4F60, [char]0x597D)
 # Explorer F2 rename probe (real shell host). Typing starts only
@@ -1165,6 +1199,11 @@ try {
         Write-Host "SMOKE INFO: dual serverPid=$srvPidDual edgeExe='$edgeExe'"
         $edgeProc = Start-Process $edgeExe -PassThru -ArgumentList @(
             '--no-first-run', '--disable-extensions',
+            # Chromium only builds the renderer accessibility tree
+            # on demand; install #8 found the Edge window but no
+            # UIA Edit under it. Force it so the probe page's
+            # inputs are in the tree from the start.
+            '--force-renderer-accessibility',
             "--user-data-dir=$edgeProfileDir",
             '--new-window', ([Uri]$probeHtml).AbsoluteUri)
         # Accept only a window proven to belong to the real Edge:
@@ -1207,8 +1246,23 @@ try {
             } elseif (-not (Wait-PromptState $srvPidDual $false 5000)) {
                 Write-Host "SMOKE UNVERIFIED: candidate window already visible before dual-trigger probe (prompt='$([DualProbe]::PromptInfo($srvPidDual))'); baseline not clean"
             } else {
-                $textEdit = Get-EditByName $edgeHwnd 'qingyan-text'
-                $passEdit = Get-EditByName $edgeHwnd 'qingyan-pass'
+                # The window title can match before the page and
+                # its accessibility tree are ready: retry the edit
+                # lookup for up to ~15 s, logging the Edit
+                # descendants actually present, so a wrong page /
+                # empty tree is visible instead of a bare not-found.
+                $textEdit = $null; $passEdit = $null
+                $editDeadline = (Get-Date).AddSeconds(15)
+                do {
+                    $textEdit = Get-EditByName $edgeHwnd 'qingyan-text'
+                    $passEdit = Get-EditByName $edgeHwnd 'qingyan-pass'
+                    if ($null -eq $textEdit -or $null -eq $passEdit) {
+                        $editNames = @((Get-DescendantsByType $edgeHwnd ([System.Windows.Automation.ControlType]::Edit)) |
+                            ForEach-Object { $_.Current.Name })
+                        Write-Host "SMOKE INFO: dual waiting for probe edits; Edit descendants now: $($editNames -join ', ')"
+                        Start-Sleep -Milliseconds 500
+                    }
+                } while (($null -eq $textEdit -or $null -eq $passEdit) -and (Get-Date) -lt $editDeadline)
                 Write-Host "SMOKE INFO: dual textEdit=$(Format-ElementInfo $textEdit)"
                 Write-Host "SMOKE INFO: dual passEdit=$(Format-ElementInfo $passEdit)"
                 if ($null -eq $textEdit -or $null -eq $passEdit) {

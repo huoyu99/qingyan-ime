@@ -924,4 +924,239 @@ mod tests {
         assert!(chunk_has_voice(&[328; 80]));
         assert!(chunk_has_voice(&[-1638; 80]));
     }
+
+    /// 受控录音：按预置队列逐段喂采样（每段一串块 + 块间隔），
+    /// `stop` 后发 `Stopped`。真麦克风换成可复现的采样源，
+    /// 其余全走生产链路：`VoiceSession` 状态机 +
+    /// `OfflineTranscriber` + worker + 真模型。
+    struct ControlledRecorder {
+        queue:
+            std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(Vec<Vec<i16>>, Duration)>>>,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    impl Recorder for ControlledRecorder {
+        fn start(&mut self, events: SyncSender<RecordEvent>) -> Result<(), String> {
+            let (chunks, interval) = self
+                .queue
+                .lock()
+                .expect("controlled recorder queue")
+                .pop_front()
+                .expect("scenario queued before key_down");
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.stop = Some(stop.clone());
+            std::thread::spawn(move || {
+                for chunk in chunks {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    if events.send(RecordEvent::Samples(chunk)).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(interval);
+                }
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let _ = events.send(RecordEvent::Stopped);
+            });
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            if let Some(stop) = &self.stop {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// B09/B06：实际 `VoiceSession` 受控录音端到端（真模型）。
+    /// 环境同 worker 的 conformance 测试：
+    /// `QINGYAN_MODEL_DOWNLOAD_DIR` + `QINGYAN_TEST_WAV`，
+    /// model-download workflow 下载固定模型/音频后跑。
+    /// 四段共用一个会话（识别器保活复用）：
+    /// 1. 正常音量官方语音：录音中必须出 Partial 浮窗文字，
+    ///    松开 Final 逐字等于 conformance 基线去尾句号
+    ///    （参考文字「开放…」、官方输出「开饭…」，见 worker
+    ///    测试说明；一致性≠准确率）；
+    /// 2. 无样本：不喂任何采样，松开必须 Failed、不上屏；
+    /// 3. 静音 + 一记 5 ms 短噪：浮窗只许「请开始说话」，
+    ///    松开必须 Failed（静音幻听不进浮窗、不上屏）；
+    /// 4. 低音量（整段 RMS 压到约 0.03，仍过有声门控）：
+    ///    Final 必须非空上屏，文本只记录不钉死（低音量
+    ///    准确率另评，不拿 conformance 基线硬套）。
+    #[test]
+    #[ignore = "需要 QINGYAN_MODEL_DOWNLOAD_DIR 与 QINGYAN_TEST_WAV（B09）"]
+    fn real_voice_session_controlled_recording_end_to_end() {
+        use qingjian_voice_offline::OfflineTranscriber;
+
+        let dir = std::env::var_os("QINGYAN_MODEL_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("QINGYAN_MODEL_DOWNLOAD_DIR must point at the downloaded model dir");
+        let wav = std::env::var_os("QINGYAN_TEST_WAV")
+            .map(std::path::PathBuf::from)
+            .expect("QINGYAN_TEST_WAV must point at the pinned official test wav");
+        let speech = read_pcm16_mono_16k_wav_i16(&wav);
+        assert!(speech.len() > SAMPLE_RATE as usize, "test wav too short");
+
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let recorder = ControlledRecorder {
+            queue: queue.clone(),
+            stop: None,
+        };
+        let mut voice =
+            VoiceSession::new(Box::new(OfflineTranscriber::new(dir)), Box::new(recorder));
+        let session = SessionId(7);
+        assert!(voice.available(), "downloaded model must be available");
+
+        // 按下 -> 喂采样 hold 时长（期间收集浮窗文字）-> 松开
+        // -> 等结果。返回 (录音中浮窗文字, 最终结果)。
+        let mut run = |chunks: Vec<Vec<i16>>, interval: Duration, hold: Duration| {
+            queue
+                .lock()
+                .expect("controlled recorder queue")
+                .push_back((chunks, interval));
+            assert!(voice.key_down(session), "key_down must start");
+            let mut prompts = Vec::new();
+            let started = Instant::now();
+            while started.elapsed() < hold {
+                assert_eq!(voice.advance(), None, "no outcome while holding");
+                if let Some(prompt) = voice.prompt_text()
+                    && prompts.last() != Some(&prompt)
+                {
+                    prompts.push(prompt);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            voice.key_up(session);
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                if let Some(outcome) = voice.advance() {
+                    assert!(!voice.is_active(), "session idle after outcome");
+                    return (prompts, outcome);
+                }
+                assert!(Instant::now() < deadline, "outcome timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1) 正常音量：0.5 秒一块、块间隔 350 ms 喂，留出
+        // Partial 解码时间；浮窗必须出现过真 Partial。
+        let chunks: Vec<Vec<i16>> = speech.chunks(8_000).map(<[i16]>::to_vec).collect();
+        let (prompts, outcome) = run(chunks, Duration::from_millis(350), Duration::from_secs(7));
+        eprintln!("normal-volume prompts: {prompts:?}");
+        assert!(
+            prompts
+                .iter()
+                .any(|p| p.starts_with('🎙') && p != "🎙 请开始说话"),
+            "partial must reach the prompt during recording: {prompts:?}"
+        );
+        assert_eq!(
+            outcome,
+            VoiceOutcome::Final {
+                session,
+                text: "开饭时间早上9点至下午5点".to_owned(),
+            },
+            "final must equal conformance baseline minus trailing period"
+        );
+
+        // 2) 无样本：一段采样都不喂。
+        let (prompts, outcome) = run(
+            Vec::new(),
+            Duration::from_millis(10),
+            Duration::from_secs(1),
+        );
+        eprintln!("no-samples prompts: {prompts:?}");
+        assert_eq!(outcome, VoiceOutcome::Failed { session });
+
+        // 3) 静音 + 短噪：1 秒静音里一记 5 ms 大声点击，
+        // 有声累计不够 100 ms，浮窗不许出幻听字。
+        let mut silence = vec![0i16; SAMPLE_RATE as usize];
+        silence[..80].fill(16_384);
+        let (prompts, outcome) = run(
+            vec![silence],
+            Duration::from_millis(10),
+            Duration::from_millis(1500),
+        );
+        eprintln!("silence+click prompts: {prompts:?}");
+        assert!(
+            prompts.iter().all(|p| p == "🎙 请开始说话"),
+            "silence must not put hallucinated text in the prompt: {prompts:?}"
+        );
+        assert_eq!(outcome, VoiceOutcome::Failed { session });
+
+        // 4) 低音量：整段 RMS 压到约 0.03 再喂。
+        let rms = (speech
+            .iter()
+            .map(|s| {
+                let v = f64::from(*s) / 32768.0;
+                v * v
+            })
+            .sum::<f64>()
+            / speech.len() as f64)
+            .sqrt();
+        let factor = (0.03 / rms).min(1.0);
+        eprintln!("low-volume: source rms={rms:.4} factor={factor:.3}");
+        let quiet: Vec<i16> = speech
+            .iter()
+            .map(|s| (f64::from(*s) * factor) as i16)
+            .collect();
+        let chunks: Vec<Vec<i16>> = quiet.chunks(8_000).map(<[i16]>::to_vec).collect();
+        let (prompts, outcome) = run(chunks, Duration::from_millis(350), Duration::from_secs(7));
+        eprintln!("low-volume prompts: {prompts:?} outcome: {outcome:?}");
+        match outcome {
+            VoiceOutcome::Final { text, .. } => {
+                assert!(
+                    !text.trim().is_empty(),
+                    "low-volume final must not be empty"
+                );
+            }
+            other => panic!("low-volume speech must commit a final, got {other:?}"),
+        }
+    }
+
+    /// 解析测试 WAV（PCM16 单声道 16 kHz，与 worker 测试同口径）。
+    fn read_pcm16_mono_16k_wav_i16(path: &std::path::Path) -> Vec<i16> {
+        let bytes = std::fs::read(path).expect("read test wav");
+        assert_eq!(&bytes[0..4], b"RIFF", "test wav must be RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE", "test wav must be WAVE");
+        let mut offset = 12;
+        let mut samples = None;
+        while offset + 8 <= bytes.len() {
+            let chunk = &bytes[offset..offset + 4];
+            let size = u32::from_le_bytes(
+                bytes[offset + 4..offset + 8]
+                    .try_into()
+                    .expect("chunk size"),
+            ) as usize;
+            let body = &bytes[offset + 8..offset + 8 + size];
+            match chunk {
+                b"fmt " => {
+                    let audio_format = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                    let channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+                    let sample_rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+                    assert_eq!(
+                        (audio_format, channels, sample_rate, bits),
+                        (1, 1, 16_000, 16),
+                        "test wav must be PCM16 mono 16 kHz"
+                    );
+                }
+                b"data" => {
+                    samples = Some(
+                        body.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| i16::from_le_bytes(*pair))
+                            .collect::<Vec<i16>>(),
+                    );
+                }
+                _ => {}
+            }
+            offset += 8 + size + (size % 2);
+        }
+        let samples = samples.expect("test wav must have a data chunk");
+        assert!(!samples.is_empty(), "test wav must not be empty");
+        samples
+    }
 }

@@ -751,16 +751,26 @@ impl Router {
                     // 按下那一刻判 500 ms 新鲜期），焦点已不在输入框
                     // 就丢弃，绝不在无输入框处开录音。
                     let pressed_ago = Duration::from_millis(pressed_ago_ms);
-                    if !self.mouse_down_eligible(session, pressed_ago) {
-                        tracing::info!(?session, "右键长按触发时无可编辑焦点，丢弃不录音");
-                        continue;
-                    }
                     let rect = ScreenRect {
                         left: pos.0,
                         top: pos.1,
                         right: pos.0,
                         bottom: pos.1.saturating_add(20),
                     };
+                    if !self.mouse_down_eligible(session, pressed_ago) {
+                        // Finishing 期间再按下赶上探针抖动：先记再触发，
+                        // 交付时按落点守卫复核，恢复普通就开新段；
+                        // 直接丢弃则用户还按着也永远唤不起（B18）。
+                        if self.voice_trigger == Some(VoiceTrigger::Mouse)
+                            && self.voice.is_finishing_for(session)
+                        {
+                            self.voice_retrigger = Some((session, VoiceTrigger::Mouse, Some(rect)));
+                            tracing::info!(?session, "收尾期间再按下门控暂不成立，记再触发待复核");
+                        } else {
+                            tracing::info!(?session, "右键长按触发时无可编辑焦点，丢弃不录音");
+                        }
+                        continue;
+                    }
                     self.voice_mouse_foreground_pid = Some(self.mouse_hook.foreground_pid());
                     self.handle_voice_key_at(
                         session,
@@ -1346,6 +1356,35 @@ mod tests {
             panic!("Poll 应回 Update：{reply:?}");
         };
         assert_eq!(commit.as_deref(), Some("正常文本"));
+    }
+
+    #[test]
+    fn poll_ordinary_refreshes_editable_for_immediate_retrigger() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+
+        // B18：长录音期间只走 Poll，editable 停在开录前必然过期；
+        // Poll 报确知普通必须刷新真值，交付后立刻再长按不被判过期。
+        let (mut router, session) = router_with("Notepad.exe");
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(30)) {
+            router.sessions.get_mut(&session).unwrap().editable = Some(past);
+        }
+        assert!(!router.mouse_gate_eligible(session));
+        let _ = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Ordinary,
+            generation: 1,
+        });
+        assert!(router.mouse_gate_eligible(session));
+        // Unknown 不刷新：真值过期后报未知，门控照旧关。
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(30)) {
+            router.sessions.get_mut(&session).unwrap().editable = Some(past);
+        }
+        let _ = router.handle(ClientMessage::Poll {
+            session,
+            grade: FieldGrade::Unknown,
+            generation: 1,
+        });
+        assert!(!router.mouse_gate_eligible(session));
     }
 
     #[test]
