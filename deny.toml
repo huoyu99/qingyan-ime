@@ -120,8 +120,8 @@ reason = "渲染层与词库不依赖 Core；只有下面这些包可以直接�
 
 [[bans.deny]]
 name = "qingjian-platform"
-wrappers = ["qingjian-cli", "qingjian-linux-ibus", "qingjian-linux-server", "qingjian-macos", "qingjian-settings", "qingjian-update", "qingjian-windows-server", "qingjian-windows-settings", "qingjian-windows-tsf"]
-reason = "Core 不依赖平台层；只有下面这些包可以直接用 platform"
+wrappers = ["qingjian-cli", "qingjian-linux-ibus", "qingjian-linux-server", "qingjian-macos", "qingjian-settings", "qingjian-update", "qingjian-voice-offline", "qingjian-windows-server", "qingjian-windows-settings", "qingjian-windows-tsf"]
+reason = "Core 不依赖平台层；只有下面这些包可以直接用 platform（voice-offline 用 platform 的模型安装一致性保护与设置页共用同一口径，B09）"
 
 [[bans.deny]]
 name = "qingjian-render"

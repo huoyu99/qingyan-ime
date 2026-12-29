@@ -149,16 +149,13 @@ pub(crate) fn context_private(
             }
         }
     }
-    if saw_ordinary && first_unknown.is_none() {
-        (
-            Some(false),
-            scope_fingerprint(&union.iter().copied().collect::<Vec<_>>()),
-            None,
-        )
-    } else if saw_ordinary
+    // 至少一处范围给出了已知非私密作用域，其余范围只是
+    // 没声明（VT_EMPTY / 空列表）：普通证据成立。
+    // 含未知值的列表不在此列——未知值可能是未来私密类。
+    if saw_ordinary
         && matches!(
             first_unknown,
-            Some(
+            None | Some(
                 ProbeUnknown::ValueNotInputScope
                     | ProbeUnknown::PropertyUnavailable
                     | ProbeUnknown::ScopeListUnavailable
@@ -166,9 +163,6 @@ pub(crate) fn context_private(
             )
         )
     {
-        // 至少一处范围给出了已知非私密作用域，其余范围只是
-        // 没声明（VT_EMPTY / 空列表）：普通证据成立。
-        // 含未知值的列表不在此列——未知值可能是未来私密类。
         (
             Some(false),
             scope_fingerprint(&union.iter().copied().collect::<Vec<_>>()),
