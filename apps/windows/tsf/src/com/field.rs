@@ -143,9 +143,17 @@ impl FieldTracker {
 pub(crate) enum ProbeUnknown {
     /// 选区拿不到（顶层上下文选区在子上下文、空上下文等）。
     NoSelection,
-    /// `GUID_PROP_INPUTSCOPE` 属性本身拿不到：宿主不支持
-    /// 这个属性，属缺失。
-    PropertyUnavailable,
+    /// 属性来源明确不支持 `GUID_PROP_INPUTSCOPE`
+    /// （`E_NOTIMPL` / `E_NOINTERFACE` / `TF_E_NOPROVIDER`
+    /// 等，见 [`classify_property_acquire`]）：该来源没声明，
+    /// 属明确缺失，可被另一来源的普通证据补上。
+    PropertyUnsupported,
+    /// 属性来源获取失败且不是明确不支持（`E_FAIL`、断开、
+    /// 锁定等）：执行异常。旧逻辑把 `GetAppProperty` /
+    /// `GetProperty` 获取失败统当缺失，前一来源失败后
+    /// fallback 查到普通就放行——失败的来源可能正是私密
+    /// 声明所在，普通证据不许盖掉它。
+    PropertyAcquireFailed,
     /// 属性值是 `VT_EMPTY`：该范围没设作用域，属缺失。
     NoScopeDeclared,
     /// 作用域列表为空：宿主没声明任何作用域，属缺失。
@@ -169,7 +177,8 @@ impl ProbeUnknown {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::NoSelection => "no-selection",
-            Self::PropertyUnavailable => "property-unavailable",
+            Self::PropertyUnsupported => "property-unsupported",
+            Self::PropertyAcquireFailed => "property-acquire-failed",
             Self::NoScopeDeclared => "no-scope-declared",
             Self::EmptyScopeList => "empty-scope-list",
             Self::PropertyReadFailed => "property-read-failed",
@@ -184,12 +193,29 @@ impl ProbeUnknown {
     pub(crate) fn is_missing(self) -> bool {
         matches!(
             self,
-            Self::PropertyUnavailable | Self::NoScopeDeclared | Self::EmptyScopeList
+            Self::PropertyUnsupported | Self::NoScopeDeclared | Self::EmptyScopeList
         )
     }
 }
 
+/// 属性来源获取失败的 HRESULT 分类：只有明确表示「这个
+/// 来源不支持该属性」的码才算缺失，其余一律执行异常。
+/// `GetAppProperty` / `GetProperty` 失败本身不证明宿主没
+/// 声明作用域——断开、锁定、内部错误同样会失败，把它们
+/// 当缺失再被另一来源的普通证据补上就是 fail-open。
+/// 码值取 Win32 / TSF 头文件：`E_NOTIMPL`、`E_NOINTERFACE`、
+/// `TF_E_NOPROVIDER`、`TF_E_NOINTERFACE`。
+pub(crate) fn classify_property_acquire(hresult: i32) -> ProbeUnknown {
+    match hresult as u32 {
+        0x8000_4001 | 0x8000_4002 | 0x8004_0503 | 0x8004_0204 => ProbeUnknown::PropertyUnsupported,
+        _ => ProbeUnknown::PropertyAcquireFailed,
+    }
+}
+
 /// 一个范围的作用域证据（选区 / 起点 / 终点各一份）。
+/// 同一范围的两个属性来源（应用属性 / 普通属性）各一份
+/// 证据一起聚合：来源冲突（一个普通一个私密）私密胜，
+/// 任一来源执行异常不被另一来源的普通盖掉。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RangeEvidence {
     /// 含私密作用域。
@@ -595,7 +621,7 @@ mod tests {
         // 也一律未知（旧 first_unknown 只记第一个原因，前一
         // 范围缺失会把后一范围 UnknownScopeValue 盖掉误放行）。
         for missing in [
-            R::Missing(U::PropertyUnavailable),
+            R::Missing(U::PropertyUnsupported),
             R::Missing(U::NoScopeDeclared),
             R::Missing(U::EmptyScopeList),
         ] {
@@ -644,7 +670,7 @@ mod tests {
             aggregate_range_evidence(&[
                 R::Missing(U::NoScopeDeclared),
                 R::Missing(U::EmptyScopeList),
-                R::Missing(U::PropertyUnavailable),
+                R::Missing(U::PropertyUnsupported),
             ])
             .0,
             None
@@ -663,6 +689,48 @@ mod tests {
             aggregate_range_evidence(&[R::Ordinary, R::UnknownValue]).0,
             None
         );
+    }
+
+    #[test]
+    fn property_acquire_failure_is_not_missing_unless_explicitly_unsupported() {
+        // 明确不支持该属性的码是缺失，可被另一来源普通补上。
+        for code in [0x8000_4001u32, 0x8000_4002, 0x8004_0503, 0x8004_0204] {
+            let reason = classify_property_acquire(code as i32);
+            assert_eq!(reason, ProbeUnknown::PropertyUnsupported, "{code:#x}");
+            assert!(reason.is_missing(), "{code:#x}");
+        }
+        // 其余获取失败（E_FAIL、TF_E_DISCONNECTED、TF_E_LOCKED
+        // 等）是执行异常，不是缺失。
+        for code in [0x8000_4005u32, 0x8004_0504, 0x8004_0500, 0x8007_0005] {
+            let reason = classify_property_acquire(code as i32);
+            assert_eq!(reason, ProbeUnknown::PropertyAcquireFailed, "{code:#x}");
+            assert!(!reason.is_missing(), "{code:#x}");
+        }
+        // 两来源聚合：普通 + 明确不支持 = 普通；普通 + 获取
+        // 异常 = 未知（旧 fallback 普通放行是 fail-open）；
+        // 普通 + 私密冲突 = 私密，任意顺序一致。
+        use RangeEvidence as R;
+        for ranges in permutations3([
+            R::Ordinary,
+            R::Missing(ProbeUnknown::PropertyUnsupported),
+            R::Missing(ProbeUnknown::NoScopeDeclared),
+        ]) {
+            assert_eq!(aggregate_range_evidence(&ranges), (Some(false), None));
+        }
+        for ranges in permutations3([
+            R::Ordinary,
+            R::Failed(ProbeUnknown::PropertyAcquireFailed),
+            R::Missing(ProbeUnknown::PropertyUnsupported),
+        ]) {
+            assert_eq!(
+                aggregate_range_evidence(&ranges),
+                (None, Some(ProbeUnknown::PropertyAcquireFailed)),
+                "{ranges:?}"
+            );
+        }
+        for ranges in permutations3([R::Ordinary, R::Secret, R::Ordinary]) {
+            assert_eq!(aggregate_range_evidence(&ranges), (Some(true), None));
+        }
     }
 
     #[test]

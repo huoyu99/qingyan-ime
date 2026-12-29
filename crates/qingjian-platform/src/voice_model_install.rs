@@ -94,14 +94,17 @@ pub fn model_set_consistent(dir: &Path) -> io::Result<bool> {
 /// 建目录、拿独占锁整组安装，读取方却以为自己持着共享锁
 /// 继续加载，混搭窗口就这么开的）。
 ///
-/// 只读合法手动模型兼容：模型目录只读（手动拷入后设只读、
-/// 只读共享等）时锁文件建不了 / 写打开不了。先退到只读
-/// 打开已有锁文件拿共享锁（与安装方独占锁仍互斥）；锁
-/// 文件也不存在且目录确实写不进时，本用户下的安装方同样
-/// 建不了 journal / 锁文件、进不了事务，才允许无锁读取
-/// （`Ok(Some(None))`，与缺目录的空守卫严格区分：这里
-/// 目录存在且已证写不进，安装方无法在读取期间新建事务）。
-fn open_lock_file(dir: &Path) -> io::Result<Option<Option<File>>> {
+/// 只读合法手动模型兼容只到已有锁文件为止：锁文件在但
+/// 写打开不了（文件只读等）时退到只读句柄拿共享锁，与
+/// 安装方独占锁仍互斥。目录只读且锁文件不存在时**不再
+/// 给无锁守卫**：一次 `PermissionDenied` 只证明本进程此刻
+/// 写不进，证明不了不同进程 / 不同权限（提权、另一用户、
+/// ACL 变更）的安装方在读取期间进不了事务，无锁读取就是
+/// 把互斥建立在猜测上。此时向上报权限错误，调用方按未装
+/// 好 / Incomplete 处理（fail-closed）；手动模型先在可写
+/// 状态下让设置页 / 安装方建好锁文件、或恢复目录可写后
+/// 即可正常读取，锁文件建好后目录再设只读不受影响。
+fn open_lock_file(dir: &Path) -> io::Result<Option<File>> {
     let lock_path = dir.join(INSTALL_LOCK_FILE);
     match std::fs::OpenOptions::new()
         .create(true)
@@ -109,7 +112,7 @@ fn open_lock_file(dir: &Path) -> io::Result<Option<Option<File>>> {
         .truncate(false)
         .open(&lock_path)
     {
-        Ok(file) => Ok(Some(Some(file))),
+        Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // 锁文件建不了且报 NotFound：多半目录不存在。
             // 目录真不存在当未装好；目录在却建不了锁文件是
@@ -126,13 +129,12 @@ fn open_lock_file(dir: &Path) -> io::Result<Option<Option<File>>> {
                 // 句柄照样能拿共享锁，与独占锁互斥不变。
                 // 锁路径不是普通文件（被目录占位等）是错误
                 // 状态，向上报，不走只读兼容。
-                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => {
-                    Ok(Some(Some(file)))
-                }
+                Ok(file) if file.metadata().is_ok_and(|meta| meta.is_file()) => Ok(Some(file)),
                 Ok(_) => Err(error),
-                // 锁文件不存在、目录写不进：只读手动模型，
-                // 本用户安装方进不了事务，允许无锁读取。
-                Err(open) if open.kind() == io::ErrorKind::NotFound => Ok(Some(None)),
+                // 锁文件不存在、目录写不进：无锁守卫已撤
+                // （见函数文档），报权限错误 fail-closed，
+                // 不当已装好、也不当不存在诱导重下覆盖。
+                Err(open) if open.kind() == io::ErrorKind::NotFound => Err(error),
                 Err(open) => Err(open),
             }
         }
@@ -142,11 +144,12 @@ fn open_lock_file(dir: &Path) -> io::Result<Option<Option<File>>> {
 
 /// 读取方守卫：持共享锁期间安装方进不了整组事务。
 /// 查完整性与加载识别器必须在同一守卫内做完。
-/// `_file` 为 `None` 只出现在已证目录写不进的只读手动
-/// 模型（见 `open_lock_file`）；缺目录永远拿不到守卫。
+/// 守卫永远带真实锁文件句柄：无锁守卫已撤（见
+/// `open_lock_file`），缺目录 / 只读目录无锁文件都拿
+/// 不到守卫。
 #[derive(Debug)]
 pub struct ModelInstallReadGuard {
-    _file: Option<File>,
+    _file: File,
 }
 
 impl Drop for ModelInstallReadGuard {
@@ -162,12 +165,8 @@ pub fn try_read_guard(dir: &Path) -> io::Result<Option<ModelInstallReadGuard>> {
     let Some(file) = open_lock_file(dir)? else {
         return Ok(None);
     };
-    let Some(file) = file else {
-        // 只读目录、无锁文件：已证本用户安装方进不了事务。
-        return Ok(Some(ModelInstallReadGuard { _file: None }));
-    };
     match file.try_lock_shared() {
-        Ok(()) => Ok(Some(ModelInstallReadGuard { _file: Some(file) })),
+        Ok(()) => Ok(Some(ModelInstallReadGuard { _file: file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
@@ -412,18 +411,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_guard_readonly_dir_without_lock_file_is_readable() {
+    fn read_guard_readonly_dir_without_lock_file_fails_closed() {
         use std::os::unix::fs::PermissionsExt;
-        // 目录只读、锁文件不存在的手动模型：本用户安装方
-        // 同样建不了 journal / 锁文件、进不了事务，读取
-        // 守卫放行（与缺目录空守卫严格区分）。
+        // root 不受权限位约束、0555 目录照样建得了锁文件，
+        // 本机以 root 跑时无法模拟只读目录，明确跳过不冒充
+        // 通过；CI 非 root 用户下真跑。
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping readonly-dir guard test under root");
+            return;
+        }
+        // 目录只读、锁文件不存在的手动模型：一次权限错误
+        // 证明不了不同进程 / 权限的安装方进不了事务，无锁
+        // 守卫已撤，报权限错误 fail-closed（不当已装好、
+        // 不当不存在）。锁文件先建好再设只读则照常可读
+        // （见只读锁文件用例）。
         let dir = scratch_dir("readonly-dir");
         std::fs::write(dir.join("model.int8.onnx"), b"model").unwrap();
         std::fs::write(dir.join("tokens.txt"), b"tokens").unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let guard = try_read_guard(&dir);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(guard.unwrap().is_some());
+        assert_eq!(
+            guard.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+            "readonly dir without lock file must not yield a lockless guard"
+        );
+        // 恢复可写后守卫照常拿到（锁文件建好后目录再只读
+        // 也不受影响，只读句柄共享锁路径另有用例覆盖）。
+        assert!(try_read_guard(&dir).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

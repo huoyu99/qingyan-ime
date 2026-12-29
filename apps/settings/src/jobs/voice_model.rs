@@ -224,7 +224,9 @@ pub fn install_state(dir: &Path) -> ModelInstall {
     // 安装方正持独占锁整组安装是 Incomplete（装好与否
     // 此刻无从确知，不报 Installed 也不报 Missing 诱导
     // 重下）。守卫 IO 错误同样 Incomplete。只读合法手动
-    // 模型走守卫的只读兼容路径，照常报 Installed。
+    // 模型须已有锁文件（只读句柄共享锁）才报 Installed；
+    // 只读目录且无锁文件时守卫报权限错误、这里报
+    // Incomplete，无锁守卫已撤（见 voice_model_install）。
     let guard = match try_read_guard(dir) {
         Ok(Some(guard)) => guard,
         Ok(None) => {

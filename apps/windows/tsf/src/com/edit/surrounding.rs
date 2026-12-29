@@ -13,7 +13,8 @@ use windows::Win32::UI::TextServices::{
 use windows::core::Interface;
 
 use crate::com::field::{
-    ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence, classify_scopes,
+    ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence,
+    classify_property_acquire, classify_scopes,
 };
 
 /// 往前读多少字（与 macOS 壳的 `RESCORE_LOOKBACK` 一致）。
@@ -142,23 +143,12 @@ pub(crate) fn context_private(
     let mut union: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
     let mut evidence: Vec<RangeEvidence> = Vec::with_capacity(ranges.len());
     for range in &ranges {
-        match input_scopes(context, ec, range) {
-            Ok(scopes) => {
-                let values: Vec<i32> = scopes.iter().map(|scope| scope.0).collect();
-                union.extend(values.iter().copied());
-                evidence.push(match classify_scopes(&values) {
-                    ScopeEvidence::Secret => RangeEvidence::Secret,
-                    ScopeEvidence::Ordinary => RangeEvidence::Ordinary,
-                    ScopeEvidence::Unknown if values.is_empty() => {
-                        RangeEvidence::Missing(ProbeUnknown::EmptyScopeList)
-                    }
-                    ScopeEvidence::Unknown => RangeEvidence::UnknownValue,
-                });
-            }
-            Err(reason) if reason.is_missing() => {
-                evidence.push(RangeEvidence::Missing(reason));
-            }
-            Err(reason) => evidence.push(RangeEvidence::Failed(reason)),
+        // 每个范围两个属性来源各一份证据一起聚合（见
+        // `input_scopes`）：来源冲突私密胜，任一来源执行
+        // 异常不被另一来源的普通盖掉。
+        for (range_evidence, values) in input_scopes(context, ec, range) {
+            union.extend(values.iter().copied());
+            evidence.push(range_evidence);
         }
     }
     for _ in 0..range_failures {
@@ -182,34 +172,53 @@ fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
     hash.max(1)
 }
 
-/// 应用给 `range` 声明的全部输入范围；哪一步拿不到就报哪一步的原因。
-/// 先查应用属性 `GetAppProperty`（Chromium 等走这条），拿不到
-/// 再查普通属性 `GetProperty`（部分宿主把作用域报在这边）；
-/// 两边都拿不到才报未知，不以任一边的失败掩盖另一边的证据。
-fn input_scopes(
-    context: &ITfContext,
-    ec: u32,
-    range: &ITfRange,
-) -> Result<Vec<InputScope>, ProbeUnknown> {
-    // 两边都失败时执行异常优先于缺失上报：聚合时缺失可被
-    // 普通证据补上、执行异常不行，先报缺失会把异常遮蔽掉。
-    let mut first_error = ProbeUnknown::PropertyUnavailable;
-    if let Ok(property) = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) } {
-        match scopes_from_property(&property, ec, range) {
-            Ok(scopes) => return Ok(scopes),
-            Err(reason) => first_error = merge_probe_error(first_error, reason),
-        }
-    }
-    let property = match unsafe { context.GetProperty(&GUID_PROP_INPUTSCOPE) } {
-        Ok(property) => match property.cast::<ITfReadOnlyProperty>() {
-            Ok(property) => property,
-            Err(_) => return Err(ProbeUnknown::ValueNotInputScope),
-        },
-        Err(_) => return Err(first_error),
+/// 一个范围的两个属性来源证据：应用属性 `GetAppProperty`
+/// （Chromium 等走这条）与普通属性 `GetProperty`（部分宿主
+/// 把作用域报在这边）**都查**，各一份证据一起聚合。
+/// 旧逻辑先查应用属性、查到就返回、失败就 fallback：前一
+/// 来源执行失败（获取 / 读值出错）后另一来源查到普通就
+/// 放行，失败来源可能正是私密声明所在；先查到的普通 /
+/// 空列表也会遮蔽另一来源的私密声明（来源冲突）。
+/// 现在只有明确缺失（来源明确不支持、值 `VT_EMPTY`、空
+/// 列表）可被另一来源的普通证据补上，获取 / 读值异常与
+/// 来源冲突一律 fail-closed（聚合口径见
+/// `aggregate_range_evidence`）。返回值第二项是该来源的
+/// 作用域值（供指纹并集），无值为空。
+fn input_scopes(context: &ITfContext, ec: u32, range: &ITfRange) -> Vec<(RangeEvidence, Vec<i32>)> {
+    let app = match unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) } {
+        Ok(property) => scopes_from_property(&property, ec, range),
+        Err(error) => Err(classify_property_acquire(error.code().0)),
     };
-    match scopes_from_property(&property, ec, range) {
-        Ok(scopes) => Ok(scopes),
-        Err(reason) => Err(merge_probe_error(first_error, reason)),
+    let plain = match unsafe { context.GetProperty(&GUID_PROP_INPUTSCOPE) } {
+        Ok(property) => match property.cast::<ITfReadOnlyProperty>() {
+            Ok(property) => scopes_from_property(&property, ec, range),
+            // ITfProperty 本应实现只读接口，转不过去是值形状
+            // 异常，不是没声明。
+            Err(_) => Err(ProbeUnknown::ValueNotInputScope),
+        },
+        Err(error) => Err(classify_property_acquire(error.code().0)),
+    };
+    vec![source_evidence(app), source_evidence(plain)]
+}
+
+/// 单个属性来源结果转证据：作用域列表按分类（私密 / 普通 /
+/// 空列表缺失 / 未知值），错误按缺失与执行异常分开。
+fn source_evidence(result: Result<Vec<InputScope>, ProbeUnknown>) -> (RangeEvidence, Vec<i32>) {
+    match result {
+        Ok(scopes) => {
+            let values: Vec<i32> = scopes.iter().map(|scope| scope.0).collect();
+            let evidence = match classify_scopes(&values) {
+                ScopeEvidence::Secret => RangeEvidence::Secret,
+                ScopeEvidence::Ordinary => RangeEvidence::Ordinary,
+                ScopeEvidence::Unknown if values.is_empty() => {
+                    RangeEvidence::Missing(ProbeUnknown::EmptyScopeList)
+                }
+                ScopeEvidence::Unknown => RangeEvidence::UnknownValue,
+            };
+            (evidence, values)
+        }
+        Err(reason) if reason.is_missing() => (RangeEvidence::Missing(reason), Vec::new()),
+        Err(reason) => (RangeEvidence::Failed(reason), Vec::new()),
     }
 }
 
@@ -244,6 +253,14 @@ fn scopes_from_property(
     let mut count = 0u32;
     unsafe { scope.GetInputScopes(&mut scopes, &mut count) }
         .map_err(|_| ProbeUnknown::ScopeListUnavailable)?;
+    if count == 0 {
+        // 明确空列表：宿主没声明任何作用域，属缺失（指针
+        // 可为 null）；有个数却没数组才是执行异常。
+        if !scopes.is_null() {
+            unsafe { CoTaskMemFree(Some(scopes.cast())) };
+        }
+        return Ok(Vec::new());
+    }
     if scopes.is_null() {
         return Err(ProbeUnknown::ScopeListUnavailable);
     }
@@ -252,15 +269,5 @@ fn scopes_from_property(
         let list = std::slice::from_raw_parts(scopes, count as usize).to_vec();
         CoTaskMemFree(Some(scopes.cast()));
         Ok(list)
-    }
-}
-
-/// 两处属性来源都失败时合并原因：执行异常优先于缺失，
-/// 缺失不许遮蔽异常（聚合口径不同，见 `field`）。
-fn merge_probe_error(current: ProbeUnknown, reason: ProbeUnknown) -> ProbeUnknown {
-    if !reason.is_missing() || current.is_missing() {
-        reason
-    } else {
-        current
     }
 }

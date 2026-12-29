@@ -286,36 +286,147 @@ try {
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
+[StructLayout(LayoutKind.Sequential)]
+public struct TfProfile {
+    public uint ProfileType;
+    public ushort LangId;
+    public Guid Clsid;
+    public Guid GuidProfile;
+    public Guid CatId;
+    public IntPtr HklSubstitute;
+    public uint Caps;
+    public IntPtr Hkl;
+    public uint Flags;
+}
+[ComImport]
+[Guid("71C6E74C-0F28-11D8-A82A-00065B84435C")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface ITfInputProcessorProfileMgr {
+    [PreserveSig] int ActivateProfile(uint profileType, ushort langId, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, uint flags);
+    [PreserveSig] int DeactivateProfile(uint profileType, ushort langId, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, uint flags);
+    [PreserveSig] int GetProfile(uint profileType, ushort langId, ref Guid clsid, ref Guid guidProfile, IntPtr hkl, out TfProfile profile);
+    [PreserveSig] int EnumProfiles(ushort langId, out IntPtr enumProfiles);
+    [PreserveSig] int ReleaseInputProcessor(ref Guid clsid, uint flags);
+    [PreserveSig] int RegisterProfile(ref Guid clsid, ushort langId, ref Guid guidProfile, [MarshalAs(UnmanagedType.LPWStr)] string desc, uint cchDesc, [MarshalAs(UnmanagedType.LPWStr)] string iconFile, uint cchFile, uint iconIndex, IntPtr hklSubstitute, uint preferredLayout, [MarshalAs(UnmanagedType.Bool)] bool enabledByDefault, uint flags);
+    [PreserveSig] int UnregisterProfile(ref Guid clsid, ushort langId, ref Guid guidProfile, uint flags);
+    [PreserveSig] int GetActiveProfile(ref Guid catId, out TfProfile profile);
+}
 public static class HostProbe {
     delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr hwnd, StringBuilder buf, int max);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr w, StringBuilder l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr w, StringBuilder l, uint flags, uint timeoutMs, out IntPtr result);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
+    [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr r, uint flags);
+    [DllImport("ole32.dll")] static extern void CoUninitialize();
+    [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
     public static void Tap(byte vk) {
         keybd_event(vk, 0, 0, IntPtr.Zero);
         System.Threading.Thread.Sleep(60);
         keybd_event(vk, 0, 2, IntPtr.Zero);
     }
-    public static string EditText(IntPtr parent) {
+    // Bounded readback from a real Edit/RichEdit child only.
+    // Returns false when no edit child exists or the bounded
+    // WM_GETTEXT times out; never falls back to the top-level
+    // window title (a title is not document text evidence).
+    public static bool TryEditText(IntPtr parent, out string text) {
         string found = null;
+        bool ok = false;
         EnumChildWindows(parent, delegate(IntPtr hwnd, IntPtr lp) {
             var cls = new StringBuilder(256);
             GetClassNameW(hwnd, cls, 256);
             string name = cls.ToString();
             if (name == "Edit" || name.StartsWith("RichEdit")) {
-                var text = new StringBuilder(4096);
-                SendMessageW(hwnd, 0x000D, (IntPtr)4096, text); // WM_GETTEXT
-                if (text.Length > 0) { found = text.ToString(); return false; }
+                var buf = new StringBuilder(4096);
+                IntPtr result;
+                // SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000 ms bound.
+                IntPtr sent = SendMessageTimeoutW(hwnd, 0x000D, (IntPtr)4096, buf, 0x0003, 2000, out result);
+                if (sent != IntPtr.Zero) { found = buf.ToString(); ok = true; }
+                return false;
             }
             return true;
         }, IntPtr.Zero);
-        if (found != null) return found;
-        var top = new StringBuilder(4096);
-        SendMessageW(parent, 0x000D, (IntPtr)4096, top);
-        return top.ToString();
+        text = found;
+        return ok;
+    }
+    static ITfInputProcessorProfileMgr ProfileMgr(out int hr) {
+        hr = CoInitializeEx(IntPtr.Zero, 2); // COINIT_APARTMENTTHREADED
+        if (hr < 0) return null;
+        Guid clsid = new Guid("33C53A50-F456-4884-B049-85FD643ECFED"); // CLSID_TF_InputProcessorProfiles
+        Guid iid = new Guid("71C6E74C-0F28-11D8-A82A-00065B84435C");
+        object obj;
+        hr = CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out obj); // CLSCTX_INPROC_SERVER
+        if (hr < 0) { CoUninitialize(); return null; }
+        return (ITfInputProcessorProfileMgr)obj;
+    }
+    // Activate the candidate profile for the whole session and
+    // read the active keyboard profile back. Only a verified
+    // match proves later keystrokes go to this candidate, not
+    // to whatever IME the runner had active. Returns the
+    // previous active profile identity for restore, or null.
+    public static string ActivateAndVerify(string clsidStr, string profileStr, ushort langId, out int hr) {
+        var mgr = ProfileMgr(out hr);
+        if (mgr == null) return null;
+        try {
+            Guid catKeyboard = new Guid("34745C63-B2F0-4784-8B67-5E12C8701A31"); // GUID_TFCAT_TIP_KEYBOARD
+            TfProfile prev;
+            string prevId = null;
+            if (mgr.GetActiveProfile(ref catKeyboard, out prev) >= 0) {
+                prevId = prev.ProfileType + "|" + prev.LangId + "|" + prev.Clsid + "|" + prev.GuidProfile;
+            }
+            Guid clsid = new Guid(clsidStr);
+            Guid profile = new Guid(profileStr);
+            // TF_PROFILETYPE_INPUTPROCESSOR=1,
+            // TF_IPPMF_FORSESSION=0x20000000 | TF_IPPMF_ENABLEPROFILE=1
+            hr = mgr.ActivateProfile(1, langId, ref clsid, ref profile, IntPtr.Zero, 0x20000001);
+            if (hr < 0) return null;
+            TfProfile active;
+            hr = mgr.GetActiveProfile(ref catKeyboard, out active);
+            if (hr < 0) return null;
+            if (active.Clsid != clsid || active.GuidProfile != profile || active.LangId != langId) {
+                hr = unchecked((int)0x80004005); // E_FAIL: active profile is not the candidate
+                return null;
+            }
+            return prevId == null ? "" : prevId;
+        } finally {
+            Marshal.ReleaseComObject(mgr);
+            CoUninitialize();
+        }
+    }
+    public static bool VerifyActive(string clsidStr, string profileStr, ushort langId) {
+        int hr;
+        var mgr = ProfileMgr(out hr);
+        if (mgr == null) return false;
+        try {
+            Guid catKeyboard = new Guid("34745C63-B2F0-4784-8B67-5E12C8701A31");
+            TfProfile active;
+            if (mgr.GetActiveProfile(ref catKeyboard, out active) < 0) return false;
+            return active.Clsid == new Guid(clsidStr)
+                && active.GuidProfile == new Guid(profileStr)
+                && active.LangId == langId;
+        } finally {
+            Marshal.ReleaseComObject(mgr);
+            CoUninitialize();
+        }
+    }
+    public static void RestoreProfile(string prevId) {
+        if (string.IsNullOrEmpty(prevId)) return;
+        string[] parts = prevId.Split('|');
+        if (parts.Length != 4) return;
+        int hr;
+        var mgr = ProfileMgr(out hr);
+        if (mgr == null) return;
+        try {
+            Guid clsid = new Guid(parts[2]);
+            Guid profile = new Guid(parts[3]);
+            mgr.ActivateProfile(uint.Parse(parts[0]), ushort.Parse(parts[1]),
+                ref clsid, ref profile, IntPtr.Zero, 0x20000000);
+        } catch { } finally {
+            Marshal.ReleaseComObject(mgr);
+            CoUninitialize();
+        }
     }
 }
 '@
@@ -333,30 +444,49 @@ public static class HostProbe {
         if ([HostProbe]::GetForegroundWindow() -ne $notepad.MainWindowHandle) {
             Write-Host 'SMOKE UNVERIFIED: Notepad did not take foreground; real TSF host typing NOT verified'
         } else {
-            # Baseline must be empty: Win11 Notepad restores the
-            # previous session, so pre-existing non-ASCII text is
-            # NOT evidence this IME committed anything.
-            $baseline = [HostProbe]::EditText($notepad.MainWindowHandle)
-            $baselineEmpty = ($baseline.Trim().Length -eq 0)
-            if (-not $baselineEmpty) {
-                Write-Host "SMOKE UNVERIFIED: Notepad baseline not empty (session restore?); real TSF host typing NOT verified"
-            }
-            if ($baselineEmpty) {
-            foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
-                [HostProbe]::Tap([byte]$vk)
-                Start-Sleep -Milliseconds 350
-            }
-            [HostProbe]::Tap([byte]0x20)
-            Start-Sleep -Seconds 1
-            $hostText = [HostProbe]::EditText($notepad.MainWindowHandle)
-            # Exact expected first candidate for nihao+space only:
-            # any non-ASCII could come from another IME or restored
-            # text and must not be reported as this IME's commit.
-            if ($hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
-                Write-Host "SMOKE OK: real Notepad host committed expected candidate text"
+            # Activate THIS candidate profile for the session and
+            # verify it is the active keyboard profile before any
+            # keystroke: without this, another IME could produce
+            # the expected text and the evidence would be false.
+            $activateHr = 0
+            $prevProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+            if ($null -eq $prevProfile) {
+                Write-Host ("SMOKE UNVERIFIED: candidate TSF profile activation/verification failed hr=0x{0:X8}; real TSF host typing NOT verified" -f $activateHr)
             } else {
-                Write-Host "SMOKE UNVERIFIED: Notepad readback is not the expected candidate (len=$($hostText.Length)); IME profile may not be active on runner, real TSF host typing NOT verified"
-            }
+                Write-Host "SMOKE OK: candidate TSF profile activated and verified active (lang 0x0804)"
+                try {
+                    # Baseline must be an empty real edit control:
+                    # Win11 Notepad restores the previous session,
+                    # so pre-existing text is NOT evidence. No edit
+                    # child / bounded readback timeout = UNVERIFIED.
+                    $baseline = $null
+                    $baselineOk = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$baseline)
+                    if (-not $baselineOk) {
+                        Write-Host 'SMOKE UNVERIFIED: no Edit/RichEdit child or bounded WM_GETTEXT timed out; real TSF host typing NOT verified'
+                    } elseif ($baseline.Trim().Length -ne 0) {
+                        Write-Host 'SMOKE UNVERIFIED: Notepad baseline not empty (session restore?); real TSF host typing NOT verified'
+                    } else {
+                        foreach ($vk in 0x4E, 0x49, 0x48, 0x41, 0x4F) {
+                            [HostProbe]::Tap([byte]$vk)
+                            Start-Sleep -Milliseconds 350
+                        }
+                        [HostProbe]::Tap([byte]0x20)
+                        Start-Sleep -Seconds 1
+                        $hostText = $null
+                        $readOk = [HostProbe]::TryEditText($notepad.MainWindowHandle, [ref]$hostText)
+                        $stillActive = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                        # Exact expected candidate, bounded readback,
+                        # and the candidate profile still active:
+                        # all three, or it is not evidence.
+                        if ($readOk -and $stillActive -and $hostText.Trim() -eq [string]::Concat([char]0x4F60, [char]0x597D)) {
+                            Write-Host 'SMOKE OK: real Notepad host committed expected candidate text under verified candidate profile'
+                        } else {
+                            Write-Host "SMOKE UNVERIFIED: Notepad readback/profile check failed (readOk=$readOk stillActive=$stillActive len=$(if ($hostText) { $hostText.Length } else { -1 })); real TSF host typing NOT verified"
+                        }
+                    }
+                } finally {
+                    [HostProbe]::RestoreProfile($prevProfile)
+                }
             }
         }
     }
