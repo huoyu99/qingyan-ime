@@ -5,7 +5,7 @@ name: personal-test-installer
 
 on:
   push:
-    branches: [hotfix/pipe-overlapped-20261227, test/b18-b02-b11-20261228]
+    branches: [hotfix/pipe-overlapped-20261227, test/b18-b02-b11-20261228, test/chatgpt-b18-fallback-20261230]
     paths: ['.github/workflows/personal-test-installer.yml', 'apps/windows/installer/smoke-test.ps1', 'apps/windows/installer/qingjian.iss']
 
 permissions:
