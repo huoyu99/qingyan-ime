@@ -88,13 +88,71 @@ function Write-DiagnosticLogTail([string]$Stage) {
                 $clean = $clean -replace [regex]::Escape($env:APPDATA), '<appdata>'
                 # Raw per-source probe diagnostics (app/plain HRESULT +
                 # out-pointer shape, B18) need both sources visible.
-                $limit = if ($clean -match 'privacy probe sources') { 700 } else { 300 }
+                $limit = if ($clean -match 'privacy probe sources') { 1600 } else { 300 }
                 if ($clean.Length -gt $limit) { $clean = $clean.Substring(0,$limit) }
                 Write-Host "SMOKE DIAG: $clean"
             }
         }
     } catch {
         Write-Host "SMOKE INFO: diag stage=$Stage log tail failed: $(Format-ProbeError $_)"
+    }
+}
+# Per-stage diagnostic snapshot/export (B18): snapshot the log line
+# counts before a stage, then immediately after the stage export only
+# the lines written during it, labelled with the stage and the
+# Server/Edge pids. The end-of-run tail alone lost the ordinary-field
+# raw probe sources behind later password/defocus lines; staged
+# export keeps each field's evidence bound to its stage. Log lines
+# themselves carry the host [pid N]. Same allowlist/desanitize caps
+# as Write-DiagnosticLogTail; never dumps raw logs.
+function Get-DiagnosticLogSnapshot {
+    $snapshot = @{}
+    try {
+        $logDir = Join-Path $env:LOCALAPPDATA 'Qingjian\logs'
+        $today = Get-Date -Format 'yyyy-MM-dd'
+        foreach ($prefix in 'tsf','server') {
+            $file = Join-Path $logDir "$prefix.$today.log"
+            $snapshot[$prefix] = if (Test-Path $file) {
+                @(Get-Content $file -ErrorAction SilentlyContinue).Count
+            } else { 0 }
+        }
+    } catch {
+        Write-Host "SMOKE INFO: diag snapshot failed: $(Format-ProbeError $_)"
+    }
+    return $snapshot
+}
+function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid, [uint32]$EdgePid) {
+    try {
+        $logDir = Join-Path $env:LOCALAPPDATA 'Qingjian\logs'
+        $today = Get-Date -Format 'yyyy-MM-dd'
+        foreach ($prefix in 'tsf','server') {
+            $file = Join-Path $logDir "$prefix.$today.log"
+            if (-not (Test-Path $file)) {
+                Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix log not present"
+                continue
+            }
+            $all = @(Get-Content $file -ErrorAction SilentlyContinue)
+            $from = 0
+            if ($null -ne $Snapshot -and $Snapshot.ContainsKey($prefix)) {
+                $from = [int]$Snapshot[$prefix]
+                if ($from -gt $all.Count) { $from = 0 }
+            }
+            $new = if ($all.Count -gt $from) { @($all[$from..($all.Count - 1)]) } else { @() }
+            $lines = @($new |
+                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=' } |
+                Select-Object -Last 60)
+            Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix newLines=$($new.Count) matched=$($lines.Count)"
+            foreach ($line in $lines) {
+                $clean = $line -replace [regex]::Escape($env:USERPROFILE), '<userprofile>'
+                $clean = $clean -replace [regex]::Escape($env:LOCALAPPDATA), '<localappdata>'
+                $clean = $clean -replace [regex]::Escape($env:APPDATA), '<appdata>'
+                $limit = if ($clean -match 'privacy probe sources') { 1600 } else { 300 }
+                if ($clean.Length -gt $limit) { $clean = $clean.Substring(0,$limit) }
+                Write-Host "SMOKE DIAG stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix`: $clean"
+            }
+        }
+    } catch {
+        Write-Host "SMOKE INFO: diag stage=$Stage export failed: $(Format-ProbeError $_)"
     }
 }
 function Send-Frame($Pipe, [string]$Json) {
@@ -1367,6 +1425,7 @@ try {
                 } else {
                     # Keyboard positive: ordinary field, proven focused.
                     $kbPositive = $false
+                    $diagSnapOrdinaryKb = Get-DiagnosticLogSnapshot
                     $textEdit.SetFocus()
                     Start-Sleep -Seconds 1
                     $focused = Get-FocusedElementSafe
@@ -1396,6 +1455,7 @@ try {
                             $textEdit.SetFocus()
                             Start-Sleep -Seconds 1
                         }
+                        Write-DiagnosticLogSince 'edge-ordinary-keyboard' $diagSnapOrdinaryKb $srvPidDual $edgeOwnerPid
                         if ($promptSeen -and $postOk -and $null -ne $afterVal -and $afterVal.Length -eq 0) {
                             $kbPositive = $true
                             Write-Host 'SMOKE OK: Edge ordinary field + synthetic (injected) Ctrl+Shift+Space showed voice notice prompt from same Server pid (DLL graded Ordinary, hotkey eaten and reached Server; no model so no recording; not physical-key evidence)'
@@ -1407,6 +1467,7 @@ try {
                     # Mouse on ordinary field: no model => gate closed
                     # by design, native menu, no prompt. INFO only,
                     # never an OK line (see header).
+                    $diagSnapOrdinaryMouse = Get-DiagnosticLogSnapshot
                     $textEdit.SetFocus()
                     Start-Sleep -Milliseconds 500
                     if (Test-DualPreconditions $edgeHwnd $srvPidDual 'mouse-ordinary-before') {
@@ -1424,8 +1485,10 @@ try {
                         [HostProbe]::Tap([byte]0x1B) # Esc dismisses context menu
                         Start-Sleep -Milliseconds 500
                     }
+                    Write-DiagnosticLogSince 'edge-ordinary-mouse' $diagSnapOrdinaryMouse $srvPidDual $edgeOwnerPid
                     [void](Wait-PromptState $srvPidDual $false 6000)
                     # Keyboard negative: password field, proven focused.
+                    $diagSnapPasswordKb = Get-DiagnosticLogSnapshot
                     $passEdit.SetFocus()
                     Start-Sleep -Seconds 1
                     $focused = Get-FocusedElementSafe
@@ -1442,6 +1505,7 @@ try {
                         [DualProbe]::HotkeyUp()
                         $postOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'keyboard-password-after'
                         Write-Host "SMOKE INFO: dual password synthetic hotkey promptSeen=$passPrompt prompt='$passPromptInfo'"
+                        Write-DiagnosticLogSince 'edge-password-keyboard' $diagSnapPasswordKb $srvPidDual $edgeOwnerPid
                         if ($passPrompt) {
                             Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on synthetic Ctrl+Shift+Space; investigate before trusting B01'
                         } elseif ($kbPositive -and $postOk) {
@@ -1454,6 +1518,7 @@ try {
                         # only. INFO/UNVERIFIED only, no OK line:
                         # with the mouse gate closed for lack of a
                         # model this cannot prove password grading.
+                        $diagSnapPasswordMouse = Get-DiagnosticLogSnapshot
                         $passEdit.SetFocus()
                         Start-Sleep -Milliseconds 500
                         if (Test-DualPreconditions $edgeHwnd $srvPidDual 'mouse-password-before') {
@@ -1465,6 +1530,7 @@ try {
                             Start-Sleep -Milliseconds 800
                             $passMouseMenu = [DualProbe]::MenuVisible()
                             Write-Host "SMOKE INFO: Edge password field synthetic right-button hold (no model): prompt=$passMousePrompt nativeMenu=$passMouseMenu"
+                            Write-DiagnosticLogSince 'edge-password-mouse' $diagSnapPasswordMouse $srvPidDual $edgeOwnerPid
                             if ($passMousePrompt) {
                                 Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PASSWORD FIELD on synthetic right-button hold; investigate before trusting B01'
                             } else {

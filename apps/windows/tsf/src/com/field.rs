@@ -154,6 +154,15 @@ pub(crate) enum ProbeUnknown {
     /// fallback 查到普通就放行——失败的来源可能正是私密
     /// 声明所在，普通证据不许盖掉它。
     PropertyAcquireFailed,
+    /// 普通属性 `GetProperty(GUID_PROP_INPUTSCOPE)` 获取
+    /// 失败（Edge 实测 `E_FAIL`），但 `EnumProperties`
+    /// 成功遍历结束、且枚举出的属性里没有任何一个在当前
+    /// 范围给出 `ITfInputScope` 值：普通属性确实不存在，
+    /// 属明确缺失。注意这不是把 `E_FAIL` 泛化成缺失——
+    /// 枚举没走完 / 枚举失败 / 找到输入作用域值时都不用
+    /// 这个原因，前者保持获取异常、后者按读到的值严格
+    /// 聚合（见 [`plain_absent_by_enumeration`]）。
+    PlainPropertyAbsent,
     /// 属性值是 `VT_EMPTY`：该范围没设作用域，属缺失。
     NoScopeDeclared,
     /// 作用域列表为空：宿主没声明任何作用域，属缺失。
@@ -179,6 +188,7 @@ impl ProbeUnknown {
             Self::NoSelection => "no-selection",
             Self::PropertyUnsupported => "property-unsupported",
             Self::PropertyAcquireFailed => "property-acquire-failed",
+            Self::PlainPropertyAbsent => "plain-property-absent",
             Self::NoScopeDeclared => "no-scope-declared",
             Self::EmptyScopeList => "empty-scope-list",
             Self::PropertyReadFailed => "property-read-failed",
@@ -193,7 +203,10 @@ impl ProbeUnknown {
     pub(crate) fn is_missing(self) -> bool {
         matches!(
             self,
-            Self::PropertyUnsupported | Self::NoScopeDeclared | Self::EmptyScopeList
+            Self::PropertyUnsupported
+                | Self::PlainPropertyAbsent
+                | Self::NoScopeDeclared
+                | Self::EmptyScopeList
         )
     }
 }
@@ -242,6 +255,29 @@ pub(crate) fn classify_property_acquire_raw(
         (code, false) if code < 0 => Some(classify_property_acquire(code)),
         _ => Some(ProbeUnknown::PropertyAcquireFailed),
     }
+}
+
+/// 普通属性获取失败时，枚举证据能不能把它证实为缺失。
+///
+/// Microsoft 文档里 `GUID_PROP_INPUTSCOPE` 的权威来源是
+/// 应用属性 `GetAppProperty`（宿主经 `ITfContextOwner` /
+/// `ITextStoreACP` 给当前字段的作用域）；`GetProperty`
+/// 是另一个可写的文本属性，部分宿主 / 文本服务把作用域
+/// 报在那边，所以两来源都查、严格聚合。但 Edge 实测
+/// 普通框 `GetProperty` 恒 `E_FAIL`：只按获取异常处理，
+/// 应用属性给出的普通证据永远被它盖掉判 `Unknown`
+/// （B18），密码框却因私密优先判对。`E_FAIL` 本身不
+/// 证明缺失（断开 / 锁定同样失败），不能泛化；只有
+/// `EnumProperties` 成功遍历结束、且没有任何枚举属性
+/// 在当前范围给出 `ITfInputScope` 值，才证实普通属性
+/// 不存在。枚举失败 / 没走完保持获取异常；找到输入
+/// 作用域值时不用缺失结论，调用方按读到的值严格聚合
+/// （私密胜、未知值不放行）。
+pub(crate) fn plain_absent_by_enumeration(
+    enumeration_completed: bool,
+    found_input_scope_value: bool,
+) -> bool {
+    enumeration_completed && !found_input_scope_value
 }
 
 /// 一个范围的作用域证据（选区 / 起点 / 终点各一份）。
@@ -831,6 +867,53 @@ mod tests {
                 R::Missing(U::NoScopeDeclared),
             ])
             .0,
+            None
+        );
+    }
+
+    #[test]
+    fn plain_absent_only_when_enumeration_completes_without_input_scope() {
+        use ProbeUnknown as U;
+        use RangeEvidence as R;
+        // 枚举成功走完且没找到输入作用域值：普通属性缺失，
+        // 可被应用属性的普通证据补上（B18 Edge 普通框形状：
+        // app 普通 + plain E_FAIL 经枚举证实缺失 = 普通）。
+        assert!(plain_absent_by_enumeration(true, false));
+        assert!(U::PlainPropertyAbsent.is_missing());
+        assert_eq!(
+            aggregate_range_evidence(&[R::Ordinary, R::Missing(U::PlainPropertyAbsent)]),
+            (Some(false), None)
+        );
+        // 私密仍胜：枚举缺失不许盖掉应用属性的私密声明。
+        assert_eq!(
+            aggregate_range_evidence(&[R::Secret, R::Missing(U::PlainPropertyAbsent)]),
+            (Some(true), None)
+        );
+        // 全缺失仍未知：缺失本身不是普通证据。
+        assert_eq!(
+            aggregate_range_evidence(&[
+                R::Missing(U::PlainPropertyAbsent),
+                R::Missing(U::NoScopeDeclared),
+            ])
+            .0,
+            None
+        );
+        // 枚举没走完 / 失败：不证实缺失，调用方保持
+        // PropertyAcquireFailed，普通证据盖不掉它。
+        assert!(!plain_absent_by_enumeration(false, false));
+        assert_eq!(
+            aggregate_range_evidence(&[R::Ordinary, R::Failed(U::PropertyAcquireFailed)]),
+            (None, Some(U::PropertyAcquireFailed))
+        );
+        // 找到输入作用域值：不用缺失结论，按读到的值聚合
+        // （读到私密即私密，读到未知值即未知）。
+        assert!(!plain_absent_by_enumeration(true, true));
+        assert_eq!(
+            aggregate_range_evidence(&[R::Ordinary, R::Secret]),
+            (Some(true), None)
+        );
+        assert_eq!(
+            aggregate_range_evidence(&[R::Ordinary, R::UnknownValue]).0,
             None
         );
     }

@@ -7,14 +7,15 @@ use std::mem::ManuallyDrop;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VT_EMPTY, VT_UNKNOWN, VariantClear};
 use windows::Win32::UI::TextServices::{
-    GUID_PROP_INPUTSCOPE, ITfContext, ITfInputScope, ITfProperty, ITfRange, ITfReadOnlyProperty,
-    InputScope, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION,
+    GUID_PROP_INPUTSCOPE, IEnumTfProperties, ITfContext, ITfInputScope, ITfProperty, ITfRange,
+    ITfReadOnlyProperty, InputScope, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
+    TF_SELECTION,
 };
 use windows::core::Interface;
 
 use crate::com::field::{
     ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence,
-    classify_property_acquire_raw, classify_scopes,
+    classify_property_acquire_raw, classify_scopes, plain_absent_by_enumeration,
 };
 use crate::com::log::log;
 
@@ -144,11 +145,17 @@ pub(crate) fn context_private(
     let mut union: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
     let mut evidence: Vec<RangeEvidence> = Vec::with_capacity(ranges.len());
     let mut diagnostics: Vec<String> = Vec::new();
+    // 普通属性枚举快照只在普通属性获取失败时才建（见
+    // `input_scopes`），三个范围共用同一份枚举结果、
+    // 各自按当前范围扫值，不重复枚举。
+    let mut enumerated: Option<EnumeratedProperties> = None;
     for range in &ranges {
         // 每个范围两个属性来源各一份证据一起聚合（见
         // `input_scopes`）：来源冲突私密胜，任一来源执行
         // 异常不被另一来源的普通盖掉。
-        for ((range_evidence, values), diagnostic) in input_scopes(context, ec, range) {
+        for ((range_evidence, values), diagnostic) in
+            input_scopes(context, ec, range, &mut enumerated)
+        {
             union.extend(values.iter().copied());
             evidence.push(range_evidence);
             // 三个范围同形状的诊断只留一份，日志里看得出
@@ -159,11 +166,21 @@ pub(crate) fn context_private(
             }
         }
     }
-    log_probe_diagnostic(&diagnostics.join(" | "));
     for _ in 0..range_failures {
         evidence.push(RangeEvidence::Failed(ProbeUnknown::RangeUnavailable));
     }
     let (result, reason) = aggregate_range_evidence(&evidence);
+    // 诊断带上本次判定结果一起记，且不去重：探针轮询
+    // 在 debug 下逐次留痕，smoke 按阶段快照导出时普通 /
+    // 密码 / 失焦各阶段的原始来源都在，不被上一阶段同
+    // 形状的诊断去重吞掉（B18 普通阶段证据曾因此丢失）。
+    // 只含 HRESULT / 指针空非空 / vt / 作用域枚举值 /
+    // 判定结果，不含字段文本；日志开关默认关。
+    log(&format!(
+        "privacy probe sources: {} result={result:?} reason={}",
+        diagnostics.join(" | "),
+        reason.map_or("-", ProbeUnknown::label)
+    ));
     match result {
         Some(_) => (result, scope_fingerprint(union.iter().copied()), None),
         None => (None, 0, reason),
@@ -179,25 +196,6 @@ fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash.max(1)
-}
-
-thread_local! {
-    /// 上一份已记日志的探针诊断（两来源原始返回形状）：
-    /// 探针轮询频繁，同形状不重复记，形状变了才记新一份。
-    /// 只含 HRESULT / 指针空非空 / vt / 作用域枚举值，
-    /// 不含字段文本。
-    static LAST_PROBE_DIAGNOSTIC: std::cell::RefCell<String> =
-        const { std::cell::RefCell::new(String::new()) };
-}
-
-fn log_probe_diagnostic(diagnostic: &str) {
-    LAST_PROBE_DIAGNOSTIC.with(|slot| {
-        let mut last = slot.borrow_mut();
-        if *last != diagnostic {
-            log(&format!("privacy probe sources: {diagnostic}"));
-            *last = diagnostic.to_owned();
-        }
-    });
 }
 
 /// 一个范围的两个属性来源证据：应用属性 `GetAppProperty`
@@ -223,6 +221,7 @@ fn input_scopes(
     context: &ITfContext,
     ec: u32,
     range: &ITfRange,
+    enumerated: &mut Option<EnumeratedProperties>,
 ) -> Vec<((RangeEvidence, Vec<i32>), String)> {
     let (app, app_diag) = match acquire_app_property(context) {
         (Ok(property), diag) => {
@@ -231,22 +230,178 @@ fn input_scopes(
         }
         (Err(reason), diag) => (Err(reason), diag),
     };
-    let (plain, plain_diag) = match acquire_plain_property(context) {
-        (Ok(property), diag) => match property.cast::<ITfReadOnlyProperty>() {
-            Ok(property) => {
-                let (result, read_diag) = scopes_from_property(&property, ec, range);
-                (result, format!("{diag} {read_diag}"))
+    let mut sources = vec![(source_evidence(app), format!("app[{app_diag}]"))];
+    match acquire_plain_property(context) {
+        (Ok(property), diag) => {
+            let (plain, plain_diag) = match property.cast::<ITfReadOnlyProperty>() {
+                Ok(property) => {
+                    let (result, read_diag) = scopes_from_property(&property, ec, range);
+                    (result, format!("{diag} {read_diag}"))
+                }
+                // ITfProperty 本应实现只读接口，转不过去是值形状
+                // 异常，不是没声明。
+                Err(_) => (Err(ProbeUnknown::ValueNotInputScope), diag),
+            };
+            sources.push((source_evidence(plain), format!("plain[{plain_diag}]")));
+        }
+        (Err(reason), diag) if reason == ProbeUnknown::PropertyAcquireFailed => {
+            // 普通属性获取异常（Edge 实测 E_FAIL）：不泛化
+            // 成缺失，先看枚举证据（见
+            // `plain_absent_by_enumeration`）。枚举只建一次、
+            // 三个范围共用；扫值按当前范围做。
+            let snapshot = enumerated.get_or_insert_with(|| enumerate_properties(context));
+            let (found, value_failures) = scan_enumerated_input_scopes(snapshot, ec, range);
+            let enum_diag = format!(
+                "{diag} enum[{} found={} value_failures={value_failures}]",
+                snapshot.diag,
+                found.len()
+            );
+            if plain_absent_by_enumeration(snapshot.completed, !found.is_empty()) {
+                sources.push((
+                    source_evidence(Err(ProbeUnknown::PlainPropertyAbsent)),
+                    format!("plain[{enum_diag}]"),
+                ));
+            } else if found.is_empty() {
+                // 枚举没走完 / 失败：保持获取异常，普通证据
+                // 盖不掉它。
+                sources.push((source_evidence(Err(reason)), format!("plain[{enum_diag}]")));
+            } else {
+                // 枚举里读到了输入作用域值：按读到的值严格
+                // 聚合（每份一份证据，私密胜、未知值不放行）。
+                for result in found {
+                    sources.push((source_evidence(result), format!("plain[{enum_diag}]")));
+                }
             }
-            // ITfProperty 本应实现只读接口，转不过去是值形状
-            // 异常，不是没声明。
-            Err(_) => (Err(ProbeUnknown::ValueNotInputScope), diag),
-        },
-        (Err(reason), diag) => (Err(reason), diag),
-    };
-    vec![
-        (source_evidence(app), format!("app[{app_diag}]")),
-        (source_evidence(plain), format!("plain[{plain_diag}]")),
-    ]
+        }
+        (Err(reason), diag) => {
+            sources.push((source_evidence(Err(reason)), format!("plain[{diag}]")));
+        }
+    }
+    sources
+}
+
+/// `EnumProperties` 的一次快照：枚举到的全部属性对象、
+/// 是否成功遍历结束、脱敏诊断。只在普通属性获取异常时
+/// 建，同一轮探针的三个范围共用。
+struct EnumeratedProperties {
+    properties: Vec<ITfProperty>,
+    completed: bool,
+    diag: String,
+}
+
+/// 枚举上限：正常上下文属性个数是十量级，超过说明枚举
+/// 形状异常，按没走完处理（保持 Unknown），不无限扫。
+const MAX_ENUMERATED_PROPERTIES: usize = 512;
+
+/// 原始调用 `EnumProperties` 并遍历到结束。枚举出的
+/// `ITfProperty` 没有 GUID getter（`GetType` 给的是
+/// 属性样式类别，不是属性 GUID），所以身份靠当前范围
+/// 的值认：值是 `ITfInputScope` 的就是输入作用域属性
+/// （见 `scan_enumerated_input_scopes`）。
+fn enumerate_properties(context: &ITfContext) -> EnumeratedProperties {
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: context 是活的 ITfContext，raw 是可写的 out 槽；
+    // 返回的枚举器（若有）按 COM 规则由调用方持有。
+    let hr = unsafe { (context.vtable().EnumProperties)(context.as_raw(), &mut raw) };
+    if hr.0 != 0 || raw.is_null() {
+        if !raw.is_null() {
+            drop(unsafe { IEnumTfProperties::from_raw(raw) });
+        }
+        return EnumeratedProperties {
+            properties: Vec::new(),
+            completed: false,
+            diag: format!(
+                "hr={:#010x} ptr={} count=0 completed=false",
+                hr.0 as u32,
+                if raw.is_null() { "null" } else { "nonnull" }
+            ),
+        };
+    }
+    let enumerator = unsafe { IEnumTfProperties::from_raw(raw) };
+    let mut properties: Vec<ITfProperty> = Vec::new();
+    let mut completed = false;
+    let mut next_hr = 0i32;
+    loop {
+        if properties.len() >= MAX_ENUMERATED_PROPERTIES {
+            break;
+        }
+        let mut batch: [*mut core::ffi::c_void; 16] = [std::ptr::null_mut(); 16];
+        let mut fetched = 0u32;
+        // SAFETY: enumerator 是活接口，batch / fetched 是
+        // 可写的 out 槽；fetched 个对象由调用方持有。
+        let hr = unsafe {
+            (enumerator.vtable().Next)(
+                enumerator.as_raw(),
+                batch.len() as u32,
+                batch.as_mut_ptr(),
+                &mut fetched,
+            )
+        };
+        next_hr = hr.0;
+        if hr.0 < 0 || fetched as usize > batch.len() {
+            // 枚举出错 / 返回形状矛盾：没走完。已取到的
+            // 对象仍要释放（转成接口类型随 Vec 一起 drop）。
+            for slot in batch.iter().take((fetched as usize).min(batch.len())) {
+                if !slot.is_null() {
+                    properties.push(unsafe { ITfProperty::from_raw(*slot) });
+                }
+            }
+            break;
+        }
+        let mut shape_ok = true;
+        for slot in batch.iter().take(fetched as usize) {
+            if slot.is_null() {
+                shape_ok = false;
+            } else {
+                properties.push(unsafe { ITfProperty::from_raw(*slot) });
+            }
+        }
+        if !shape_ok {
+            break;
+        }
+        if (fetched as usize) < batch.len() {
+            // 取不满一批且没报错：枚举结束（S_FALSE 或
+            // S_OK 取空都算走完）。
+            completed = true;
+            break;
+        }
+    }
+    EnumeratedProperties {
+        diag: format!(
+            "hr=0x00000000 next_hr={:#010x} count={} completed={completed}",
+            next_hr as u32,
+            properties.len()
+        ),
+        properties,
+        completed,
+    }
+}
+
+/// 在当前范围扫枚举属性的值：值是 `ITfInputScope` 的
+/// 收集其作用域结果（读列表失败也算找到、按异常聚合）；
+/// 值是其它类型 / `VT_EMPTY` 的不是输入作用域属性；
+/// `GetValue` 报错的属性在当前范围给不出值、计入
+/// `value_failures` 进诊断，但不单独否决枚举结论——
+/// 否决只看枚举本身有没有走完。
+fn scan_enumerated_input_scopes(
+    snapshot: &EnumeratedProperties,
+    ec: u32,
+    range: &ITfRange,
+) -> (Vec<Result<Vec<InputScope>, ProbeUnknown>>, usize) {
+    let mut found = Vec::new();
+    let mut value_failures = 0usize;
+    for property in &snapshot.properties {
+        let Ok(property) = property.cast::<ITfReadOnlyProperty>() else {
+            value_failures += 1;
+            continue;
+        };
+        match read_input_scope_value(&property, ec, range).0 {
+            ScopeRead::Found(result) => found.push(result),
+            ScopeRead::NotInputScope(_) => {}
+            ScopeRead::GetValueFailed => value_failures += 1,
+        }
+    }
+    (found, value_failures)
 }
 
 /// 原始调用 `GetAppProperty(GUID_PROP_INPUTSCOPE)`：
@@ -324,16 +479,44 @@ fn source_evidence(result: Result<Vec<InputScope>, ProbeUnknown>) -> (RangeEvide
     }
 }
 
-/// 在给定范围上读属性值并取作用域列表。`GetValue` 同样
-/// 走原始调用留 HRESULT 进诊断：失败码是读值异常；成功
-/// 码再按 vt 分缺失（`VT_EMPTY`）与形状异常，口径与
-/// 旧高层包装一致（成功码含 `S_FALSE` 时仍看 vt，
-/// vt 不是确知作用域就不放行）。
+/// 一个属性在给定范围的值是不是输入作用域：枚举扫描靠
+/// 它认身份，直接来源靠它分缺失与异常。
+enum ScopeRead {
+    /// 值是 `ITfInputScope`：作用域列表结果（取列表
+    /// 失败是执行异常，不当没找到）。
+    Found(Result<Vec<InputScope>, ProbeUnknown>),
+    /// 值不是输入作用域（`VT_EMPTY` 没声明 / 错类型）：
+    /// 原因供直接来源分缺失与形状异常。
+    NotInputScope(ProbeUnknown),
+    /// `GetValue` 本身报错：这个属性在当前范围给不出值。
+    GetValueFailed,
+}
+
+/// 在给定范围上读属性值并取作用域列表（直接来源口径：
+/// 读值失败与值形状不对都是执行异常，`VT_EMPTY` 是缺失）。
 fn scopes_from_property(
     property: &ITfReadOnlyProperty,
     ec: u32,
     range: &ITfRange,
 ) -> (Result<Vec<InputScope>, ProbeUnknown>, String) {
+    let (read, diag) = read_input_scope_value(property, ec, range);
+    let result = match read {
+        ScopeRead::Found(result) => result,
+        ScopeRead::NotInputScope(reason) => Err(reason),
+        ScopeRead::GetValueFailed => Err(ProbeUnknown::PropertyReadFailed),
+    };
+    (result, diag)
+}
+
+/// 读属性值并判断是不是输入作用域。`GetValue` 走原始
+/// 调用留 HRESULT 进诊断：失败码单独一类；成功码再按
+/// vt 分（成功码含 `S_FALSE` 时仍看 vt，vt 不是确知
+/// 作用域就不放行）。
+fn read_input_scope_value(
+    property: &ITfReadOnlyProperty,
+    ec: u32,
+    range: &ITfRange,
+) -> (ScopeRead, String) {
     let mut value = windows::Win32::System::Variant::VARIANT::default();
     // SAFETY: property / range 是活接口，value 是可写的 out 槽。
     let hr =
@@ -343,7 +526,7 @@ fn scopes_from_property(
         // 宿主按 COM 约定不填，清理空值无副作用。
         let _ = unsafe { VariantClear(&mut value) };
         return (
-            Err(ProbeUnknown::PropertyReadFailed),
+            ScopeRead::GetValueFailed,
             format!("getvalue_hr={:#010x}", hr.0 as u32),
         );
     }
@@ -376,7 +559,7 @@ fn scopes_from_property(
         Ok(scope) => scope,
         Err(reason) => {
             return (
-                Err(reason),
+                ScopeRead::NotInputScope(reason),
                 format!("getvalue_hr={:#010x} vt={vt}", hr.0 as u32),
             );
         }
@@ -395,7 +578,10 @@ fn scopes_from_property(
         if !scopes.is_null() {
             unsafe { CoTaskMemFree(Some(scopes.cast())) };
         }
-        return (Err(ProbeUnknown::ScopeListUnavailable), diag);
+        return (
+            ScopeRead::Found(Err(ProbeUnknown::ScopeListUnavailable)),
+            diag,
+        );
     }
     if count == 0 {
         // 明确空列表：宿主没声明任何作用域，属缺失（指针
@@ -403,10 +589,13 @@ fn scopes_from_property(
         if !scopes.is_null() {
             unsafe { CoTaskMemFree(Some(scopes.cast())) };
         }
-        return (Ok(Vec::new()), diag);
+        return (ScopeRead::Found(Ok(Vec::new())), diag);
     }
     if scopes.is_null() {
-        return (Err(ProbeUnknown::ScopeListUnavailable), diag);
+        return (
+            ScopeRead::Found(Err(ProbeUnknown::ScopeListUnavailable)),
+            diag,
+        );
     }
     // SAFETY: GetInputScopes 返回 count 个元素的 CoTaskMem 数组，由调用方释放。
     let list = unsafe {
@@ -415,5 +604,8 @@ fn scopes_from_property(
         list
     };
     let values: Vec<i32> = list.iter().map(|scope| scope.0).collect();
-    (Ok(list), format!("{diag} values={values:?}"))
+    (
+        ScopeRead::Found(Ok(list)),
+        format!("{diag} values={values:?}"),
+    )
 }
