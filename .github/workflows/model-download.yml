@@ -9,6 +9,9 @@ on:
       - 'crates/qingjian-download/src/verified.rs'
       - 'crates/qingjian-download/src/http.rs'
       - 'crates/qingjian-voice-offline/src/worker.rs'
+      - 'apps/windows/server/src/voice/state.rs'
+      - 'apps/windows/tsf/src/com/edit/surrounding.rs'
+      - 'apps/windows/tsf/src/com/field.rs'
 permissions:
   contents: read
 concurrency:
@@ -54,3 +57,8 @@ jobs:
           QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
           QINGYAN_TEST_WAV: ${{ github.workspace }}/qingyan-test-zh.wav
         run: cargo test -p qingjian-voice-offline --locked real_downloaded_model_decodes_silence_and_speech -- --ignored --nocapture
+      - name: Real voice session controlled recording end to end (B09/B06)
+        env:
+          QINGYAN_MODEL_DOWNLOAD_DIR: ${{ runner.temp }}/qingyan-model-download
+          QINGYAN_TEST_WAV: ${{ github.workspace }}/qingyan-test-zh.wav
+        run: cargo test -p qingjian-windows-server --locked real_voice_session_controlled_recording_end_to_end -- --ignored --nocapture
