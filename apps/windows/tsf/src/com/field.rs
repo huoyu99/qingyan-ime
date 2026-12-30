@@ -162,9 +162,14 @@ pub(crate) struct ProbeRefreshGuards {
 /// - 请求中纪元 / 焦点上下文变了（切字段、迟到回调落到
 ///   新字段上）：`Unknown`，重读到的普通证据整份不认，
 ///   字段隔离不为首按让路。
-/// - 请求失败：不升级，只保留请求前仍新鲜的那份
-///   （`pre` 为 `None` 即 `Unknown`）；失败前回调若已
-///   查出私密，共享私密复核在上面先拦成 `Private`。
+/// - 请求失败：不升级，也不回退信任请求前那份——`pre`
+///   只在请求前那一刻新鲜，请求耗时可能已越过 TTL，
+///   现场上下文 / 代次也可能已变（复核在上面先拦）。
+///   只有请求后重读仍在新鲜期内、且与 `pre` 完全一致
+///   （同一结果同一指纹）才保留旧证据；重读为空（已
+///   过期 / 被清）、或重读与 `pre` 不同（失败期间落了
+///   新结果，不凭失败升级），一律 `Unknown`。例外：
+///   重读查出私密照样 `Private`，取消信号不降级。
 pub(crate) fn resolve_probe_refresh(
     pre: Option<(Option<bool>, u64)>,
     post: Option<(Option<bool>, u64)>,
@@ -181,11 +186,18 @@ pub(crate) fn resolve_probe_refresh(
         return (FieldGrade::Unknown, 0);
     }
     if guards.request_failed {
-        return match pre {
-            Some((result, fingerprint)) => {
-                (grade_from_probe(Some(result), false, false), fingerprint)
+        // 请求失败后 `pre` 不再是当前证据：它只在请求前
+        // 新鲜，请求本身可能耗过 TTL。重读 `post` 才是
+        // 请求后这一刻的新鲜期复核（调用方以同一 TTL
+        // 重读）；`post` 与 `pre` 完全一致才证明旧证据
+        // 此刻仍新鲜且现场未变，其余一律 Unknown，
+        // 不拿过期 / 已失效的普通证据放行。
+        return match (pre, post) {
+            (_, Some((Some(true), fingerprint))) => (FieldGrade::Private, fingerprint),
+            (Some(before), Some(after)) if before == after => {
+                (grade_from_probe(Some(before.0), false, false), before.1)
             }
-            None => (FieldGrade::Unknown, 0),
+            _ => (FieldGrade::Unknown, 0),
         };
     }
     match post {
@@ -857,18 +869,46 @@ mod tests {
             resolve_probe_refresh(None, None, guards),
             (FieldGrade::Unknown, 0)
         );
-        // 请求失败但请求前那份仍新鲜普通：只保留旧证据，
-        // 不凭失败升级；旧证据是私密 / 未知也照旧。
+        // 请求失败且请求后重读为空：请求前那份普通证据
+        // 可能已越过 TTL / 被失效清掉，不回退信任，
+        // Unknown（B18：失败时继续信任过期普通是缺陷）。
         assert_eq!(
             resolve_probe_refresh(Some((Some(false), 7)), None, guards),
-            (FieldGrade::Ordinary, 7)
-        );
-        assert_eq!(
-            resolve_probe_refresh(Some((Some(true), 9)), None, guards).0,
-            FieldGrade::Private
+            (FieldGrade::Unknown, 0)
         );
         assert_eq!(
             resolve_probe_refresh(Some((None, 0)), None, guards),
+            (FieldGrade::Unknown, 0)
+        );
+        // 请求失败但重读仍新鲜且与请求前完全一致：旧
+        // 证据此刻仍在 TTL 内、现场未变，只保留不升级。
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((Some(false), 7)), guards),
+            (FieldGrade::Ordinary, 7)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((None, 0)), Some((None, 0)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        // 请求失败期间重读落了不同的新结果：不凭失败
+        // 升级成普通，也不沿用旧指纹，Unknown 等下一拍
+        // 正常探针确认；唯独重读查出私密照样 Private，
+        // 取消信号不降级（请求前私密、重读为空也一样
+        // 只降到 Unknown 不放行，见上）。
+        assert_eq!(
+            resolve_probe_refresh(Some((None, 0)), Some((Some(false), 7)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((Some(false), 8)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((Some(true), 9)), guards),
+            (FieldGrade::Private, 9)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(true), 9)), None, guards),
             (FieldGrade::Unknown, 0)
         );
         // 续查同步回来把普通刷新成未知：认新结果降级，

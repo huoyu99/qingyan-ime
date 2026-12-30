@@ -396,6 +396,21 @@ impl TextService_Impl {
         );
         if grade == FieldGrade::Ordinary && !matches!(probe, Some((Some(false), _, _))) {
             log("privacy probe: completed during request, grade Ordinary on first read");
+        } else if guards.request_failed
+            && matches!(probe, Some((Some(false), _, _)))
+            && grade != FieldGrade::Ordinary
+        {
+            // 请求失败后旧普通证据没通过请求后新鲜期 /
+            // 一致性复核，降 Unknown：记明不回退信任过期
+            // 证据，与普通作用域被拒同口径排查。
+            log(&format!(
+                "privacy probe: request failed, pre-request ordinary evidence \
+                 not trusted grade={grade:?} post_fresh={} \
+                 epoch_unchanged={} context_unchanged={}",
+                post.is_some(),
+                guards.epoch_unchanged,
+                guards.context_unchanged
+            ));
         } else if matches!(post, Some((Some(false), _, _))) && grade != FieldGrade::Ordinary {
             log(&format!(
                 "privacy probe: ordinary scope re-read rejected grade={grade:?} \

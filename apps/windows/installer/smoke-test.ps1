@@ -8,8 +8,11 @@
     against the installed Server. Also starts the settings exe briefly
     (window presence is logged only; CI desktops may be non-interactive)
     and finally uninstalls silently and verifies removal.
-    The runner has no offline voice model: typing must still work and the
-    Server must stay alive; that is the missing-model regression check.
+    The runner starts with no offline voice model: typing must still work
+    and the Server must stay alive (missing-model regression check). The
+    model phase then installs the B09 pinned model (hash verified) into
+    the normal model dir and runs dual-trigger legs; a runner without a
+    capture endpoint leaves real recording / speech commit UNVERIFIED.
     ASCII only on purpose: Windows PowerShell 5.1 misreads UTF-8 w/o BOM.
 #>
 [CmdletBinding()]
@@ -79,7 +82,7 @@ function Write-DiagnosticLogTail([string]$Stage) {
                 continue
             }
             $lines = @(Get-Content $file -Tail 400 -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=' } |
+                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
                 Select-Object -Last 40)
             Write-Host "SMOKE INFO: diag stage=$Stage $prefix log matched $($lines.Count) state-event lines"
             foreach ($line in $lines) {
@@ -139,7 +142,7 @@ function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid,
             }
             $new = if ($all.Count -gt $from) { @($all[$from..($all.Count - 1)]) } else { @() }
             $lines = @($new |
-                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=' } |
+                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
                 Select-Object -Last 60)
             Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix newLines=$($new.Count) matched=$($lines.Count)"
             foreach ($line in $lines) {
@@ -1305,6 +1308,29 @@ public static class DualProbe {
         System.Threading.Thread.Sleep(80);
         mouse_event(0x0004, 0, 0, 0, IntPtr.Zero); // LEFTUP
     }
+    // Short right click (well under the 350 ms long-press
+    // threshold): native context menu must appear, voice must
+    // not start. Model-phase native-behavior evidence.
+    public static void RightClickAt(int x, int y) {
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(150);
+        mouse_event(0x0008, 0, 0, 0, IntPtr.Zero); // RIGHTDOWN
+        System.Threading.Thread.Sleep(80);
+        mouse_event(0x0010, 0, 0, 0, IntPtr.Zero); // RIGHTUP
+    }
+    // Left double click inside the system double-click time:
+    // native word selection must happen, voice must not start.
+    public static void LeftDoubleClickAt(int x, int y) {
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(150);
+        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+        System.Threading.Thread.Sleep(60);
+        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+        System.Threading.Thread.Sleep(120);
+        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero);
+        System.Threading.Thread.Sleep(60);
+        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+    }
 }
 '@
 # NOTE: the parameter must not be named $Pid: PowerShell variable
@@ -1587,10 +1613,351 @@ function Start-EdgeProbeWindow([string]$EdgeExe, [string]$ProfileDir, [string[]]
     }
     return $null
 }
+# Cold-start differential legs (B18): each leg is an independent
+# new Edge window with its own fresh user-data-dir, same fixture
+# HTML, same empty qingyan-text field, one synthetic hotkey.
+# Modes separate how the field first got focus in that process:
+# activation (field focused BEFORE the candidate profile is
+# activated, hotkey immediately after activation), uia (first
+# UIA SetFocus, hotkey immediately), uia-wait (SetFocus + short
+# wait), click (real injected mouse click into the field),
+# tab (click empty page area, Tab until the field is focused).
+# No pre-typing, no password-field round trip: a no-prompt leg
+# is recorded as the cold-start Unknown result, never deleted
+# or retried into a pass. Evidence only, same prompt semantics
+# as Invoke-MatrixStage (no model in this phase: prompt is the
+# missing-model notice proving Ordinary grading + Server reach).
+$script:coldSavedProfile = $null
+function Invoke-ColdStartLeg([string]$EdgeExe, [string]$ProbeHtml, [uint32]$ServerPid,
+                             [string]$Mode, [int]$WaitMs) {
+    $snap = Get-DiagnosticLogSnapshot
+    $profileDir = Join-Path $env:TEMP "qingyan-cold-$Mode-profile"
+    $win = Start-EdgeProbeWindow $EdgeExe $profileDir @() $ProbeHtml "cold-$Mode"
+    if ($null -eq $win) { return $null }
+    try {
+        [void][HostProbe]::SetForegroundWindow($win.Hwnd)
+        Start-Sleep -Milliseconds 500
+        $text = $null
+        $deadline = (Get-Date).AddSeconds(15)
+        do {
+            $text = Get-ElementByName $win.Hwnd 'qingyan-text'
+            if ($null -eq $text) { Start-Sleep -Milliseconds 500 }
+        } while ($null -eq $text -and (Get-Date) -lt $deadline)
+        if ($null -eq $text) {
+            Write-Host "SMOKE UNVERIFIED: cold mode=$Mode text field not found via UIA; leg NOT verified"
+            Write-DiagnosticLogSince "cold-$Mode" $snap $ServerPid $win.OwnerPid
+            return $null
+        }
+        if (-not (Wait-PromptState $ServerPid $false 6000)) {
+            Write-Host "SMOKE UNVERIFIED: cold mode=$Mode baseline prompt not clean; leg NOT verified"
+            return $null
+        }
+        $focusStart = Get-Date
+        $profileActiveBeforeFocus = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+        $activatedInLeg = $false
+        $tabs = 0
+        $focusedBefore = Get-FocusedElementSafe
+        $focusedBeforeName = if ($focusedBefore) { $focusedBefore.Current.Name } else { '<null>' }
+        if ($Mode -eq 'click') {
+            $pt = $text.GetClickablePoint()
+            [DualProbe]::LeftClickAt([int]$pt.X, [int]$pt.Y)
+        } elseif ($Mode -eq 'tab') {
+            Add-UiaTypes
+            $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($win.Hwnd)
+            $rect = $rootEl.Current.BoundingRectangle
+            [DualProbe]::LeftClickAt([int]($rect.Left + 60), [int]($rect.Bottom - 60))
+            Start-Sleep -Milliseconds 300
+            while ($tabs -lt 12) {
+                [HostProbe]::Tap([byte]0x09) # Tab
+                $tabs++
+                Start-Sleep -Milliseconds 250
+                $f = Get-FocusedElementSafe
+                if ($null -ne $f -and $f.Current.Name -eq 'qingyan-text') { break }
+            }
+        } else {
+            $text.SetFocus()
+        }
+        # Profile activation timing is the variable under test
+        # only for the activation leg (focus first, then
+        # activate, hotkey at once); other legs activate first
+        # if an earlier probe restored the profile.
+        if (-not [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)) {
+            $activateHr = 0
+            $saved = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+            if ($null -eq $saved) {
+                Write-Host ("SMOKE UNVERIFIED: cold mode=$Mode profile activation failed hr=0x{0:X8}; leg NOT verified" -f $activateHr)
+                Write-DiagnosticLogSince "cold-$Mode" $snap $ServerPid $win.OwnerPid
+                return $null
+            }
+            if ($null -eq $script:coldSavedProfile) { $script:coldSavedProfile = $saved }
+            $activatedInLeg = $true
+        }
+        if ($WaitMs -gt 0) { Start-Sleep -Milliseconds $WaitMs }
+        $focused = Get-FocusedElementSafe
+        $focusedName = if ($focused) { $focused.Current.Name } else { '<null>' }
+        $val = Get-ElementValue $text
+        $valueLen = if ($null -eq $val) { -1 } else { $val.Length }
+        $focusOk = ($focusedName -eq 'qingyan-text' -and $valueLen -eq 0)
+        $preOk = Test-DualPreconditions $win.Hwnd $ServerPid "cold-$Mode-before"
+        $ownerOk = ([uint32][DualProbe]::WindowPid($win.Hwnd) -eq $win.OwnerPid)
+        $elapsedMs = [int]((Get-Date) - $focusStart).TotalMilliseconds
+        if (-not $focusOk -or -not $preOk -or -not $ownerOk) {
+            Write-Host "SMOKE UNVERIFIED: cold mode=$Mode setup not proven (focusOk=$focusOk focusedName=$focusedName valueLen=$valueLen preOk=$preOk ownerOk=$ownerOk tabs=$tabs elapsedMs=$elapsedMs); leg NOT verified"
+            Write-DiagnosticLogSince "cold-$Mode" $snap $ServerPid $win.OwnerPid
+            return $null
+        }
+        [DualProbe]::HotkeyDown()
+        $promptSeen = Wait-PromptState $ServerPid $true 2500
+        $promptInfo = [DualProbe]::PromptInfo($ServerPid)
+        [DualProbe]::HotkeyUp()
+        $postOk = Test-DualPreconditions $win.Hwnd $ServerPid "cold-$Mode-after"
+        Write-Host "SMOKE INFO: cold mode=$Mode waitMs=$WaitMs elapsedFocusToHotkeyMs=$elapsedMs tabs=$tabs profileActiveBeforeFocus=$profileActiveBeforeFocus activatedInLeg=$activatedInLeg focusedBefore=$focusedBeforeName focusedName=$focusedName valueLen=$valueLen promptSeen=$promptSeen prompt='$promptInfo' postOk=$postOk"
+        Write-DiagnosticLogSince "cold-$Mode" $snap $ServerPid $win.OwnerPid
+        if ($Mode -eq 'activation' -and -not $activatedInLeg) {
+            Write-Host "SMOKE UNVERIFIED: cold mode=activation profile was already active before focus (profileActiveBeforeFocus=$profileActiveBeforeFocus); activation timing NOT isolated, promptSeen=$promptSeen is not activation-leg evidence"
+        } elseif ($promptSeen -and $postOk) {
+            Write-Host "SMOKE OK: cold mode=$Mode first hotkey in fresh Edge window/profile showed voice notice prompt (cold ordinary field graded Ordinary; no model so no recording)"
+        } else {
+            Write-Host "SMOKE UNVERIFIED: cold mode=$Mode first hotkey in fresh Edge window/profile showed no voice prompt (cold-start Unknown reproduced for this focus path; ordinary grading NOT verified)"
+        }
+        [void](Wait-PromptState $ServerPid $false 6000)
+        return $promptSeen
+    } catch {
+        Write-Host "SMOKE UNVERIFIED: cold mode=$Mode leg failed: $(Format-ProbeError $_)"
+        Write-DiagnosticLogSince "cold-$Mode" $snap $ServerPid $win.OwnerPid
+        return $null
+    } finally {
+        try { [DualProbe]::HotkeyUp() } catch {}
+        [void][WinProbe]::PostMessageW($win.Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+        Start-Sleep -Seconds 1
+        if ($null -ne $win.Proc -and -not $win.Proc.HasExited) {
+            Start-Process taskkill.exe -ArgumentList '/PID', $win.Proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+        }
+    }
+}
+# Generic Chromium probe window (Chrome leg of the model phase):
+# same verified-owner rule as Start-EdgeProbeWindow, process
+# name and exe path must match what was launched.
+function Start-ChromiumProbeWindow([string]$Exe, [string]$ProcName, [string]$ProfileDir,
+                                   [string[]]$ExtraArgs, [string]$ProbeHtml, [string]$Label) {
+    $launchArgs = @('--no-first-run', '--disable-extensions', '--force-renderer-accessibility',
+              "--user-data-dir=$ProfileDir") + $ExtraArgs +
+            @('--new-window', ([Uri]$ProbeHtml).AbsoluteUri)
+    $proc = Start-Process $Exe -PassThru -ArgumentList $launchArgs
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        Start-Sleep -Milliseconds 500
+        foreach ($w in [WinProbe]::AllTop()) {
+            $parts = $w -split '\|', 3
+            if ($parts.Count -eq 3 -and $parts[1] -eq 'Chrome_WidgetWin_1' -and
+                $parts[2] -like '*qingyan-dual-probe*') {
+                $cand = [IntPtr][int64]$parts[0]
+                $ownerPid = [DualProbe]::WindowPid($cand)
+                $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                $ownerPath = $null
+                try { if ($null -ne $owner) { $ownerPath = $owner.Path } } catch {}
+                if ($null -ne $owner -and $owner.ProcessName -eq $ProcName -and $ownerPath -eq $Exe) {
+                    Write-Host "SMOKE INFO: model $Label verified $ProcName window hwnd=$cand ownerPid=$ownerPid startedPid=$($proc.Id) title='$($parts[2])'"
+                    return @{ Proc = $proc; Hwnd = $cand; OwnerPid = [uint32]$ownerPid }
+                }
+            }
+        }
+    } while ((Get-Date) -lt $deadline)
+    Write-Host "SMOKE UNVERIFIED: model $Label verified $ProcName probe window not observed; $Label leg NOT verified"
+    if (-not $proc.HasExited) {
+        Start-Process taskkill.exe -ArgumentList '/PID', $proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+    }
+    return $null
+}
+# Install the B09 pinned offline model into the normal model
+# directory (same fixed revision, byte counts and SHA256 as
+# apps/settings voice_model FILES; official source then mirror,
+# hash verified before the file lands under its real name).
+# The production download() path itself is covered same-SHA by
+# the model-download workflow; this only stages a verified
+# model so the installed Server can really attempt recording.
+function Install-PinnedModel {
+    $modelDir = Join-Path $env:LOCALAPPDATA 'Qingjian\downloads\models\sensevoice'
+    $files = @(
+        @{ Name = 'model.int8.onnx'; Bytes = 239233841; Sha256 = 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51' },
+        @{ Name = 'tokens.txt'; Bytes = 315894; Sha256 = 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc' }
+    )
+    $repo = 'csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07'
+    try {
+        New-Item -ItemType Directory -Force -Path $modelDir | Out-Null
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $oldProgress = $ProgressPreference
+        $ProgressPreference = 'SilentlyContinue'
+        foreach ($f in $files) {
+            $dest = Join-Path $modelDir $f.Name
+            if ((Test-Path $dest) -and (Get-Item $dest).Length -eq $f.Bytes -and
+                (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $f.Sha256) {
+                Write-Host "SMOKE INFO: model $($f.Name) already present and hash-verified in normal model dir"
+                continue
+            }
+            $part = "$dest.part-smoke"
+            $done = $false
+            foreach ($base in @('https://huggingface.co', 'https://hf-mirror.com')) {
+                try {
+                    Write-Host "SMOKE INFO: model downloading $($f.Name) from $base (pinned revision, $($f.Bytes) bytes)"
+                    Invoke-WebRequest -Uri "$base/$repo/$($f.Name)" -OutFile $part -TimeoutSec 600
+                    $len = (Get-Item $part).Length
+                    $hash = (Get-FileHash -Path $part -Algorithm SHA256).Hash.ToLowerInvariant()
+                    if ($len -eq $f.Bytes -and $hash -eq $f.Sha256) {
+                        Move-Item -Force $part $dest
+                        $done = $true
+                        Write-Host "SMOKE OK: model $($f.Name) downloaded pinned, size+SHA256 verified, installed to normal model dir"
+                        break
+                    }
+                    Write-Host "SMOKE UNVERIFIED: model $($f.Name) from $base size/hash mismatch len=$len hash=$hash; trying next source"
+                } catch {
+                    Write-Host "SMOKE INFO: model $($f.Name) download from $base failed: $(Format-ProbeError $_)"
+                }
+            }
+            if (-not $done) {
+                $ProgressPreference = $oldProgress
+                Write-Host "SMOKE UNVERIFIED: model $($f.Name) could not be downloaded/verified; model phase NOT verified"
+                return $false
+            }
+        }
+        $ProgressPreference = $oldProgress
+        return $true
+    } catch {
+        Write-Host "SMOKE UNVERIFIED: model install failed: $(Format-ProbeError $_)"
+        return $false
+    }
+}
+# Restart the installed Server so it picks up the model just
+# installed (transcriber availability is decided at start /
+# config reload; a restart is the unambiguous path). Returns
+# the new single Server pid, or 0.
+function Restart-SmokeServer([string]$InstallDir) {
+    try {
+        foreach ($p in @(Get-Process qingjian-server -ErrorAction SilentlyContinue)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+        }
+        $deadline = (Get-Date).AddSeconds(10)
+        do { Start-Sleep -Milliseconds 500; $left = @(Get-Process qingjian-server -ErrorAction SilentlyContinue) }
+        while ($left.Count -gt 0 -and (Get-Date) -lt $deadline)
+        if ($left.Count -gt 0) {
+            Write-Host "SMOKE UNVERIFIED: model phase server did not exit for restart (pids $($left.Id -join ','))"
+            return [uint32]0
+        }
+        Start-Process runas.exe -ArgumentList '/trustlevel:0x20000', "`"$InstallDir\qingjian-server.exe`""
+        $deadline = (Get-Date).AddSeconds(30)
+        do { Start-Sleep -Milliseconds 500; $pids = Get-ServerPidList }
+        while ($pids.Count -ne 1 -and (Get-Date) -lt $deadline)
+        if ($pids.Count -ne 1) {
+            Write-Host "SMOKE UNVERIFIED: model phase server restart did not yield exactly one server (pids $($pids -join ','))"
+            return [uint32]0
+        }
+        Start-Sleep -Seconds 3
+        Write-Host "SMOKE INFO: model phase server restarted pid=$($pids[0])"
+        return [uint32]$pids[0]
+    } catch {
+        Write-Host "SMOKE UNVERIFIED: model phase server restart failed: $(Format-ProbeError $_)"
+        return [uint32]0
+    }
+}
+# One model-phase trigger leg: hold the trigger for HoldMs,
+# sampling prompt visibility every 200 ms. With a model
+# installed, an ordinary field must start real recording:
+# the prompt must still be up at the end of the hold
+# (sustained). A prompt that flashes and dies while still
+# holding means recording failed to start / errored (e.g. no
+# capture device on the runner) and is UNVERIFIED, never a
+# recording pass. A private-expected field must show no
+# prompt at any sample. Commit is only claimed when the
+# field value actually grows after release.
+function Invoke-ModelTriggerLeg([IntPtr]$Hwnd, [uint32]$ServerPid, [uint32]$OwnerPid,
+                                [string]$Stage, [string]$FieldName, [bool]$ExpectPrivate,
+                                [bool]$ExpectIsPassword, [string]$Trigger, [int]$HoldMs,
+                                [int]$SettleMs = 700) {
+    $snap = Get-DiagnosticLogSnapshot
+    if (-not (Wait-PromptState $ServerPid $false 6000)) {
+        Write-Host "SMOKE UNVERIFIED: model stage=$Stage baseline prompt not clean; leg NOT verified"
+        return $null
+    }
+    $el = $null
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $el = Get-ElementByName $Hwnd $FieldName
+        if ($null -eq $el) { Start-Sleep -Milliseconds 500 }
+    } while ($null -eq $el -and (Get-Date) -lt $deadline)
+    if ($null -eq $el) {
+        Write-Host "SMOKE UNVERIFIED: model stage=$Stage field=$FieldName not found via UIA; leg NOT verified"
+        Write-DiagnosticLogSince "model-$Stage" $snap $ServerPid $OwnerPid
+        return $null
+    }
+    $el.SetFocus()
+    if ($SettleMs -gt 0) { Start-Sleep -Milliseconds $SettleMs }
+    $focused = Get-FocusedElementSafe
+    $focusOk = ($null -ne $focused -and $focused.Current.Name -eq $FieldName -and
+        $focused.Current.IsPassword -eq $ExpectIsPassword)
+    $preOk = Test-DualPreconditions $Hwnd $ServerPid "model-$Stage-before"
+    $ownerOk = ([uint32][DualProbe]::WindowPid($Hwnd) -eq $OwnerPid)
+    $valBefore = Get-ElementValue $el
+    $lenBefore = if ($null -eq $valBefore) { -1 } else { $valBefore.Length }
+    if (-not $focusOk -or -not $preOk -or -not $ownerOk) {
+        Write-Host "SMOKE UNVERIFIED: model stage=$Stage setup not proven (focusOk=$focusOk preOk=$preOk ownerOk=$ownerOk lenBefore=$lenBefore); leg NOT verified"
+        Write-DiagnosticLogSince "model-$Stage" $snap $ServerPid $OwnerPid
+        return $null
+    }
+    if ($Trigger -eq 'mouse') {
+        $pt = $el.GetClickablePoint()
+        [DualProbe]::RightDownAt([int]$pt.X, [int]$pt.Y)
+    } else {
+        [DualProbe]::HotkeyDown()
+    }
+    $samples = 0; $seenSamples = 0; $firstSeenMs = -1; $lastSeenMs = -1
+    $holdStart = Get-Date
+    while (((Get-Date) - $holdStart).TotalMilliseconds -lt $HoldMs) {
+        $samples++
+        if ([DualProbe]::PromptVisible($ServerPid)) {
+            $seenSamples++
+            $nowMs = [int]((Get-Date) - $holdStart).TotalMilliseconds
+            if ($firstSeenMs -lt 0) { $firstSeenMs = $nowMs }
+            $lastSeenMs = $nowMs
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    $sustained = [DualProbe]::PromptVisible($ServerPid)
+    if ($Trigger -eq 'mouse') { [DualProbe]::RightUp() } else { [DualProbe]::HotkeyUp() }
+    $cleared = Wait-PromptState $ServerPid $false 15000
+    Start-Sleep -Milliseconds 800
+    $menuAfter = [DualProbe]::MenuVisible()
+    if ($menuAfter) { [HostProbe]::Tap([byte]0x1B); Start-Sleep -Milliseconds 500 }
+    $valAfter = Get-ElementValue $el
+    $lenAfter = if ($null -eq $valAfter) { -1 } else { $valAfter.Length }
+    $postOk = Test-DualPreconditions $Hwnd $ServerPid "model-$Stage-after"
+    Write-Host "SMOKE INFO: model stage=$Stage field=$FieldName trigger=$Trigger expectPrivate=$ExpectPrivate holdMs=$HoldMs samples=$samples seenSamples=$seenSamples firstSeenMs=$firstSeenMs lastSeenMs=$lastSeenMs sustainedAtRelease=$sustained promptClearedAfterRelease=$cleared menuAfter=$menuAfter lenBefore=$lenBefore lenAfter=$lenAfter postOk=$postOk"
+    Write-DiagnosticLogSince "model-$Stage" $snap $ServerPid $OwnerPid
+    if ($ExpectPrivate) {
+        if ($seenSamples -eq 0 -and $postOk -and $lenAfter -le $lenBefore) {
+            Write-Host "SMOKE OK: model stage=$Stage private-expected field + $Trigger hold showed no voice prompt at any sample and no stale commit with model installed (no recording started)"
+        } else {
+            Write-Host "SMOKE UNVERIFIED: model stage=$Stage VOICE PROMPT IN PRIVATE-EXPECTED FIELD, stale commit, or preconditions lost (seenSamples=$seenSamples postOk=$postOk len $lenBefore -> $lenAfter); investigate before trusting B01"
+        }
+    } elseif ($sustained -and $cleared -and $postOk) {
+        Write-Host "SMOKE OK: model stage=$Stage ordinary field + $Trigger hold kept voice prompt up for the whole ${HoldMs}ms hold and cleared after release with model installed (real recording started and stopped; speech commit only if value grew)"
+    } elseif ($seenSamples -gt 0) {
+        Write-Host "SMOKE UNVERIFIED: model stage=$Stage prompt appeared but did not sustain the hold (firstSeenMs=$firstSeenMs lastSeenMs=$lastSeenMs sustained=$sustained cleared=$cleared); recording start/stop NOT verified (capture device may be absent on runner)"
+    } else {
+        Write-Host "SMOKE UNVERIFIED: model stage=$Stage no voice prompt during $Trigger hold with model installed; ordinary grading/recording NOT verified for this leg"
+    }
+    if ($lenBefore -ge 0 -and $lenAfter -gt $lenBefore) {
+        Write-Host "SMOKE OK: model stage=$Stage field value grew after release (len $lenBefore -> $lenAfter; voice commit landed in the field)"
+    } else {
+        Write-Host "SMOKE INFO: model stage=$Stage no field value growth after release (len $lenBefore -> $lenAfter); controlled-speech commit NOT verified by this leg"
+    }
+    return @{ Seen = ($seenSamples -gt 0); Sustained = $sustained; Cleared = $cleared;
+              LenBefore = $lenBefore; LenAfter = $lenAfter }
+}
 $edgeExe = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 $edgeProc = $null; $edgeHwnd = [IntPtr]::Zero; $dualProfile = $null
+$script:modelPhaseRan = $false
 $probeHtml = Join-Path $env:TEMP 'qingyan-dual-probe.html'
 $edgeProfileDir = Join-Path $env:TEMP 'qingyan-dual-edge-profile'
 try {
@@ -1626,6 +1993,16 @@ try {
         }
         $srvPidDual = [uint32]$srvPidsDual[0]
         Write-Host "SMOKE INFO: dual serverPid=$srvPidDual edgeExe='$edgeExe'"
+        # Cold-start differential (B18): independent fresh
+        # Edge window/profile per focus path, same empty
+        # ordinary field, before the warm matrix below. The
+        # activation leg runs first while the profile is
+        # still restored from the earlier probes.
+        [void](Invoke-ColdStartLeg $edgeExe $probeHtml $srvPidDual 'activation' 0)
+        [void](Invoke-ColdStartLeg $edgeExe $probeHtml $srvPidDual 'uia' 0)
+        [void](Invoke-ColdStartLeg $edgeExe $probeHtml $srvPidDual 'uia-wait' 2000)
+        [void](Invoke-ColdStartLeg $edgeExe $probeHtml $srvPidDual 'click' 0)
+        [void](Invoke-ColdStartLeg $edgeExe $probeHtml $srvPidDual 'tab' 0)
         $edgeProc = Start-Process $edgeExe -PassThru -ArgumentList @(
             '--no-first-run', '--disable-extensions',
             # Chromium only builds the renderer accessibility tree
@@ -1667,7 +2044,14 @@ try {
             Start-Sleep -Seconds 1
             $fgOk = ([HostProbe]::GetForegroundWindow() -eq $edgeHwnd)
             $activateHr = 0
-            $dualProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+            if ([HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804) -and
+                $null -ne $script:coldSavedProfile) {
+                # Cold legs already activated; keep the original
+                # pre-cold profile identity for restore.
+                $dualProfile = $script:coldSavedProfile
+            } else {
+                $dualProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
+            }
             if (-not $fgOk) {
                 Write-Host 'SMOKE UNVERIFIED: Edge probe window did not take foreground; dual-trigger NOT verified'
             } elseif ($null -eq $dualProfile) {
@@ -1895,6 +2279,279 @@ try {
                             [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid "$($leg.Label)-password-selected" 'qingyan-pass' $true $true 'qingyan-synthetic-pass' 'select-all')
                         }
                     }
+                    # Model phase (B18): install the B09 pinned
+                    # model into the normal model dir (hash
+                    # verified), restart the installed Server,
+                    # then dual-trigger legs with a real model.
+                    # Ordinary holds are 4500 ms: longer than the
+                    # 3 s voice notice, so a prompt still up at
+                    # release cannot be a missing-model / error
+                    # notice flash. Private legs hold 2500 ms and
+                    # must show no prompt at any sample and no
+                    # field value growth (no stale commit).
+                    # Evidence only: any failure here is
+                    # UNVERIFIED, never an install failure, and
+                    # no leg bypasses production trigger/privacy.
+                    $script:modelPhaseRan = $true
+                    try {
+                        & $closeEdge $edgeHwnd $edgeProc
+                        $edgeHwnd = [IntPtr]::Zero; $edgeProc = $null
+                        $captureDevices = @()
+                        try {
+                            $captureDevices = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Stop |
+                                Where-Object { $_.FriendlyName -match 'Microphone|Mic|Input|Capture' } |
+                                ForEach-Object { $_.FriendlyName })
+                        } catch {
+                            Write-Host "SMOKE INFO: model capture-device enumeration failed: $(Format-ProbeError $_)"
+                        }
+                        Write-Host "SMOKE INFO: model capture endpoints found=$($captureDevices.Count) names='$($captureDevices -join '; ')'"
+                        if ($captureDevices.Count -eq 0) {
+                            Write-Host 'SMOKE UNVERIFIED: model runner has no capture endpoint; real mic recording and controlled-speech commit NOT verified here (alternative: same-SHA model-download workflow controlled-wav voice session e2e, plus real-machine mic check)'
+                        }
+                        $modelOk = Install-PinnedModel
+                        $srvPidModel = [uint32]0
+                        if ($modelOk) { $srvPidModel = Restart-SmokeServer $InstallDir }
+                        if (-not $modelOk -or $srvPidModel -eq 0) {
+                            Write-Host "SMOKE UNVERIFIED: model phase setup not proven (modelOk=$modelOk serverPid=$srvPidModel); model dual-trigger NOT verified"
+                        } else {
+                            # Fresh Edge window/profile: first
+                            # trigger is the cold ordinary leg
+                            # (no settle sleep), then retrigger,
+                            # mouse, password both triggers,
+                            # native short-right / double-click,
+                            # defocus.
+                            $win = Start-EdgeProbeWindow $edgeExe (Join-Path $env:TEMP 'qingyan-model-edge-profile') @() $probeHtml 'model-edge'
+                            if ($null -ne $win) {
+                                $edgeProc = $win.Proc; $edgeHwnd = $win.Hwnd; $edgeOwnerPid = $win.OwnerPid
+                                [void][HostProbe]::SetForegroundWindow($edgeHwnd)
+                                Start-Sleep -Seconds 1
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-cold-keyboard' 'qingyan-text' $false $false 'keyboard' 4500 0)
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-retrigger-keyboard' 'qingyan-text' $false $false 'keyboard' 4500)
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-ordinary-mouse' 'qingyan-text' $false $false 'mouse' 4500)
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-password-keyboard' 'qingyan-pass' $true $true 'keyboard' 2500)
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-password-mouse' 'qingyan-pass' $true $true 'mouse' 2500)
+                                # Native behavior with model: short
+                                # right click = context menu, no
+                                # voice; left double click = word
+                                # selection, no voice.
+                                $snapNative = Get-DiagnosticLogSnapshot
+                                try {
+                                    $textEl = Get-ElementByName $edgeHwnd 'qingyan-text'
+                                    if ($null -eq $textEl) { throw 'qingyan-text not found for native legs' }
+                                    $textEl.SetFocus()
+                                    Start-Sleep -Milliseconds 500
+                                    [void](Set-ElementValue $textEl 'qingyan synthetic native text')
+                                    $textEl.SetFocus()
+                                    Start-Sleep -Milliseconds 500
+                                    $ptN = $textEl.GetClickablePoint()
+                                    [DualProbe]::LeftDoubleClickAt([int]$ptN.X, [int]$ptN.Y)
+                                    Start-Sleep -Milliseconds 800
+                                    $dblSelLen = Get-SelectionLength $textEl
+                                    $dblPrompt = [DualProbe]::PromptVisible($srvPidModel)
+                                    $preNative = Test-DualPreconditions $edgeHwnd $srvPidModel 'model-native-doubleclick'
+                                    Write-Host "SMOKE INFO: model stage=edge-native-doubleclick selectionLen=$dblSelLen prompt=$dblPrompt preOk=$preNative"
+                                    if ($dblSelLen -gt 0 -and -not $dblPrompt -and $preNative) {
+                                        Write-Host 'SMOKE OK: model stage=edge-native-doubleclick left double click selected a word natively with no voice prompt (model installed)'
+                                    } else {
+                                        Write-Host "SMOKE UNVERIFIED: model stage=edge-native-doubleclick native word selection not proven (selectionLen=$dblSelLen prompt=$dblPrompt preOk=$preNative)"
+                                    }
+                                    [DualProbe]::RightClickAt([int]$ptN.X, [int]$ptN.Y)
+                                    Start-Sleep -Milliseconds 1000
+                                    $shortMenu = [DualProbe]::MenuVisible()
+                                    $shortPrompt = [DualProbe]::PromptVisible($srvPidModel)
+                                    Write-Host "SMOKE INFO: model stage=edge-native-short-right menu=$shortMenu prompt=$shortPrompt"
+                                    if ($shortMenu -and -not $shortPrompt) {
+                                        Write-Host 'SMOKE OK: model stage=edge-native-short-right short right click showed native context menu with no voice prompt (model installed)'
+                                    } else {
+                                        Write-Host "SMOKE UNVERIFIED: model stage=edge-native-short-right native menu not proven (menu=$shortMenu prompt=$shortPrompt)"
+                                    }
+                                    [HostProbe]::Tap([byte]0x1B)
+                                    Start-Sleep -Milliseconds 500
+                                } catch {
+                                    Write-Host "SMOKE UNVERIFIED: model native legs failed: $(Format-ProbeError $_)"
+                                    try { [HostProbe]::Tap([byte]0x1B) } catch {}
+                                }
+                                Write-DiagnosticLogSince 'model-native' $snapNative $srvPidModel $edgeOwnerPid
+                                # Defocus / Unknown with model: no
+                                # fixture field focused, hotkey hold
+                                # must not record or commit stale.
+                                $snapDefocus = Get-DiagnosticLogSnapshot
+                                try {
+                                    $textEl2 = Get-ElementByName $edgeHwnd 'qingyan-text'
+                                    $lenDefocusBefore = -1
+                                    if ($null -ne $textEl2) {
+                                        $v0 = Get-ElementValue $textEl2
+                                        if ($null -ne $v0) { $lenDefocusBefore = $v0.Length }
+                                    }
+                                    Add-UiaTypes
+                                    $rootEl2 = [System.Windows.Automation.AutomationElement]::FromHandle($edgeHwnd)
+                                    $rect2 = $rootEl2.Current.BoundingRectangle
+                                    [DualProbe]::LeftClickAt([int]($rect2.Left + 60), [int]($rect2.Bottom - 60))
+                                    Start-Sleep -Seconds 1
+                                    $focusedD = Get-FocusedElementSafe
+                                    $focusedDName = if ($focusedD) { $focusedD.Current.Name } else { '<null>' }
+                                    $preD = Test-DualPreconditions $edgeHwnd $srvPidModel 'model-defocus-before'
+                                    if ($focusedDName -like 'qingyan-*' -or -not $preD) {
+                                        Write-Host "SMOKE UNVERIFIED: model stage=edge-defocus-keyboard setup not proven (focusedName=$focusedDName preOk=$preD); leg NOT verified"
+                                    } else {
+                                        [DualProbe]::HotkeyDown()
+                                        $defocusSeen = Wait-PromptState $srvPidModel $true 2500
+                                        [DualProbe]::HotkeyUp()
+                                        Start-Sleep -Milliseconds 800
+                                        $lenDefocusAfter = -1
+                                        if ($null -ne $textEl2) {
+                                            $v1 = Get-ElementValue $textEl2
+                                            if ($null -ne $v1) { $lenDefocusAfter = $v1.Length }
+                                        }
+                                        Write-Host "SMOKE INFO: model stage=edge-defocus-keyboard focusedName=$focusedDName promptSeen=$defocusSeen lenBefore=$lenDefocusBefore lenAfter=$lenDefocusAfter"
+                                        if (-not $defocusSeen -and $lenDefocusAfter -le $lenDefocusBefore) {
+                                            Write-Host 'SMOKE OK: model stage=edge-defocus-keyboard no fixture field focused + hotkey hold showed no voice prompt and no stale commit (model installed)'
+                                        } else {
+                                            Write-Host "SMOKE UNVERIFIED: model stage=edge-defocus-keyboard prompt or stale commit with no field focused (promptSeen=$defocusSeen len $lenDefocusBefore -> $lenDefocusAfter); investigate before trusting B01"
+                                        }
+                                        [void](Wait-PromptState $srvPidModel $false 6000)
+                                    }
+                                } catch {
+                                    Write-Host "SMOKE UNVERIFIED: model defocus leg failed: $(Format-ProbeError $_)"
+                                    try { [DualProbe]::HotkeyUp() } catch {}
+                                }
+                                Write-DiagnosticLogSince 'model-defocus' $snapDefocus $srvPidModel $edgeOwnerPid
+                            }
+                            # InPrivate / Guest with model: text
+                            # field must not record.
+                            foreach ($leg in @(
+                                @{ Label = 'inprivate'; Args = @('--inprivate'); Dir = (Join-Path $env:TEMP 'qingyan-model-inprivate-profile') },
+                                @{ Label = 'guest'; Args = @('--guest'); Dir = (Join-Path $env:TEMP 'qingyan-model-guest-profile') }
+                            )) {
+                                & $closeEdge $edgeHwnd $edgeProc
+                                $edgeHwnd = [IntPtr]::Zero; $edgeProc = $null
+                                $win = Start-EdgeProbeWindow $edgeExe $leg.Dir $leg.Args $probeHtml "model-$($leg.Label)"
+                                if ($null -ne $win) {
+                                    $edgeProc = $win.Proc; $edgeHwnd = $win.Hwnd; $edgeOwnerPid = $win.OwnerPid
+                                    [void][HostProbe]::SetForegroundWindow($edgeHwnd)
+                                    Start-Sleep -Seconds 1
+                                    [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid "$($leg.Label)-text-keyboard" 'qingyan-text' $true $false 'keyboard' 2500)
+                                    [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid "$($leg.Label)-text-mouse" 'qingyan-text' $true $false 'mouse' 2500)
+                                }
+                            }
+                            & $closeEdge $edgeHwnd $edgeProc
+                            $edgeHwnd = [IntPtr]::Zero; $edgeProc = $null
+                            # Chrome actual runnability: run the
+                            # same fixture if Chrome is installed.
+                            $chromeExe = @("$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+                                           "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+                                           "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe") |
+                                Where-Object { Test-Path $_ } | Select-Object -First 1
+                            if (-not $chromeExe) {
+                                Write-Host 'SMOKE UNVERIFIED: model chrome.exe not installed on runner; Chrome model dual-trigger NOT verified'
+                            } else {
+                                Write-Host "SMOKE INFO: model chromeExe='$chromeExe'"
+                                $cwin = Start-ChromiumProbeWindow $chromeExe 'chrome' (Join-Path $env:TEMP 'qingyan-model-chrome-profile') @() $probeHtml 'chrome'
+                                if ($null -ne $cwin) {
+                                    try {
+                                        [void][HostProbe]::SetForegroundWindow($cwin.Hwnd)
+                                        Start-Sleep -Seconds 1
+                                        [void](Invoke-ModelTriggerLeg $cwin.Hwnd $srvPidModel $cwin.OwnerPid 'chrome-ordinary-keyboard' 'qingyan-text' $false $false 'keyboard' 4500)
+                                        [void](Invoke-ModelTriggerLeg $cwin.Hwnd $srvPidModel $cwin.OwnerPid 'chrome-password-keyboard' 'qingyan-pass' $true $true 'keyboard' 2500)
+                                    } finally {
+                                        & $closeEdge $cwin.Hwnd $cwin.Proc
+                                    }
+                                }
+                            }
+                            # Notepad with model: ordinary-or-Unknown
+                            # host, keyboard + mouse holds sampled
+                            # the same way; no prompt is recorded
+                            # as Unknown grading, never a pass.
+                            $snapNotepad = Get-DiagnosticLogSnapshot
+                            $notepadModel = $null
+                            try {
+                                $notepadModel = Start-Process notepad.exe -PassThru
+                                $npDeadline = (Get-Date).AddSeconds(15)
+                                do {
+                                    Start-Sleep -Milliseconds 500
+                                    $notepadModel.Refresh()
+                                } while ($notepadModel.MainWindowHandle -eq 0 -and (Get-Date) -lt $npDeadline)
+                                if ($notepadModel.MainWindowHandle -eq 0) {
+                                    Write-Host 'SMOKE UNVERIFIED: model Notepad window not observed; Notepad model dual-trigger NOT verified'
+                                } else {
+                                    $npHwnd = $notepadModel.MainWindowHandle
+                                    [void][HostProbe]::SetForegroundWindow($npHwnd)
+                                    Start-Sleep -Seconds 1
+                                    $npFg = ([HostProbe]::GetForegroundWindow() -eq $npHwnd)
+                                    $npProf = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                                    $npBaseline = $null
+                                    $npReadOk = [HostProbe]::TryEditText($npHwnd, [ref]$npBaseline)
+                                    $npLenBefore = if ($npReadOk -and $null -ne $npBaseline) { $npBaseline.Length } else { -1 }
+                                    Write-Host "SMOKE INFO: model notepad foreground=$npFg profileActive=$npProf baselineReadOk=$npReadOk lenBefore=$npLenBefore focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
+                                    if (-not $npFg -or -not $npProf) {
+                                        Write-Host 'SMOKE UNVERIFIED: model Notepad foreground/profile not proven; Notepad model dual-trigger NOT verified'
+                                    } else {
+                                        foreach ($npTrigger in 'keyboard','mouse') {
+                                            if (-not (Wait-PromptState $srvPidModel $false 6000)) {
+                                                Write-Host "SMOKE UNVERIFIED: model stage=notepad-$npTrigger baseline prompt not clean; leg NOT verified"
+                                                continue
+                                            }
+                                            if ($npTrigger -eq 'mouse') {
+                                                Add-UiaTypes
+                                                $npRoot = [System.Windows.Automation.AutomationElement]::FromHandle($npHwnd)
+                                                $npRect = $npRoot.Current.BoundingRectangle
+                                                [DualProbe]::RightDownAt([int](($npRect.Left + $npRect.Right) / 2), [int](($npRect.Top + $npRect.Bottom) / 2))
+                                            } else {
+                                                [DualProbe]::HotkeyDown()
+                                            }
+                                            $npSamples = 0; $npSeen = 0
+                                            $npStart = Get-Date
+                                            while (((Get-Date) - $npStart).TotalMilliseconds -lt 4500) {
+                                                $npSamples++
+                                                if ([DualProbe]::PromptVisible($srvPidModel)) { $npSeen++ }
+                                                Start-Sleep -Milliseconds 200
+                                            }
+                                            $npSustained = [DualProbe]::PromptVisible($srvPidModel)
+                                            if ($npTrigger -eq 'mouse') { [DualProbe]::RightUp() } else { [DualProbe]::HotkeyUp() }
+                                            $npCleared = Wait-PromptState $srvPidModel $false 15000
+                                            Start-Sleep -Milliseconds 800
+                                            if ([DualProbe]::MenuVisible()) { [HostProbe]::Tap([byte]0x1B); Start-Sleep -Milliseconds 500 }
+                                            $npAfter = $null
+                                            $npReadOk2 = [HostProbe]::TryEditText($npHwnd, [ref]$npAfter)
+                                            $npLenAfter = if ($npReadOk2 -and $null -ne $npAfter) { $npAfter.Length } else { -1 }
+                                            Write-Host "SMOKE INFO: model stage=notepad-$npTrigger samples=$npSamples seenSamples=$npSeen sustainedAtRelease=$npSustained cleared=$npCleared lenBefore=$npLenBefore lenAfter=$npLenAfter"
+                                            if ($npSustained -and $npCleared) {
+                                                Write-Host "SMOKE OK: model stage=notepad-$npTrigger hold kept voice prompt up for the whole 4500ms hold and cleared after release with model installed (real recording started and stopped; speech commit only if value grew)"
+                                            } elseif ($npSeen -gt 0) {
+                                                Write-Host "SMOKE UNVERIFIED: model stage=notepad-$npTrigger prompt appeared but did not sustain the hold; recording start/stop NOT verified (capture device may be absent on runner)"
+                                            } else {
+                                                Write-Host "SMOKE UNVERIFIED: model stage=notepad-$npTrigger no voice prompt during hold with model installed; Notepad grades Unknown or trigger missed, ordinary grading/recording NOT verified"
+                                            }
+                                            if ($npLenBefore -ge 0 -and $npLenAfter -gt $npLenBefore) {
+                                                Write-Host "SMOKE OK: model stage=notepad-$npTrigger field value grew after release (len $npLenBefore -> $npLenAfter; voice commit landed)"
+                                                $npLenBefore = $npLenAfter
+                                            }
+                                        }
+                                    }
+                                }
+                            } catch {
+                                Write-Host "SMOKE UNVERIFIED: model Notepad legs failed: $(Format-ProbeError $_)"
+                                try { [DualProbe]::HotkeyUp(); [DualProbe]::RightUp() } catch {}
+                            } finally {
+                                if ($null -ne $notepadModel) {
+                                    Stop-Process -Id $notepadModel.Id -Force -ErrorAction SilentlyContinue
+                                }
+                            }
+                            Write-DiagnosticLogSince 'model-notepad' $snapNotepad $srvPidModel 0
+                            # Electron actual runnability record:
+                            # presence of an Electron host is not a
+                            # controlled fixture field.
+                            $electronHost = @("$env:ProgramFiles\Microsoft VS Code\Code.exe",
+                                              "$env:LOCALAPPDATA\Programs\Microsoft VS Code\Code.exe") |
+                                Where-Object { Test-Path $_ } | Select-Object -First 1
+                            Write-Host "SMOKE INFO: model electron host present=$([bool]$electronHost) path='$electronHost'"
+                            Write-Host 'SMOKE UNVERIFIED: model Electron ordinary-vs-password dual-trigger NOT verified (no controlled Electron fixture app on runner; host presence alone is not a fixture field; alternative: dedicated Electron fixture or real machine)'
+                            Write-Host 'SMOKE INFO: model phase done; controlled-speech commit is verified only where a leg above logged field value growth, otherwise NOT verified (see capture-endpoint line)'
+                        }
+                    } catch {
+                        Write-Host "SMOKE UNVERIFIED: model phase failed: $(Format-ProbeError $_)"
+                        try { [DualProbe]::HotkeyUp(); [DualProbe]::RightUp() } catch {}
+                    }
                 }
             }
         }
@@ -1941,10 +2598,14 @@ Assert ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) '
 Write-Host 'SMOKE INFO: Explorer F2/Win+R/Notepad-recovery/dual-trigger probes above are evidence only on their SMOKE OK lines'
 Write-Host 'SMOKE UNVERIFIED: tray icon rendering + physical menu click (menu dispatch/reopen/Esc checked; icon click not)'
 Write-Host 'SMOKE UNVERIFIED: settings launch from TSF menu (only direct exe start checked)'
-Write-Host 'SMOKE UNVERIFIED: Electron ordinary-vs-password grading + mouse-positive voice trigger (needs model; Edge keyboard dual-trigger probe is evidence-only above, pipe grade gate checked)'
+Write-Host 'SMOKE INFO: Electron/Chrome model runnability is recorded in the model phase above; Electron stays UNVERIFIED there without a controlled fixture'
 Write-Host 'SMOKE UNVERIFIED: physical Ctrl+Shift+Space hotkey + physical right-button long-press (all probe input above is synthetic/injected, which is not physical-input evidence)'
-Write-Host 'SMOKE INFO: missing-model voice notice prompt is checked only by the 5f Edge ordinary-field evidence line above'
-Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic + model, real machine)'
+Write-Host 'SMOKE INFO: missing-model voice notice prompt is checked only by the 5f Edge ordinary-field evidence line above, before the model phase installs the pinned model'
+if ($script:modelPhaseRan) {
+    Write-Host 'SMOKE INFO: model phase ran; real recording / speech commit are verified only on its SMOKE OK lines above, capture-endpoint absence stays UNVERIFIED there'
+} else {
+    Write-Host 'SMOKE UNVERIFIED: model phase did not run; real mic recording + model recognition NOT verified'
+}
 Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/menu-reopen-esc/voice-grade-gate/settings-process/uninstall'
 
 # B18 retrigger package
@@ -1960,3 +2621,9 @@ Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-
 # B18 first-press: probe re-read after synchronous completion;
 # matrix adds text-empty, selection-shape + window-owner-pid
 # preconditions, immediate first-press vs repeat same field.
+# B18 cold-start differential (activation/uia/uia-wait/click/tab,
+# fresh Edge window+profile each) + probe-refresh failure no
+# longer trusts pre-request ordinary evidence without a fresh
+# post-request re-read; model phase: pinned model install,
+# Edge cold/retrigger/mouse/password/native/defocus,
+# InPrivate/Guest, Chrome, Notepad, Electron record.
