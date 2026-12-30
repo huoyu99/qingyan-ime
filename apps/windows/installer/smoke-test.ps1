@@ -86,7 +86,10 @@ function Write-DiagnosticLogTail([string]$Stage) {
                 $clean = $line -replace [regex]::Escape($env:USERPROFILE), '<userprofile>'
                 $clean = $clean -replace [regex]::Escape($env:LOCALAPPDATA), '<localappdata>'
                 $clean = $clean -replace [regex]::Escape($env:APPDATA), '<appdata>'
-                if ($clean.Length -gt 300) { $clean = $clean.Substring(0,300) }
+                # Raw per-source probe diagnostics (app/plain HRESULT +
+                # out-pointer shape, B18) need both sources visible.
+                $limit = if ($clean -match 'privacy probe sources') { 700 } else { 300 }
+                if ($clean.Length -gt $limit) { $clean = $clean.Substring(0,$limit) }
                 Write-Host "SMOKE DIAG: $clean"
             }
         }
@@ -1526,3 +1529,5 @@ Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-
 # B18 retrigger package
 
 # Rebuild personal test package at zbus 6.11.0 head (RUSTSEC-2026-0740).
+# B18: raw GetAppProperty/GetProperty HRESULT + out-pointer probe;
+# S_FALSE (app property unsupported) is missing, not acquire-failed.

@@ -212,6 +212,38 @@ pub(crate) fn classify_property_acquire(hresult: i32) -> ProbeUnknown {
     }
 }
 
+/// 属性来源原始返回（HRESULT + out 指针是否非空）的分类，
+/// 返回 `None` 表示确已拿到属性对象、可继续读值。
+///
+/// 必须看原始返回，不能只看 windows crate 高层包装的
+/// `Result`：`GetAppProperty` 按 Microsoft 文档以 `S_FALSE`
+/// 表示「上下文属主不支持该属性」，此时 out 指针为空；
+/// 包装把成功码走 `Type::from_abi`，空指针折成一个合成
+/// 错误码，原始 `S_FALSE` 就丢了，明确不支持被误记成
+/// 获取异常，另一来源查到的普通证据也被它盖掉判
+/// `Unknown`（B18：Edge 普通框热键已到 DLL、恒
+/// `property-acquire-failed`）。`GetProperty` 文档没有
+/// `S_FALSE` 语义（只有 `S_OK` 与错误码），它的
+/// `S_FALSE` 不算明确不支持。
+///
+/// 其余形状一律 fail-closed：`S_OK` 却没给对象、给对象
+/// 却报失败 / `S_FALSE`、未文档化的正码，都不是可信的
+/// 「没声明」，更不许把一般 `E_POINTER` / `E_FAIL`
+/// 当普通或缺失放行；失败码且没给对象才按
+/// [`classify_property_acquire`] 分明确不支持与异常。
+pub(crate) fn classify_property_acquire_raw(
+    hresult: i32,
+    has_property: bool,
+    s_false_is_unsupported: bool,
+) -> Option<ProbeUnknown> {
+    match (hresult, has_property) {
+        (0, true) => None,
+        (1, false) if s_false_is_unsupported => Some(ProbeUnknown::PropertyUnsupported),
+        (code, false) if code < 0 => Some(classify_property_acquire(code)),
+        _ => Some(ProbeUnknown::PropertyAcquireFailed),
+    }
+}
+
 /// 一个范围的作用域证据（选区 / 起点 / 终点各一份）。
 /// 同一范围的两个属性来源（应用属性 / 普通属性）各一份
 /// 证据一起聚合：来源冲突（一个普通一个私密）私密胜，
@@ -731,6 +763,76 @@ mod tests {
         for ranges in permutations3([R::Ordinary, R::Secret, R::Ordinary]) {
             assert_eq!(aggregate_range_evidence(&ranges), (Some(true), None));
         }
+    }
+
+    #[test]
+    fn property_acquire_raw_s_false_is_missing_only_for_app_property() {
+        use ProbeUnknown as U;
+        // S_OK + 对象：确已拿到，继续读值（两来源同口径）。
+        assert_eq!(classify_property_acquire_raw(0, true, true), None);
+        assert_eq!(classify_property_acquire_raw(0, true, false), None);
+        // GetAppProperty 文档化 S_FALSE + 空指针 = 属主明确
+        // 不支持该属性：缺失，可被另一来源普通补上（B18）。
+        let app_unsupported = classify_property_acquire_raw(1, false, true);
+        assert_eq!(app_unsupported, Some(U::PropertyUnsupported));
+        assert!(app_unsupported.is_some_and(|r| r.is_missing()));
+        // GetProperty 没有 S_FALSE 语义：同形状是异常，不缺失。
+        assert_eq!(
+            classify_property_acquire_raw(1, false, false),
+            Some(U::PropertyAcquireFailed)
+        );
+        // 形状矛盾 / 未文档化正码一律异常：S_OK 没对象、
+        // S_FALSE 却给对象、其它正码。
+        for (code, has, app) in [
+            (0, false, true),
+            (0, false, false),
+            (1, true, true),
+            (1, true, false),
+            (2, false, true),
+            (2, true, false),
+        ] {
+            assert_eq!(
+                classify_property_acquire_raw(code, has, app),
+                Some(U::PropertyAcquireFailed),
+                "{code} has={has} app={app}"
+            );
+        }
+        // 失败码没对象：明确不支持码是缺失，一般
+        // E_POINTER / E_FAIL 绝不判缺失或普通。
+        assert_eq!(
+            classify_property_acquire_raw(0x8000_4001u32 as i32, false, true),
+            Some(U::PropertyUnsupported)
+        );
+        for code in [0x8000_4003u32, 0x8000_4005] {
+            let reason = classify_property_acquire_raw(code as i32, false, true);
+            assert_eq!(reason, Some(U::PropertyAcquireFailed), "{code:#x}");
+            assert!(reason.is_some_and(|r| !r.is_missing()), "{code:#x}");
+        }
+        // 失败码却给对象：形状矛盾，明确不支持码也不算缺失。
+        assert_eq!(
+            classify_property_acquire_raw(0x8000_4001u32 as i32, true, true),
+            Some(U::PropertyAcquireFailed)
+        );
+        // 聚合回归（B18 Edge 形状）：应用属性明确不支持
+        // （缺失）+ 普通属性普通证据 = 普通；私密仍胜；
+        // 全缺失仍未知，不凭缺失放行。
+        use RangeEvidence as R;
+        assert_eq!(
+            aggregate_range_evidence(&[R::Missing(U::PropertyUnsupported), R::Ordinary]),
+            (Some(false), None)
+        );
+        assert_eq!(
+            aggregate_range_evidence(&[R::Missing(U::PropertyUnsupported), R::Secret]),
+            (Some(true), None)
+        );
+        assert_eq!(
+            aggregate_range_evidence(&[
+                R::Missing(U::PropertyUnsupported),
+                R::Missing(U::NoScopeDeclared),
+            ])
+            .0,
+            None
+        );
     }
 
     #[test]

@@ -5,17 +5,18 @@
 use std::mem::ManuallyDrop;
 
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Variant::{VT_EMPTY, VT_UNKNOWN};
+use windows::Win32::System::Variant::{VT_EMPTY, VT_UNKNOWN, VariantClear};
 use windows::Win32::UI::TextServices::{
-    GUID_PROP_INPUTSCOPE, ITfContext, ITfInputScope, ITfRange, ITfReadOnlyProperty, InputScope,
-    TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION,
+    GUID_PROP_INPUTSCOPE, ITfContext, ITfInputScope, ITfProperty, ITfRange, ITfReadOnlyProperty,
+    InputScope, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_SELECTION,
 };
 use windows::core::Interface;
 
 use crate::com::field::{
     ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence,
-    classify_property_acquire, classify_scopes,
+    classify_property_acquire_raw, classify_scopes,
 };
+use crate::com::log::log;
 
 /// 往前读多少字（与 macOS 壳的 `RESCORE_LOOKBACK` 一致）。
 const LOOKBACK: i32 = 64;
@@ -142,15 +143,23 @@ pub(crate) fn context_private(
     // `aggregate_range_evidence` 纯函数（任意顺序一致）。
     let mut union: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
     let mut evidence: Vec<RangeEvidence> = Vec::with_capacity(ranges.len());
+    let mut diagnostics: Vec<String> = Vec::new();
     for range in &ranges {
         // 每个范围两个属性来源各一份证据一起聚合（见
         // `input_scopes`）：来源冲突私密胜，任一来源执行
         // 异常不被另一来源的普通盖掉。
-        for (range_evidence, values) in input_scopes(context, ec, range) {
+        for ((range_evidence, values), diagnostic) in input_scopes(context, ec, range) {
             union.extend(values.iter().copied());
             evidence.push(range_evidence);
+            // 三个范围同形状的诊断只留一份，日志里看得出
+            // 两来源各自原始 HRESULT / out 指针 / GetValue
+            // 结果即可，不刷屏。
+            if !diagnostics.contains(&diagnostic) {
+                diagnostics.push(diagnostic);
+            }
         }
     }
+    log_probe_diagnostic(&diagnostics.join(" | "));
     for _ in 0..range_failures {
         evidence.push(RangeEvidence::Failed(ProbeUnknown::RangeUnavailable));
     }
@@ -172,6 +181,25 @@ fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
     hash.max(1)
 }
 
+thread_local! {
+    /// 上一份已记日志的探针诊断（两来源原始返回形状）：
+    /// 探针轮询频繁，同形状不重复记，形状变了才记新一份。
+    /// 只含 HRESULT / 指针空非空 / vt / 作用域枚举值，
+    /// 不含字段文本。
+    static LAST_PROBE_DIAGNOSTIC: std::cell::RefCell<String> =
+        const { std::cell::RefCell::new(String::new()) };
+}
+
+fn log_probe_diagnostic(diagnostic: &str) {
+    LAST_PROBE_DIAGNOSTIC.with(|slot| {
+        let mut last = slot.borrow_mut();
+        if *last != diagnostic {
+            log(&format!("privacy probe sources: {diagnostic}"));
+            *last = diagnostic.to_owned();
+        }
+    });
+}
+
 /// 一个范围的两个属性来源证据：应用属性 `GetAppProperty`
 /// （Chromium 等走这条）与普通属性 `GetProperty`（部分宿主
 /// 把作用域报在这边）**都查**，各一份证据一起聚合。
@@ -182,23 +210,97 @@ fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
 /// 现在只有明确缺失（来源明确不支持、值 `VT_EMPTY`、空
 /// 列表）可被另一来源的普通证据补上，获取 / 读值异常与
 /// 来源冲突一律 fail-closed（聚合口径见
-/// `aggregate_range_evidence`）。返回值第二项是该来源的
-/// 作用域值（供指纹并集），无值为空。
-fn input_scopes(context: &ITfContext, ec: u32, range: &ITfRange) -> Vec<(RangeEvidence, Vec<i32>)> {
-    let app = match unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) } {
-        Ok(property) => scopes_from_property(&property, ec, range),
-        Err(error) => Err(classify_property_acquire(error.code().0)),
+/// `aggregate_range_evidence`）。
+///
+/// 两来源都走原始 vtable 调用看 HRESULT + out 指针，
+/// 不用高层包装的 `Result`：`GetAppProperty` 文档化的
+/// `S_FALSE`（属主不支持该属性）+ 空指针会被包装折成
+/// 合成错误，明确不支持误记获取异常、盖掉另一来源的
+/// 普通证据（B18）。分类口径见
+/// `classify_property_acquire_raw`。返回值第二项是该
+/// 来源作用域值（供指纹并集），第三项是脱敏诊断串。
+fn input_scopes(
+    context: &ITfContext,
+    ec: u32,
+    range: &ITfRange,
+) -> Vec<((RangeEvidence, Vec<i32>), String)> {
+    let (app, app_diag) = match acquire_app_property(context) {
+        (Ok(property), diag) => {
+            let (result, read_diag) = scopes_from_property(&property, ec, range);
+            (result, format!("{diag} {read_diag}"))
+        }
+        (Err(reason), diag) => (Err(reason), diag),
     };
-    let plain = match unsafe { context.GetProperty(&GUID_PROP_INPUTSCOPE) } {
-        Ok(property) => match property.cast::<ITfReadOnlyProperty>() {
-            Ok(property) => scopes_from_property(&property, ec, range),
+    let (plain, plain_diag) = match acquire_plain_property(context) {
+        (Ok(property), diag) => match property.cast::<ITfReadOnlyProperty>() {
+            Ok(property) => {
+                let (result, read_diag) = scopes_from_property(&property, ec, range);
+                (result, format!("{diag} {read_diag}"))
+            }
             // ITfProperty 本应实现只读接口，转不过去是值形状
             // 异常，不是没声明。
-            Err(_) => Err(ProbeUnknown::ValueNotInputScope),
+            Err(_) => (Err(ProbeUnknown::ValueNotInputScope), diag),
         },
-        Err(error) => Err(classify_property_acquire(error.code().0)),
+        (Err(reason), diag) => (Err(reason), diag),
     };
-    vec![source_evidence(app), source_evidence(plain)]
+    vec![
+        (source_evidence(app), format!("app[{app_diag}]")),
+        (source_evidence(plain), format!("plain[{plain_diag}]")),
+    ]
+}
+
+/// 原始调用 `GetAppProperty(GUID_PROP_INPUTSCOPE)`：
+/// `S_FALSE` 是文档化的明确不支持（见
+/// `classify_property_acquire_raw`）。
+fn acquire_app_property(
+    context: &ITfContext,
+) -> (Result<ITfReadOnlyProperty, ProbeUnknown>, String) {
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: context 是活的 ITfContext，raw 是可写的 out 槽；
+    // 返回的对象（若有）按 COM 规则由调用方持有，下面要么
+    // 转成接口类型持有，要么立即释放，不泄漏不双放。
+    let hr = unsafe {
+        (context.vtable().GetAppProperty)(context.as_raw(), &GUID_PROP_INPUTSCOPE, &mut raw)
+    };
+    let diag = format!(
+        "hr={:#010x} ptr={}",
+        hr.0 as u32,
+        if raw.is_null() { "null" } else { "nonnull" }
+    );
+    match classify_property_acquire_raw(hr.0, !raw.is_null(), true) {
+        None => (Ok(unsafe { ITfReadOnlyProperty::from_raw(raw) }), diag),
+        Some(reason) => {
+            if !raw.is_null() {
+                // 形状矛盾时宿主仍给了对象：释放它，不使用。
+                drop(unsafe { ITfReadOnlyProperty::from_raw(raw) });
+            }
+            (Err(reason), diag)
+        }
+    }
+}
+
+/// 原始调用 `GetProperty(GUID_PROP_INPUTSCOPE)`：该方法
+/// 文档没有 `S_FALSE` 语义，`S_FALSE` 按异常处理。
+fn acquire_plain_property(context: &ITfContext) -> (Result<ITfProperty, ProbeUnknown>, String) {
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: 同 `acquire_app_property`。
+    let hr = unsafe {
+        (context.vtable().GetProperty)(context.as_raw(), &GUID_PROP_INPUTSCOPE, &mut raw)
+    };
+    let diag = format!(
+        "hr={:#010x} ptr={}",
+        hr.0 as u32,
+        if raw.is_null() { "null" } else { "nonnull" }
+    );
+    match classify_property_acquire_raw(hr.0, !raw.is_null(), false) {
+        None => (Ok(unsafe { ITfProperty::from_raw(raw) }), diag),
+        Some(reason) => {
+            if !raw.is_null() {
+                drop(unsafe { ITfProperty::from_raw(raw) });
+            }
+            (Err(reason), diag)
+        }
+    }
 }
 
 /// 单个属性来源结果转证据：作用域列表按分类（私密 / 普通 /
@@ -222,52 +324,96 @@ fn source_evidence(result: Result<Vec<InputScope>, ProbeUnknown>) -> (RangeEvide
     }
 }
 
+/// 在给定范围上读属性值并取作用域列表。`GetValue` 同样
+/// 走原始调用留 HRESULT 进诊断：失败码是读值异常；成功
+/// 码再按 vt 分缺失（`VT_EMPTY`）与形状异常，口径与
+/// 旧高层包装一致（成功码含 `S_FALSE` 时仍看 vt，
+/// vt 不是确知作用域就不放行）。
 fn scopes_from_property(
     property: &ITfReadOnlyProperty,
     ec: u32,
     range: &ITfRange,
-) -> Result<Vec<InputScope>, ProbeUnknown> {
-    let value =
-        unsafe { property.GetValue(ec, range) }.map_err(|_| ProbeUnknown::PropertyReadFailed)?;
+) -> (Result<Vec<InputScope>, ProbeUnknown>, String) {
+    let mut value = windows::Win32::System::Variant::VARIANT::default();
+    // SAFETY: property / range 是活接口，value 是可写的 out 槽。
+    let hr =
+        unsafe { (property.vtable().GetValue)(property.as_raw(), ec, range.as_raw(), &mut value) };
+    if hr.0 < 0 {
+        // SAFETY: value 是本函数初始化的 VARIANT；失败时
+        // 宿主按 COM 约定不填，清理空值无副作用。
+        let _ = unsafe { VariantClear(&mut value) };
+        return (
+            Err(ProbeUnknown::PropertyReadFailed),
+            format!("getvalue_hr={:#010x}", hr.0 as u32),
+        );
+    }
     // SAFETY: 只在 vt 是 VT_UNKNOWN 时读 punkVal 那个联合体成员。
-    let scope: ITfInputScope = unsafe {
+    let (scope, vt) = unsafe {
         let inner = &value.Anonymous.Anonymous;
         // VT_EMPTY 是该范围没声明作用域（缺失）；其它非
         // VT_UNKNOWN 类型是值形状不对（执行异常），两者分开，
         // 不能把所有拿不到都当缺失被普通证据盖掉。
-        if inner.vt == VT_EMPTY {
-            return Err(ProbeUnknown::NoScopeDeclared);
+        let scope: Result<ITfInputScope, ProbeUnknown> = if inner.vt == VT_EMPTY {
+            Err(ProbeUnknown::NoScopeDeclared)
+        } else if inner.vt != VT_UNKNOWN {
+            Err(ProbeUnknown::ValueNotInputScope)
+        } else {
+            inner
+                .Anonymous
+                .punkVal
+                .as_ref()
+                .ok_or(ProbeUnknown::ValueNotInputScope)
+                .and_then(|unknown| unknown.cast().map_err(|_| ProbeUnknown::ValueNotInputScope))
+        };
+        (scope, inner.vt.0)
+    };
+    // VARIANT 无 Drop、punkVal 是 ManuallyDrop：cast 已
+    // QueryInterface 持独立引用，清掉原值释放宿主那份，
+    // 探针轮询不泄漏（错类型值同理释放其载荷）。
+    // SAFETY: value 是 GetValue 填好的有效 VARIANT，只清一次。
+    let _ = unsafe { VariantClear(&mut value) };
+    let scope = match scope {
+        Ok(scope) => scope,
+        Err(reason) => {
+            return (
+                Err(reason),
+                format!("getvalue_hr={:#010x} vt={vt}", hr.0 as u32),
+            );
         }
-        if inner.vt != VT_UNKNOWN {
-            return Err(ProbeUnknown::ValueNotInputScope);
-        }
-        inner
-            .Anonymous
-            .punkVal
-            .as_ref()
-            .ok_or(ProbeUnknown::ValueNotInputScope)?
-            .cast()
-            .map_err(|_| ProbeUnknown::ValueNotInputScope)?
     };
     let mut scopes: *mut InputScope = std::ptr::null_mut();
     let mut count = 0u32;
-    unsafe { scope.GetInputScopes(&mut scopes, &mut count) }
-        .map_err(|_| ProbeUnknown::ScopeListUnavailable)?;
+    // SAFETY: scope 是活接口，scopes / count 是可写的 out 槽；
+    // 成功时数组由 CoTaskMem 分配、下面释放。
+    let scopes_hr =
+        unsafe { (scope.vtable().GetInputScopes)(scope.as_raw(), &mut scopes, &mut count) };
+    let diag = format!(
+        "getvalue_hr={:#010x} vt={vt} scopes_hr={:#010x} count={count}",
+        hr.0 as u32, scopes_hr.0 as u32
+    );
+    if scopes_hr.0 < 0 {
+        if !scopes.is_null() {
+            unsafe { CoTaskMemFree(Some(scopes.cast())) };
+        }
+        return (Err(ProbeUnknown::ScopeListUnavailable), diag);
+    }
     if count == 0 {
         // 明确空列表：宿主没声明任何作用域，属缺失（指针
         // 可为 null）；有个数却没数组才是执行异常。
         if !scopes.is_null() {
             unsafe { CoTaskMemFree(Some(scopes.cast())) };
         }
-        return Ok(Vec::new());
+        return (Ok(Vec::new()), diag);
     }
     if scopes.is_null() {
-        return Err(ProbeUnknown::ScopeListUnavailable);
+        return (Err(ProbeUnknown::ScopeListUnavailable), diag);
     }
     // SAFETY: GetInputScopes 返回 count 个元素的 CoTaskMem 数组，由调用方释放。
-    unsafe {
+    let list = unsafe {
         let list = std::slice::from_raw_parts(scopes, count as usize).to_vec();
         CoTaskMemFree(Some(scopes.cast()));
-        Ok(list)
-    }
+        list
+    };
+    let values: Vec<i32> = list.iter().map(|scope| scope.0).collect();
+    (Ok(list), format!("{diag} values={values:?}"))
 }
