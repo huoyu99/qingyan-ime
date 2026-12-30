@@ -7,9 +7,9 @@ use std::mem::ManuallyDrop;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VT_EMPTY, VT_UNKNOWN, VariantClear};
 use windows::Win32::UI::TextServices::{
-    GUID_PROP_INPUTSCOPE, IEnumTfProperties, ITfContext, ITfInputScope, ITfProperty, ITfRange,
-    ITfReadOnlyProperty, InputScope, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
-    TF_SELECTION,
+    GUID_PROP_INPUTSCOPE, IEnumTfProperties, IEnumTfPropertyValue, ITfContext, ITfInputScope,
+    ITfProperty, ITfRange, ITfReadOnlyProperty, InputScope, TF_ANCHOR_END, TF_ANCHOR_START,
+    TF_DEFAULT_SELECTION, TF_PROPERTYVAL, TF_SELECTION,
 };
 use windows::core::Interface;
 
@@ -421,7 +421,16 @@ fn scan_enumerated_input_scopes(
 /// GUID 能否可靠读出输入作用域（B18 普通证据路径）。
 /// 只进诊断、不参与定级：真机证实其值与当前字段绑定
 /// 且普通 / 密码 / 未知可分之前，不凭它放行。
+/// 契约：返回的只读属性 `GetValue` 给的是
+/// `IEnumTfPropertyValue`（VT_UNKNOWN），须严格枚举
+/// `TF_PROPERTYVAL`、认 `guidId == GUID_PROP_INPUTSCOPE`
+/// 的内层 `varValue`（VT_UNKNOWN → `ITfInputScope`）；
+/// 直接把外层 VT_UNKNOWN 当作用域是错的。debug 关时
+/// 不做任何额外 COM 工作。
 fn track_properties_diag(context: &ITfContext, ec: u32, range: &ITfRange) -> String {
+    if !crate::com::log::enabled() {
+        return "off".to_owned();
+    }
     let app_guids: [*const windows::core::GUID; 1] = [&GUID_PROP_INPUTSCOPE];
     let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
     // SAFETY: context 是活接口，app_guids / raw 是可读 /
@@ -447,8 +456,131 @@ fn track_properties_diag(context: &ITfContext, ec: u32, range: &ITfRange) -> Str
         );
     }
     let property = unsafe { ITfReadOnlyProperty::from_raw(raw) };
-    let (_, read_diag) = read_input_scope_value(&property, ec, range);
-    format!("hr=0x00000000 {read_diag}")
+    let mut value = windows::Win32::System::Variant::VARIANT::default();
+    // SAFETY: property / range 是活接口，value 是可写的 out 槽。
+    let get_hr =
+        unsafe { (property.vtable().GetValue)(property.as_raw(), ec, range.as_raw(), &mut value) };
+    if get_hr.0 != 0 {
+        // SAFETY: value 本函数初始化，失败时清理无副作用。
+        let _ = unsafe { VariantClear(&mut value) };
+        return format!("hr=0x00000000 getvalue_hr={:#010x}", get_hr.0 as u32);
+    }
+    // SAFETY: 只在 vt 是 VT_UNKNOWN 时读 punkVal。
+    let (enumerator, vt) = unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        let enumerator = if inner.vt == VT_UNKNOWN {
+            inner
+                .Anonymous
+                .punkVal
+                .as_ref()
+                .and_then(|unknown| unknown.cast::<IEnumTfPropertyValue>().ok())
+        } else {
+            None
+        };
+        (enumerator, inner.vt.0)
+    };
+    // SAFETY: value 是 GetValue 填好的有效 VARIANT，只清一次；
+    // cast 已持独立引用。
+    let _ = unsafe { VariantClear(&mut value) };
+    let Some(enumerator) = enumerator else {
+        return format!("hr=0x00000000 getvalue_hr=0x00000000 vt={vt} enum=none");
+    };
+    // 有限严格枚举：Next 形状口径同 EnumProperties
+    // （classify_enum_next），超上限 / 形状矛盾记失败停。
+    let mut diag = format!("hr=0x00000000 getvalue_hr=0x00000000 vt={vt}");
+    let mut seen = 0usize;
+    loop {
+        if seen >= MAX_ENUMERATED_PROPERTIES {
+            diag.push_str(" enum=over_cap");
+            break;
+        }
+        let mut batch: [TF_PROPERTYVAL; 8] = unsafe { std::mem::zeroed() };
+        let mut fetched = 0u32;
+        // SAFETY: enumerator 是活接口，batch / fetched 可写；
+        // fetched 项的 varValue 由调用方 VariantClear。
+        let next_hr = unsafe {
+            (enumerator.vtable().Next)(
+                enumerator.as_raw(),
+                batch.len() as u32,
+                batch.as_mut_ptr(),
+                &mut fetched,
+            )
+        };
+        let take = (fetched as usize).min(batch.len());
+        for item in batch.iter_mut().take(take) {
+            seen += 1;
+            if item.guidId == GUID_PROP_INPUTSCOPE {
+                diag.push_str(&track_scope_diag(&mut item.varValue));
+            }
+            // SAFETY: varValue 是枚举填好的有效 VARIANT，只清一次。
+            let _ = unsafe { VariantClear(&mut item.varValue) };
+        }
+        match classify_enum_next(next_hr.0, fetched, batch.len() as u32) {
+            EnumNext::Complete => {
+                diag.push_str(&format!(" enum=complete seen={seen}"));
+                break;
+            }
+            EnumNext::Continue => {}
+            EnumNext::Failed => {
+                diag.push_str(&format!(
+                    " enum=failed next_hr={:#010x} fetched={fetched} seen={seen}",
+                    next_hr.0 as u32
+                ));
+                break;
+            }
+        }
+    }
+    diag
+}
+
+/// TrackProperties 枚举中 GUID 匹配项的内层值诊断：
+/// VT_UNKNOWN → ITfInputScope → 作用域值列表；形状
+/// 不对只记 vt，不放行。调用方负责 VariantClear。
+fn track_scope_diag(value: &mut windows::Win32::System::Variant::VARIANT) -> String {
+    // SAFETY: 只在 vt 是 VT_UNKNOWN 时读 punkVal。
+    let (scope, vt) = unsafe {
+        let inner = &value.Anonymous.Anonymous;
+        let scope = if inner.vt == VT_UNKNOWN {
+            inner
+                .Anonymous
+                .punkVal
+                .as_ref()
+                .and_then(|unknown| unknown.cast::<ITfInputScope>().ok())
+        } else {
+            None
+        };
+        (scope, inner.vt.0)
+    };
+    let Some(scope) = scope else {
+        return format!(" matched_vt={vt} scope=none");
+    };
+    let mut scopes: *mut InputScope = std::ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: scope 是活接口，scopes / count 可写；成功时
+    // 数组由 CoTaskMem 分配、下面释放。
+    let hr = unsafe { (scope.vtable().GetInputScopes)(scope.as_raw(), &mut scopes, &mut count) };
+    if hr.0 != 0 || (count > 0 && scopes.is_null()) {
+        if !scopes.is_null() {
+            unsafe { CoTaskMemFree(Some(scopes.cast())) };
+        }
+        return format!(
+            " matched_vt={vt} scopes_hr={:#010x} count={count}",
+            hr.0 as u32
+        );
+    }
+    // SAFETY: count 个元素的 CoTaskMem 数组（count=0 时可空）。
+    let values: Vec<i32> = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(scopes, count as usize) }
+            .iter()
+            .map(|scope| scope.0)
+            .collect()
+    };
+    if !scopes.is_null() {
+        unsafe { CoTaskMemFree(Some(scopes.cast())) };
+    }
+    format!(" matched_vt={vt} scopes_hr=0x00000000 values={values:?}")
 }
 
 /// 原始调用 `GetAppProperty(GUID_PROP_INPUTSCOPE)`：
