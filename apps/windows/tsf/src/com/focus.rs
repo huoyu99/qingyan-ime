@@ -69,11 +69,10 @@ impl ITfThreadMgrEventSink_Impl for FieldEventSink_Impl {
         pdimprevfocus: Ref<ITfDocumentMgr>,
     ) -> Result<()> {
         // 焦点文档真换了才失效；同文档重报焦点不打断正在录的一段。
-        let focus = pdimfocus.ok().ok().map(|manager| manager.as_raw() as isize);
-        let previous = pdimprevfocus
-            .ok()
-            .ok()
-            .map(|manager| manager.as_raw() as isize);
+        // 规范 IUnknown 身份比：同文档管理器的另一份
+        // 接口指针不是换文档，不失效清探针（B18）。
+        let focus = pdimfocus.ok().ok().map(super::canonical_id);
+        let previous = pdimprevfocus.ok().ok().map(super::canonical_id);
         if focus != previous {
             super::service::on_focus_document_changed();
         }

@@ -58,7 +58,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         // VK_END，只有后者带标志），见 VoiceHotkey::is_main_key。
         // 热键命中先记下击键上下文再定级：pic 是这一刻的权威字段，
         // 记下的旧上下文（同文档上一个字段）探针缓存不能判它。
-        if self.voice_hotkey_decision(&pic, &event, is_extended(lparam), "test") {
+        if self
+            .voice_hotkey_decision(&pic, &event, is_extended(lparam), "test")
+            .is_some()
+        {
             return Ok(TRUE);
         }
         if let Some(eat) = self
@@ -103,9 +106,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         let event = self.key_event(vk, is_repeat(lparam));
         if let Some(hotkey) = self.voice_hotkey()
             && hotkey.matches(&event, is_extended(lparam))
-            && self.voice_hotkey_decision(&pic, &event, is_extended(lparam), "down")
+            && let Some((grade, generation)) =
+                self.voice_hotkey_decision(&pic, &event, is_extended(lparam), "down")
         {
-            self.press_voice_key(&pic, hotkey);
+            self.press_voice_key(&pic, hotkey, grade, generation);
             return Ok(TRUE);
         }
         if let Some(next) = self.pending_preflight.borrow_mut().take() {
@@ -304,29 +308,29 @@ impl TextService_Impl {
         event: &KeyEvent,
         extended: bool,
         stage: &str,
-    ) -> bool {
+    ) -> Option<(qingjian_platform::protocol::FieldGrade, u64)> {
         let Some(hotkey) = self.voice_hotkey() else {
             if is_default_voice_combo(event) {
                 log(&format!(
                     "voice hotkey {stage}: default combo reached TSF but no hotkey issued by server (settings not delivered or voice disabled)"
                 ));
             }
-            return false;
+            return None;
         };
         if !hotkey.matches(event, extended) {
-            return false;
+            return None;
         }
         if self.shared.is_private() {
             log(&format!(
                 "voice hotkey {stage}: matched but shared private flag set, not eaten"
             ));
-            return false;
+            return None;
         }
         let Ok(context) = pic.ok() else {
             log(&format!(
                 "voice hotkey {stage}: matched but no context, not eaten"
             ));
-            return false;
+            return None;
         };
         self.note_key_context(context);
         let (grade, generation) = self.field_grade();
@@ -335,7 +339,10 @@ impl TextService_Impl {
             "voice hotkey {stage}: matched grade={grade:?} generation={generation} eat={eat} {}",
             crate::com::edit::privacy_probe_diagnostic(context)
         ));
-        eat
+        // 吃下时把定级这一刻的等级 / 代次交给按下原子
+        // 携带（v15）：Server 判开录用同一份证据，不靠
+        // 上一拍 SyncMode 的已存值（B18 冷点击落后拒绝）。
+        eat.then_some((grade, generation))
     }
 
     /// Server 下发的语音触发键；语音关 / 没配时为 `None`，DLL 不吃这个组合。
@@ -348,7 +355,13 @@ impl TextService_Impl {
     /// 触发键按下：先报 Server 开录音（浮窗锚点先用退路，保证录音即时），
     /// 再起只读编辑会话量光标矩形补发锚点让浮窗贴光标，并开轮询等最终文本。
     /// 自动重复不重报；连不上 Server 就不进语音态，键已吃下这一记（免得空格漏进应用）。
-    fn press_voice_key(&self, pic: &Ref<ITfContext>, hotkey: VoiceHotkey) {
+    fn press_voice_key(
+        &self,
+        pic: &Ref<ITfContext>,
+        hotkey: VoiceHotkey,
+        grade: qingjian_platform::protocol::FieldGrade,
+        generation: u64,
+    ) {
         if self.voice_key_down.replace(true) {
             return;
         }
@@ -388,7 +401,7 @@ impl TextService_Impl {
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.voice_key(true, rect));
+            .map(|client| client.voice_key(true, rect, Some(grade), Some(generation)));
         match sent {
             Some(Ok(())) => {
                 self.shared.set_voice_active(true);
@@ -446,7 +459,7 @@ impl TextService_Impl {
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.voice_key(false, None));
+            .map(|client| client.voice_key(false, None, None, None));
         match sent {
             Some(Ok(())) => log("voice key up: finishing"),
             _ => {

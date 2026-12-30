@@ -82,7 +82,7 @@ function Write-DiagnosticLogTail([string]$Stage) {
                 continue
             }
             $lines = @(Get-Content $file -Tail 400 -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
+                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|key context|focus context|voice trigger rejected|voice mouse trigger rejected|voice atomic|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
                 Select-Object -Last 40)
             Write-Host "SMOKE INFO: diag stage=$Stage $prefix log matched $($lines.Count) state-event lines"
             foreach ($line in $lines) {
@@ -142,7 +142,7 @@ function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid,
             }
             $new = if ($all.Count -gt $from) { @($all[$from..($all.Count - 1)]) } else { @() }
             $lines = @($new |
-                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
+                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|key context|focus context|voice trigger rejected|voice mouse trigger rejected|voice atomic|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
                 Select-Object -Last 60)
             Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix newLines=$($new.Count) matched=$($lines.Count)"
             foreach ($line in $lines) {
@@ -2328,6 +2328,22 @@ try {
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-cold-keyboard' 'qingyan-text' $false $false 'keyboard' 4500 0)
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-retrigger-keyboard' 'qingyan-text' $false $false 'keyboard' 4500)
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-ordinary-mouse' 'qingyan-text' $false $false 'mouse' 4500)
+                                # Warm-field independent positives
+                                # (B18): same field already graded
+                                # Ordinary by the legs above, settle
+                                # past several SyncMode/probe cycles,
+                                # then keyboard + mouse again. The
+                                # staged diag export must show the
+                                # real Server trigger-down (available
+                                # + grade/generation) and atomic
+                                # report, not prompt alone; capture
+                                # endpoint absence stays its own
+                                # UNVERIFIED line above and is never
+                                # privacy/recording evidence.
+                                Start-Sleep -Seconds 2
+                                Write-Host 'SMOKE INFO: model warm-field legs start (field already Ordinary; server trigger/available/atomic lines in staged diag are the evidence, prompt alone is not)'
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-warm-ordinary-keyboard' 'qingyan-text' $false $false 'keyboard' 4500)
+                                [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-warm-ordinary-mouse' 'qingyan-text' $false $false 'mouse' 4500)
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-password-keyboard' 'qingyan-pass' $true $true 'keyboard' 2500)
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-password-mouse' 'qingyan-pass' $true $true 'mouse' 2500)
                                 # Native behavior with model: short
@@ -2483,6 +2499,7 @@ try {
                                     $npReadOk = [HostProbe]::TryEditText($npHwnd, [ref]$npBaseline)
                                     $npLenBefore = if ($npReadOk -and $null -ne $npBaseline) { $npBaseline.Length } else { -1 }
                                     Write-Host "SMOKE INFO: model notepad foreground=$npFg profileActive=$npProf baselineReadOk=$npReadOk lenBefore=$npLenBefore focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
+                                    Write-Host 'SMOKE INFO: model notepad native-control diagnostic only: UIA IsPassword=false / edit style / EM_GETPASSWORDCHAR absence is NOT ordinary evidence and never grades the field; grade comes only from TSF input-scope probe lines in staged diag (Unknown stays fail-closed)'
                                     if (-not $npFg -or -not $npProf) {
                                         Write-Host 'SMOKE UNVERIFIED: model Notepad foreground/profile not proven; Notepad model dual-trigger NOT verified'
                                     } else {

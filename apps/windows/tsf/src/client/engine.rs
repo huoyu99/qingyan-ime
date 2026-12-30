@@ -140,13 +140,25 @@ impl<S: Read + Write> EngineClient<S> {
     }
 
     /// 语音触发键按下 / 抬起（`[voice] hotkey`）：Server 开录音 / 收尾识别，
-    /// 最终文本随之后的 `Poll` 交回。不回话。
-    pub fn voice_key(&mut self, down: bool, rect: Option<ScreenRect>) -> Result<(), ClientError> {
+    /// 最终文本随之后的 `Poll` 交回。不回话。按下原子携带
+    /// 定级这一刻的等级 / 代次（v15），Server 先有序落报
+    /// 再判开录，不等下一拍 `SyncMode`（冷点击最新等级 /
+    /// 代次落后已存值会被新鲜期 / 代次拒绝，B18）；松开
+    /// 不带（`None`），不凭松开改字段状态。
+    pub fn voice_key(
+        &mut self,
+        down: bool,
+        rect: Option<ScreenRect>,
+        grade: Option<qingjian_platform::protocol::FieldGrade>,
+        generation: Option<u64>,
+    ) -> Result<(), ClientError> {
         self.send(&ClientMessage::VoiceKey {
             session: self.session,
             down,
             rect,
             anchor_only: false,
+            grade,
+            generation,
         })
     }
 
@@ -158,6 +170,8 @@ impl<S: Read + Write> EngineClient<S> {
             down: true,
             rect: Some(rect),
             anchor_only: true,
+            grade: None,
+            generation: None,
         })
     }
 

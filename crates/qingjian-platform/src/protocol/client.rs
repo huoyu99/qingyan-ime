@@ -213,6 +213,22 @@ pub enum ClientMessage {
         /// （普通按下），照常服务。
         #[serde(default)]
         anchor_only: bool,
+
+        /// 按下这一刻 DLL 定级的字段等级（v15 原子触发）：
+        /// 与 `down = true` 同一条消息送达，Server 先按
+        /// 同会话 / 同字段有序落报再判开录，不等下一拍
+        /// `SyncMode` / `Poll`（冷点击最新等级落后已存值
+        /// 会被拒，B18）。`Option` 区分新旧 DLL：老 DLL
+        /// 不带读成 `None`，走原已存值门控，缺字段绝不
+        /// 当普通放行；锚点补发 / 松开不带。
+        #[serde(default)]
+        grade: Option<FieldGrade>,
+
+        /// 按下这一刻的字段代次（v15，与 `grade` 成对）：
+        /// Server 落报后开录绑定这一代次，交付复核同
+        /// `SyncMode` 上报。老 DLL 不带读成 `None`。
+        #[serde(default)]
+        generation: Option<u64>,
     },
 
     /// 关闭会话，释放 Server 侧状态。

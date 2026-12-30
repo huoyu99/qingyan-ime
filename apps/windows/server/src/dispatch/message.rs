@@ -224,6 +224,8 @@ impl Router {
                 down,
                 rect,
                 anchor_only,
+                grade,
+                generation,
             } => {
                 self.note_ime_activity();
                 // 混版拦截：anchor_only 只认协议 >= 13 的会话。
@@ -233,6 +235,27 @@ impl Router {
                 if anchor_only && protocol < 13 {
                     tracing::warn!(?session, protocol, "旧协议会话发 anchor_only，丢弃");
                     return None;
+                }
+                // 原子触发（v15）：按下同条携带的等级 / 代次
+                // 先有序落报再判开录（B18 冷点击落后拒绝）。
+                // 只认协议 >= 15 的会话：老 DLL 不带字段走
+                // 原已存值门控，旧协议伪造字段不落报、不
+                // 绕过拒绝。锚点补发 / 松开不落报，绝不凭
+                // 补发改字段状态或重开录音。
+                if down && !anchor_only {
+                    match (grade, generation) {
+                        (Some(grade), Some(generation)) if protocol >= 15 => {
+                            self.note_atomic_voice_field(session, grade, generation);
+                        }
+                        (Some(_), Some(_)) => {
+                            tracing::warn!(
+                                ?session,
+                                protocol,
+                                "旧协议会话随 VoiceKey 带等级 / 代次，不落报"
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 self.handle_voice_key(
                     session,

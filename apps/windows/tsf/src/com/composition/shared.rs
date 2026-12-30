@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::TextServices::{ITfComposition, ITfContext};
-use windows::core::Interface;
 
 use qingjian_platform::protocol::{Frame, ScreenRect};
 
@@ -195,7 +194,9 @@ impl Shared {
     pub(crate) fn set_last_context(&self, context: Option<ITfContext>) {
         let mut slot = self.last_context.borrow_mut();
         let same = match (slot.as_ref(), context.as_ref()) {
-            (Some(old), Some(new)) => old.as_raw() == new.as_raw(),
+            (Some(old), Some(new)) => {
+                crate::com::canonical_id(old) == crate::com::canonical_id(new)
+            }
             _ => false,
         };
         if !same {

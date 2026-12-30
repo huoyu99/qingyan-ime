@@ -77,10 +77,9 @@ pub(crate) fn privacy_probe_fresh(
     context: &ITfContext,
     max_age: Duration,
 ) -> Option<(Option<bool>, Duration, u64)> {
-    use windows::core::Interface;
     PRIVACY_PROBE.with(|slot| match slot.get() {
         Some((raw, at, result, fingerprint))
-            if raw == context.as_raw() as isize && at.elapsed() <= max_age =>
+            if raw == crate::com::canonical_id(context) && at.elapsed() <= max_age =>
         {
             Some((result, at.elapsed(), fingerprint))
         }
@@ -94,10 +93,9 @@ fn note_privacy_probe_with_reason(
     fingerprint: u64,
     reason: Option<&'static str>,
 ) {
-    use windows::core::Interface;
     PRIVACY_PROBE.with(|slot| {
         slot.set(Some((
-            context.as_raw() as isize,
+            crate::com::canonical_id(context),
             Instant::now(),
             result,
             fingerprint,
@@ -105,7 +103,7 @@ fn note_privacy_probe_with_reason(
     });
     PROBE_DIAGNOSTIC.with(|slot| {
         slot.set(Some((
-            context.as_raw() as isize,
+            crate::com::canonical_id(context),
             Instant::now(),
             result,
             reason,
@@ -118,10 +116,9 @@ fn note_privacy_probe_with_reason(
 /// 结果分 ordinary/private/unknown，原因只记分类标签，
 /// 指纹只记有无，不记作用域原文与任何用户内容。
 pub(crate) fn privacy_probe_diagnostic(context: &ITfContext) -> String {
-    use windows::core::Interface;
     PROBE_DIAGNOSTIC.with(|slot| match slot.get() {
         Some((raw, at, result, reason, fingerprint))
-            if raw == context.as_raw() as isize =>
+            if raw == crate::com::canonical_id(context) =>
         {
             let result = match result {
                 Some(false) => "ordinary-scope",
@@ -228,9 +225,8 @@ pub(crate) fn request_privacy_probe(
     engine: SharedClient,
     shared: Rc<Shared>,
 ) -> Result<()> {
-    use windows::core::Interface;
     let Some((sequence, epoch)) =
-        crate::com::field::probe_request(context.as_raw() as isize, probe_now_ms())
+        crate::com::field::probe_request(crate::com::canonical_id(context), probe_now_ms())
     else {
         return Ok(());
     };

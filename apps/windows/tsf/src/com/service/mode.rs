@@ -291,7 +291,10 @@ impl TextService_Impl {
         LAST_LOGGED.with(|slot| {
             if slot.get() != Some((grade, generation)) {
                 slot.set(Some((grade, generation)));
-                log(&format!("field grade={grade:?} generation={generation}"));
+                log(&format!(
+                    "field grade={grade:?} generation={generation} epoch={}",
+                    crate::com::field::current_epoch()
+                ));
             }
         });
         (grade, generation)
@@ -382,9 +385,9 @@ impl TextService_Impl {
             crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
         let guards = ProbeRefreshGuards {
             epoch_unchanged: crate::com::field::current_epoch() == epoch_before,
-            context_unchanged: self
-                .focus_document_context()
-                .is_some_and(|current| current.as_raw() == context.as_raw()),
+            context_unchanged: self.focus_document_context().is_some_and(|current| {
+                crate::com::canonical_id(&current) == crate::com::canonical_id(&context)
+            }),
             keyboard_disabled_after: crate::com::context::keyboard_disabled_state(&context),
             shared_private_after: self.shared.is_private(),
             request_failed: request.is_err(),
@@ -431,15 +434,47 @@ impl TextService_Impl {
     /// 查作用域都准），但必须与当前焦点文档同属一个文档管理器，
     /// 对不上（旧文档残留）丢弃退回顶层上下文；没焦点文档为 `None`。
     pub(super) fn focus_document_context(&self) -> Option<ITfContext> {
-        let thread_mgr = self.thread_mgr.borrow().clone()?;
-        let document = unsafe { thread_mgr.GetFocus().ok()? };
+        // 脱敏诊断：上下文来源（last 内层 / top 顶层 /
+        // none）变化才记，与 key context switched、探针
+        // 原因拼时序（B18：普通 scope 在当前 key/context
+        // 消失时分清是来源切换还是探针本身查不到）。
+        // 只记分类与规范身份是否同顶层，不记指针。
+        thread_local! {
+            static LAST_SOURCE: std::cell::Cell<Option<&'static str>> =
+                const { std::cell::Cell::new(None) };
+        }
+        let note_source = |source: &'static str, same_as_top: Option<bool>| {
+            LAST_SOURCE.with(|slot| {
+                if slot.get() != Some(source) {
+                    slot.set(Some(source));
+                    log(&format!(
+                        "focus context source={source} same_as_top={same_as_top:?} epoch={}",
+                        crate::com::field::current_epoch()
+                    ));
+                }
+            });
+        };
+        let Some(thread_mgr) = self.thread_mgr.borrow().clone() else {
+            note_source("none", None);
+            return None;
+        };
+        let Ok(document) = (unsafe { thread_mgr.GetFocus() }) else {
+            note_source("none", None);
+            return None;
+        };
         if let Some(context) = self.shared.last_context()
-            && unsafe { context.GetDocumentMgr() }
-                .is_ok_and(|mgr| mgr.as_raw() == document.as_raw())
+            && unsafe { context.GetDocumentMgr() }.is_ok_and(|mgr| {
+                crate::com::canonical_id(&mgr) == crate::com::canonical_id(&document)
+            })
         {
+            let same_as_top = unsafe { document.GetTop().ok() }
+                .map(|top| crate::com::canonical_id(&top) == crate::com::canonical_id(&context));
+            note_source("last", same_as_top);
             return Some(context);
         }
-        unsafe { document.GetTop().ok() }
+        let top = unsafe { document.GetTop().ok() };
+        note_source(if top.is_some() { "top" } else { "none" }, None);
+        top
     }
 
     /// 现查当前焦点上下文私密不私密（录音中 Poll 每几拍调）：
@@ -508,8 +543,19 @@ impl TextService_Impl {
         let previous = self.shared.last_context();
         if previous
             .as_ref()
-            .is_some_and(|last| last.as_raw() == context.as_raw())
+            .is_some_and(|last| crate::com::canonical_id(last) == crate::com::canonical_id(context))
         {
+            // 同一上下文的另一份接口指针（tear-off）不是
+            // 换字段：不失效、不清探针。旧裸指针比较会
+            // 在这里误判切换，普通 scope 当场消失（B18）。
+            if previous
+                .as_ref()
+                .is_some_and(|last| last.as_raw() != context.as_raw())
+            {
+                log(
+                    "key context same canonical identity, raw interface pointer differed; keeping probe",
+                );
+            }
             return;
         }
         // 诊断：指针变了是同文档内换上下文（内层 / 顶层
@@ -518,13 +564,15 @@ impl TextService_Impl {
         // 为首按让路，首按靠探针请求后重读认同步结果。
         let same_document = previous.as_ref().is_some_and(|last| {
             unsafe { last.GetDocumentMgr() }.is_ok_and(|previous_mgr| {
-                unsafe { context.GetDocumentMgr() }
-                    .is_ok_and(|mgr| mgr.as_raw() == previous_mgr.as_raw())
+                unsafe { context.GetDocumentMgr() }.is_ok_and(|mgr| {
+                    crate::com::canonical_id(&mgr) == crate::com::canonical_id(&previous_mgr)
+                })
             })
         });
         log(&format!(
-            "key context switched: previous_present={} same_document={same_document}",
-            previous.is_some()
+            "key context switched: previous_present={} same_document={same_document} epoch={}",
+            previous.is_some(),
+            crate::com::field::current_epoch()
         ));
         crate::com::field::invalidate();
         crate::com::edit::clear_privacy_probe();
@@ -557,7 +605,8 @@ impl TextService_Impl {
         let Ok(document) = (unsafe { thread_mgr.GetFocus() }) else {
             return false;
         };
-        unsafe { context.GetDocumentMgr() }.is_ok_and(|mgr| mgr.as_raw() == document.as_raw())
+        unsafe { context.GetDocumentMgr() }
+            .is_ok_and(|mgr| crate::com::canonical_id(&mgr) == crate::com::canonical_id(&document))
     }
 
     /// 向 Server 取一次全局模式跟上，顺路取回按键行为设置与菜单状态；没连着就什么都不做。
@@ -778,7 +827,7 @@ fn field_identity(
     scope_fingerprint: u64,
 ) -> crate::com::field::FieldIdentity {
     let document =
-        unsafe { context.GetDocumentMgr() }.map_or(0, |manager| manager.as_raw() as isize);
+        unsafe { context.GetDocumentMgr() }.map_or(0, |manager| crate::com::canonical_id(&manager));
     let view = unsafe {
         context
             .GetActiveView()
@@ -789,7 +838,7 @@ fn field_identity(
     };
     crate::com::field::FieldIdentity {
         document,
-        context: context.as_raw() as isize,
+        context: crate::com::canonical_id(context),
         view,
         scope_fingerprint,
     }

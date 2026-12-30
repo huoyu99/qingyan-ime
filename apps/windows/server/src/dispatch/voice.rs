@@ -94,38 +94,81 @@ pub(super) enum FieldClass {
 /// 里真假交替上百次，桌面另有指针目标校验兜底），连续两记清
 /// 标记后即未知；这一拍迟滞是已知残留窗口，收紧要等 DLL 分级
 /// 上报后按字段身份判，不能靠服务端猜抖动还是切字段。
+/// `field_class` 拒绝的精确原因（B18 诊断）：冷点击无
+/// notice 时分清是等级落后、代次 / 新鲜期、还是模式
+/// 会话没跟上，不再只记「未知」。只进日志与测试，
+/// 不改变判定口径：任一原因都 fail-closed。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FieldReject {
+    NoSession,
+    PrivateFlag,
+    PrivateGrade,
+    UnknownGrade,
+    ExcludedHost,
+    FalseStreak,
+    NeverEditable,
+    StaleEditable,
+}
+
+impl FieldReject {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::NoSession => "no-session",
+            Self::PrivateFlag => "private-flag",
+            Self::PrivateGrade => "private-grade",
+            Self::UnknownGrade => "unknown-grade",
+            Self::ExcludedHost => "excluded-host",
+            Self::FalseStreak => "editable-false-streak",
+            Self::NeverEditable => "never-editable",
+            Self::StaleEditable => "stale-editable",
+        }
+    }
+}
+
 fn classify_field(
     info: Option<&super::session::SessionInfo>,
     fresh: Option<Duration>,
     composing_here: bool,
     voice_active_here: bool,
 ) -> FieldClass {
+    classify_field_reason(info, fresh, composing_here, voice_active_here).0
+}
+
+fn classify_field_reason(
+    info: Option<&super::session::SessionInfo>,
+    fresh: Option<Duration>,
+    composing_here: bool,
+    voice_active_here: bool,
+) -> (FieldClass, Option<FieldReject>) {
     let Some(info) = info else {
-        return FieldClass::Unknown;
+        return (FieldClass::Unknown, Some(FieldReject::NoSession));
     };
-    if info.private || info.grade == qingjian_platform::protocol::FieldGrade::Private {
-        return FieldClass::Private;
+    if info.private {
+        return (FieldClass::Private, Some(FieldReject::PrivateFlag));
+    }
+    if info.grade == qingjian_platform::protocol::FieldGrade::Private {
+        return (FieldClass::Private, Some(FieldReject::PrivateGrade));
     }
     if info.grade != qingjian_platform::protocol::FieldGrade::Ordinary {
-        return FieldClass::Unknown;
+        return (FieldClass::Unknown, Some(FieldReject::UnknownGrade));
     }
     if app_excluded_from_voice(info.app.as_deref()) {
-        return FieldClass::Unknown;
+        return (FieldClass::Unknown, Some(FieldReject::ExcludedHost));
     }
     if info.editable_false_streak > 1 {
-        return FieldClass::Unknown;
+        return (FieldClass::Unknown, Some(FieldReject::FalseStreak));
     }
     let Some(at) = info.editable else {
-        return FieldClass::Unknown;
+        return (FieldClass::Unknown, Some(FieldReject::NeverEditable));
     };
     let fresh_enough = match fresh {
         None => true,
         Some(window) => at.elapsed() <= window || composing_here || voice_active_here,
     };
     if fresh_enough {
-        FieldClass::Ordinary
+        (FieldClass::Ordinary, None)
     } else {
-        FieldClass::Unknown
+        (FieldClass::Unknown, Some(FieldReject::StaleEditable))
     }
 }
 
@@ -201,6 +244,19 @@ impl Router {
     /// 这里随即变未知，门控与交付立刻关。
     fn field_class(&self, session: SessionId, fresh: Option<Duration>) -> FieldClass {
         classify_field(
+            self.sessions.get(&session),
+            fresh,
+            self.focused == Some(session) && self.composing(),
+            self.voice.is_active_for(session),
+        )
+    }
+
+    fn field_class_reason(
+        &self,
+        session: SessionId,
+        fresh: Option<Duration>,
+    ) -> (FieldClass, Option<FieldReject>) {
+        classify_field_reason(
             self.sessions.get(&session),
             fresh,
             self.focused == Some(session) && self.composing(),
@@ -408,6 +464,64 @@ impl Router {
             );
             self.cancel_voice_focus_lost(session);
         }
+    }
+
+    /// 原子触发落报（v15 `VoiceKey` 按下同条携带等级 /
+    /// 代次）：同会话、同字段、代次绑定的有序最新上报，
+    /// 在判开录之前落。只靠 `SyncMode` / `Poll` 时冷
+    /// 点击的最新等级 / 代次落后已存值，会被新鲜期 /
+    /// 代次拒绝且无 notice（B18：DLL Ordinary gen4、
+    /// Server down Ordinary gen3）。落报口径与
+    /// `SyncMode` 一致：代次变化 / 非普通先作废在途段
+    /// （`note_field_report`），普通才刷新可编辑真值
+    /// 并认模式会话（按下本身是该会话的前台击键证据，
+    /// 同 `SyncMode` editable 抢占口径）；私密 / 未知
+    /// 不刷新、不抢占，照样 fail-closed。代次 0 是
+    /// 「从没报过」的保留值，不认。返回是否落报。
+    pub(super) fn note_atomic_voice_field(
+        &mut self,
+        session: SessionId,
+        grade: qingjian_platform::protocol::FieldGrade,
+        generation: u64,
+    ) -> bool {
+        use qingjian_platform::protocol::FieldGrade;
+        if generation == 0 || !self.sessions.contains_key(&session) {
+            tracing::info!(
+                ?session,
+                ?grade,
+                generation,
+                "voice atomic field report rejected: no session or zero generation"
+            );
+            return false;
+        }
+        let prev_grade = self.sessions.get(&session).map(|info| info.grade);
+        let prev_generation = self
+            .sessions
+            .get(&session)
+            .map_or(0, |info| info.generation);
+        self.note_field_report(session, grade, generation);
+        if grade == FieldGrade::Ordinary {
+            self.note_editable(session, true);
+            let voice_owner = self.voice.active_session();
+            if voice_owner.is_none_or(|owner| owner == session) {
+                self.cancel_mouse_voice_if_focus_moved(session);
+                self.activate_mode(session);
+                self.handle_ime_active();
+            }
+        } else {
+            // 非普通不走迟滞拖延：等级已落非普通，分类
+            // 立刻拒绝；可编辑标记一并清，交付守卫同步关。
+            self.clear_editable(session);
+        }
+        tracing::info!(
+            ?session,
+            ?grade,
+            generation,
+            ?prev_grade,
+            prev_generation,
+            "voice atomic field report applied before trigger decision"
+        );
+        true
     }
 
     /// 语音文本现在能不能交回这个会话上屏：字段仍是普通可编辑
@@ -699,20 +813,30 @@ impl Router {
         // 再触发不判新鲜期（Poll 期真值必然变旧），其余判据相同，
         // 模式会话与活跃标记在下面一并判。
         let fresh = (!retrigger).then(|| EDITABLE_PRESS_FRESH + pressed_ago.unwrap_or_default());
-        let class = self.field_class(session, fresh);
+        let (class, reject) = self.field_class_reason(session, fresh);
         if class != FieldClass::Ordinary {
-            let app = self
-                .sessions
-                .get(&session)
+            let info = self.sessions.get(&session);
+            let app = info
                 .and_then(|info| info.app.as_deref())
                 .unwrap_or_default();
-            // 私密是预期内的不触发（debug 免刷屏）；未知说明门控真值
-            // 没跟上，记 info 供排查为什么按了没反应。
-            if class == FieldClass::Private {
-                tracing::debug!(?session, app, "私密输入框不触发语音");
-            } else {
-                tracing::info!(?session, ?class, app, "字段未知，不触发语音");
-            }
+            // 精确拒绝原因 + 已存等级 / 代次 / 真值年龄
+            // （B18）：与 DLL 按下日志的 grade/generation
+            // 对照，分清落后上报还是真未知。只记状态。
+            tracing::info!(
+                ?session,
+                ?class,
+                reject = reject.map(FieldReject::label).unwrap_or_default(),
+                app,
+                grade = ?info.map(|info| info.grade),
+                generation = info.map_or(0, |info| info.generation),
+                editable_age_ms = info
+                    .and_then(|info| info.editable)
+                    .map(|at| at.elapsed().as_millis()),
+                false_streak = info.map_or(0, |info| info.editable_false_streak),
+                mode_session = ?self.mode_session,
+                ime_active = self.ime_active,
+                "voice trigger rejected by field class"
+            );
             return;
         }
         if self.mode_session != Some(session) || !self.ime_active {
@@ -815,7 +939,24 @@ impl Router {
                             self.note_retrigger(session, VoiceTrigger::Mouse, Some(rect));
                             tracing::info!(?session, "收尾期间再按下门控暂不成立，记再触发待复核");
                         } else {
-                            tracing::info!(?session, "右键长按触发时无可编辑焦点，丢弃不录音");
+                            let (class, reject) = self.field_class_reason(
+                                session,
+                                Some(EDITABLE_PRESS_FRESH + pressed_ago),
+                            );
+                            tracing::info!(
+                                ?session,
+                                ?class,
+                                reject = reject.map(FieldReject::label).unwrap_or_default(),
+                                grade = ?self.sessions.get(&session).map(|info| info.grade),
+                                generation = self
+                                    .sessions
+                                    .get(&session)
+                                    .map_or(0, |info| info.generation),
+                                mode_session = ?self.mode_session,
+                                ime_active = self.ime_active,
+                                available = self.voice.available(),
+                                "voice mouse trigger rejected by field class"
+                            );
                         }
                         continue;
                     }
@@ -1569,5 +1710,180 @@ mod tests {
         // 排除宿主即使带着新鲜真值，交付也不放行（旧守卫漏了这一项）
         let (router, session) = router_with("explorer.exe");
         assert!(!router.voice_delivery_allowed(session));
+    }
+
+    // ---- B18 原子触发：按下同条携带等级 / 代次有序落报 ----
+
+    fn voice_key_msg(
+        session: SessionId,
+        grade: Option<qingjian_platform::protocol::FieldGrade>,
+        generation: Option<u64>,
+    ) -> qingjian_platform::protocol::ClientMessage {
+        qingjian_platform::protocol::ClientMessage::VoiceKey {
+            session,
+            down: true,
+            rect: None,
+            anchor_only: false,
+            grade,
+            generation,
+        }
+    }
+
+    #[test]
+    fn atomic_latest_ordinary_overrides_stale_unknown_and_starts() {
+        use qingjian_platform::protocol::FieldGrade;
+        // 冷点击：Server 已存 Unknown gen3、真值过期、模式
+        // 会话没跟上；DLL 按下原子带 Ordinary gen4，必须
+        // 先落报再判，开录且绑定 gen4（双触发中键盘路；
+        // 鼠标路落报后门控同判）。
+        let (mut router, session) = router_with("chrome.exe");
+        {
+            let info = router.sessions.get_mut(&session).unwrap();
+            info.grade = FieldGrade::Unknown;
+            info.generation = 3;
+            info.editable = Instant::now().checked_sub(Duration::from_secs(2));
+            info.protocol = 15;
+        }
+        router.mode_session = None;
+        router.ime_active = false;
+        assert!(!router.mouse_gate_eligible(session));
+        let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Ordinary), Some(4)));
+        // 开录尝试必须到达：有采集端点则录音中，无端点
+        // （CI runner / VM）recorder 起不来置原因 notice，
+        // 两者都证明原子落报过了门控；无 notice 又没录
+        // 才是 B18 冷点击的落后拒绝。代次绑定只在真开
+        // 录时记，无端点时不冒充录音成功。
+        assert!(
+            router.voice_active() || router.voice_notice.is_some(),
+            "原子 Ordinary 应开录或置原因 notice"
+        );
+        if router.voice_active() {
+            assert_eq!(router.voice_field, Some((session, 4)));
+        }
+        assert_eq!(router.sessions.get(&session).unwrap().generation, 4);
+        assert_eq!(router.mode_session, Some(session));
+    }
+
+    #[test]
+    fn atomic_new_private_or_unknown_overrides_stale_ordinary() {
+        use qingjian_platform::protocol::FieldGrade;
+        // 旧 Ordinary 不能盖新私密 / 未知：原子落报非普通
+        // 后双触发都不开，交付守卫同步关。
+        for grade in [FieldGrade::Private, FieldGrade::Unknown] {
+            let (mut router, session) = router_with("chrome.exe");
+            router.sessions.get_mut(&session).unwrap().protocol = 15;
+            assert!(router.voice_delivery_allowed(session));
+            let _ = router.handle(voice_key_msg(session, Some(grade), Some(2)));
+            assert!(!router.voice_active(), "{grade:?}");
+            assert!(!router.voice_delivery_allowed(session), "{grade:?}");
+            assert!(!router.mouse_gate_eligible(session), "{grade:?}");
+            let (_, reject) = router.field_class_reason(session, Some(EDITABLE_PRESS_FRESH));
+            assert!(reject.is_some(), "{grade:?}");
+        }
+    }
+
+    #[test]
+    fn atomic_generation_change_drops_pending_and_rebinds() {
+        use qingjian_platform::protocol::FieldGrade;
+        // 同字段切代次：待上屏迟到文本先作废，新段绑定新代次。
+        let (mut router, session) = router_with("chrome.exe");
+        router.sessions.get_mut(&session).unwrap().protocol = 15;
+        router.voice_pending = Some((session, "迟到文本".to_owned(), Instant::now()));
+        let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Ordinary), Some(2)));
+        assert!(router.voice_pending.is_none());
+        assert!(router.voice_active() || router.voice_notice.is_some());
+        if router.voice_active() {
+            assert_eq!(router.voice_field, Some((session, 2)));
+        }
+    }
+
+    #[test]
+    fn atomic_report_from_old_protocol_or_anchor_does_not_bypass() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+        // 旧协议伪造 Ordinary 不落报；锚点补发带等级也不
+        // 落报、不开录。老 DLL 无字段走已存值门控（此处
+        // 已存 Unknown，拒绝）。
+        let (mut router, session) = router_with("chrome.exe");
+        {
+            let info = router.sessions.get_mut(&session).unwrap();
+            info.grade = FieldGrade::Unknown;
+            info.generation = 3;
+            info.protocol = 14;
+        }
+        let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Ordinary), Some(4)));
+        assert!(!router.voice_active());
+        assert_eq!(
+            router.sessions.get(&session).unwrap().grade,
+            FieldGrade::Unknown
+        );
+        router.sessions.get_mut(&session).unwrap().protocol = 15;
+        let _ = router.handle(ClientMessage::VoiceKey {
+            session,
+            down: true,
+            rect: None,
+            anchor_only: true,
+            grade: Some(FieldGrade::Ordinary),
+            generation: Some(4),
+        });
+        assert!(!router.voice_active());
+        let _ = router.handle(voice_key_msg(session, None, None));
+        assert!(!router.voice_active());
+    }
+
+    #[test]
+    fn atomic_after_disconnect_reset_does_not_start() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+        // 断连 / 关会话后原子按下无会话可落：不复活、不开录；
+        // 代次 0 同样不认。
+        let (mut router, session) = router_with("chrome.exe");
+        router.sessions.get_mut(&session).unwrap().protocol = 15;
+        let _ = router.handle(ClientMessage::CloseSession { session });
+        let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Ordinary), Some(4)));
+        assert!(!router.voice_active());
+        let (mut router, session) = router_with("chrome.exe");
+        {
+            let info = router.sessions.get_mut(&session).unwrap();
+            info.grade = FieldGrade::Unknown;
+            info.protocol = 15;
+        }
+        let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Ordinary), Some(0)));
+        assert!(!router.voice_active());
+    }
+
+    #[test]
+    fn field_reject_reasons_are_precise() {
+        use qingjian_platform::protocol::FieldGrade;
+        let (router, session) = router_with("chrome.exe");
+        let base = router.sessions.get(&session).unwrap().clone();
+        let fresh = Some(EDITABLE_PRESS_FRESH);
+        assert_eq!(
+            classify_field_reason(None, fresh, false, false).1,
+            Some(FieldReject::NoSession)
+        );
+        let mut info = base.clone();
+        info.grade = FieldGrade::Unknown;
+        assert_eq!(
+            classify_field_reason(Some(&info), fresh, false, false).1,
+            Some(FieldReject::UnknownGrade)
+        );
+        info.grade = FieldGrade::Private;
+        assert_eq!(
+            classify_field_reason(Some(&info), fresh, false, false).1,
+            Some(FieldReject::PrivateGrade)
+        );
+        info = base.clone();
+        info.editable = None;
+        assert_eq!(
+            classify_field_reason(Some(&info), fresh, false, false).1,
+            Some(FieldReject::NeverEditable)
+        );
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(2)) {
+            info = base;
+            info.editable = Some(past);
+            assert_eq!(
+                classify_field_reason(Some(&info), fresh, false, false).1,
+                Some(FieldReject::StaleEditable)
+            );
+        }
     }
 }
