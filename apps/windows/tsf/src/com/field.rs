@@ -162,9 +162,9 @@ pub(crate) struct ProbeRefreshGuards {
 /// - 请求中纪元 / 焦点上下文变了（切字段、迟到回调落到
 ///   新字段上）：`Unknown`，重读到的普通证据整份不认，
 ///   字段隔离不为首按让路。
-/// - 请求失败：不升级，只保留请求前仍新鲜的那份
-///   （`pre` 为 `None` 即 `Unknown`）；失败前回调若已
-///   查出私密，共享私密复核在上面先拦成 `Private`。
+/// - 请求失败：普通证据不得仅使用请求前局部值。只有请求后
+///   重读仍新鲜、与请求前明确普通证据及指纹一致时才保留；
+///   任一时刻有私密证据则拒绝，过期或不一致一律 Unknown。
 pub(crate) fn resolve_probe_refresh(
     pre: Option<(Option<bool>, u64)>,
     post: Option<(Option<bool>, u64)>,
@@ -181,11 +181,14 @@ pub(crate) fn resolve_probe_refresh(
         return (FieldGrade::Unknown, 0);
     }
     if guards.request_failed {
-        return match pre {
-            Some((result, fingerprint)) => {
-                (grade_from_probe(Some(result), false, false), fingerprint)
+        return match (pre, post) {
+            (_, Some((Some(true), fingerprint))) | (Some((Some(true), fingerprint)), _) => {
+                (FieldGrade::Private, fingerprint)
             }
-            None => (FieldGrade::Unknown, 0),
+            (Some((Some(false), before)), Some((Some(false), after))) if before == after => {
+                (FieldGrade::Ordinary, after)
+            }
+            _ => (FieldGrade::Unknown, 0),
         };
     }
     match post {
@@ -857,11 +860,31 @@ mod tests {
             resolve_probe_refresh(None, None, guards),
             (FieldGrade::Unknown, 0)
         );
-        // 请求失败但请求前那份仍新鲜普通：只保留旧证据，
-        // 不凭失败升级；旧证据是私密 / 未知也照旧。
+        // 请求失败：请求前普通可能在请求期间过期；重读为空
+        // 或指纹改变、变为 Unknown 时绝不沿用旧普通证据。
         assert_eq!(
             resolve_probe_refresh(Some((Some(false), 7)), None, guards),
+            (FieldGrade::Unknown, 0)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((Some(false), 7)), guards),
             (FieldGrade::Ordinary, 7)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((Some(false), 8)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((None, 0)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((Some(true), 9)), guards),
+            (FieldGrade::Private, 9)
         );
         assert_eq!(
             resolve_probe_refresh(Some((Some(true), 9)), None, guards).0,
