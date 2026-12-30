@@ -27,6 +27,8 @@ use crate::com::service::SharedClient;
 /// 私密探针缓存条目：(上下文裸指针, 查完时刻, 结果, 作用域指纹)。
 type PrivacyProbeEntry = (isize, Instant, Option<bool>, u64);
 
+type ProbeDiagnostic = (isize, Instant, Option<bool>, Option<&'static str>, u64);
+
 thread_local! {
     /// 最近一次私密探针结果。结果 `None` 是查不到输入范围（记事本等），
     /// 与「查过、不私密」分开记，门控只认新鲜且确知非私密的探针，
@@ -45,7 +47,7 @@ thread_local! {
     /// 最近一次探针的脱敏诊断（上下文裸指针, 时刻, 结果, 原因,
     /// 指纹）：热键命中时记进日志，分清 synthetic 键没到 TSF、
     /// 设置没下发、还是字段判 Unknown（及哪一步断的）。
-    static PROBE_DIAGNOSTIC: Cell<Option<(isize, Instant, Option<bool>, Option<&'static str>, u64)>> =
+    static PROBE_DIAGNOSTIC: Cell<Option<ProbeDiagnostic>> =
         const { Cell::new(None) };
 }
 
@@ -84,10 +86,6 @@ pub(crate) fn privacy_probe_fresh(
         }
         _ => None,
     })
-}
-
-fn note_privacy_probe(context: &ITfContext, result: Option<bool>, fingerprint: u64) {
-    note_privacy_probe_with_reason(context, result, fingerprint, None);
 }
 
 fn note_privacy_probe_with_reason(
