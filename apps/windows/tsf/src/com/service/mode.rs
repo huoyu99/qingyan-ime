@@ -298,7 +298,9 @@ impl TextService_Impl {
     }
 
     fn field_grade_inner(&self) -> (FieldGrade, u64) {
-        use crate::com::field::{FieldIdentity, grade_from_probe, observe};
+        use crate::com::field::{
+            FieldIdentity, ProbeRefreshGuards, grade_from_probe, observe, resolve_probe_refresh,
+        };
 
         // 桌面（Explorer）与终端（PowerShell / Windows Terminal 等）也有
         // TSF 上下文，真机表现为桌面空白 / PowerShell 里右键长按与
@@ -350,23 +352,62 @@ impl TextService_Impl {
         // 组句中同样走这条：Poll 每 80 ms 调到这里续查，探针保持新鲜。
         let probe =
             crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
-        let stale_soon =
-            probe.is_none_or(|(_, age, _)| age > std::time::Duration::from_millis(300));
-        if stale_soon
-            && let Err(error) = crate::com::edit::request_privacy_probe(
-                &context,
-                self.client_id.get(),
-                self.engine.clone(),
-                self.shared.clone(),
-            )
+        if let Some((result, age, fingerprint)) = probe
+            && age <= std::time::Duration::from_millis(300)
         {
+            let grade = grade_from_probe(Some(result), false, self.shared.composing());
+            let identity = field_identity(&context, fingerprint);
+            return (grade, observe(identity, grade));
+        }
+        // 请求后必须重读探针，不能用请求前的局部值定级：
+        // `TF_ES_READ` 未指定异步 / 同步，回调可能在
+        // `RequestEditSession` 返回前就同步落地（真机日志
+        // 首按 Unknown、诊断里普通作用域探针 age=0、随即
+        // Ordinary，B18）。重读只在复核全过时才认：纪元与
+        // 焦点上下文没变、键盘确知未禁、共享私密没置真；
+        // 异步还没回来重读为空，照样 Unknown 不放行。
+        // 键盘热键判定与轮询上报（右键门控）共用这一条，
+        // 两条触发路径同口径。
+        let epoch_before = crate::com::field::current_epoch();
+        let request = crate::com::edit::request_privacy_probe(
+            &context,
+            self.client_id.get(),
+            self.engine.clone(),
+            self.shared.clone(),
+        );
+        if let Err(error) = &request {
             log(&format!("requesting the privacy probe failed: {error}"));
         }
-        let (result, fingerprint) = match probe {
-            Some((result, _, fingerprint)) => (Some(result), fingerprint),
-            None => (None, 0),
+        let post =
+            crate::com::edit::privacy_probe_fresh(&context, std::time::Duration::from_millis(700));
+        let guards = ProbeRefreshGuards {
+            epoch_unchanged: crate::com::field::current_epoch() == epoch_before,
+            context_unchanged: self
+                .focus_document_context()
+                .is_some_and(|current| current.as_raw() == context.as_raw()),
+            keyboard_disabled_after: crate::com::context::keyboard_disabled_state(&context),
+            shared_private_after: self.shared.is_private(),
+            request_failed: request.is_err(),
         };
-        let grade = grade_from_probe(result, false, self.shared.composing());
+        let (grade, fingerprint) = resolve_probe_refresh(
+            probe.map(|(result, _, fingerprint)| (result, fingerprint)),
+            post.map(|(result, _, fingerprint)| (result, fingerprint)),
+            guards,
+        );
+        if grade == FieldGrade::Ordinary && !matches!(probe, Some((Some(false), _, _))) {
+            log("privacy probe: completed during request, grade Ordinary on first read");
+        } else if matches!(post, Some((Some(false), _, _))) && grade != FieldGrade::Ordinary {
+            log(&format!(
+                "privacy probe: ordinary scope re-read rejected grade={grade:?} \
+                 epoch_unchanged={} context_unchanged={} keyboard_disabled={:?} \
+                 shared_private={} request_failed={}",
+                guards.epoch_unchanged,
+                guards.context_unchanged,
+                guards.keyboard_disabled_after,
+                guards.shared_private_after,
+                guards.request_failed
+            ));
+        }
         let identity = field_identity(&context, fingerprint);
         (grade, observe(identity, grade))
     }
@@ -449,13 +490,27 @@ impl TextService_Impl {
     /// 随后的 `field_grade` 会对它探针。相同则什么都不做，
     /// 不打断已确认的等级。
     pub(super) fn note_key_context(&self, context: &ITfContext) {
-        let current = self
-            .shared
-            .last_context()
-            .map(|last| last.as_raw() as isize);
-        if current == Some(context.as_raw() as isize) {
+        let previous = self.shared.last_context();
+        if previous
+            .as_ref()
+            .is_some_and(|last| last.as_raw() == context.as_raw())
+        {
             return;
         }
+        // 诊断：指针变了是同文档内换上下文（内层 / 顶层
+        // 切换或同文档换字段）还是跨文档。只记分类不记
+        // 指针；行为不变，照样失效清探针——字段隔离不
+        // 为首按让路，首按靠探针请求后重读认同步结果。
+        let same_document = previous.as_ref().is_some_and(|last| {
+            unsafe { last.GetDocumentMgr() }.is_ok_and(|previous_mgr| {
+                unsafe { context.GetDocumentMgr() }
+                    .is_ok_and(|mgr| mgr.as_raw() == previous_mgr.as_raw())
+            })
+        });
+        log(&format!(
+            "key context switched: previous_present={} same_document={same_document}",
+            previous.is_some()
+        ));
         crate::com::field::invalidate();
         crate::com::edit::clear_privacy_probe();
         self.shared.set_last_context(Some(context.clone()));

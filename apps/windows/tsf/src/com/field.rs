@@ -123,6 +123,77 @@ pub(crate) fn grade_from_probe(
     }
 }
 
+/// 一次探针请求前后的复核条件（B18 首按）：请求发出去后，
+/// 回调可能在 `RequestEditSession` 返回前就同步落地
+/// （`TF_ES_READ` 未指定 `TF_ES_ASYNC` / `TF_ES_SYNC`，
+/// Microsoft 文档允许回调在请求返回前执行），探针缓存
+/// 已经是新结果，调用方若仍用请求前读到的局部值定级，
+/// 首按必然先 `Unknown`、下一拍才 `Ordinary`（真机日志：
+/// 热键 down 时 `Unknown` 代次 +1，诊断里普通作用域探针
+/// age=0，随即 `Ordinary` 代次再 +1）。所以请求后必须
+/// 重读实际最新探针，但只在复核条件全过时才认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProbeRefreshGuards {
+    /// 请求前后失效纪元没变（期间没切字段 / 失焦失效）。
+    pub(crate) epoch_unchanged: bool,
+    /// 请求后当前焦点上下文仍是请求时那个上下文。
+    pub(crate) context_unchanged: bool,
+    /// 请求后复查的禁键盘三态：`Some(true)` 禁用、
+    /// `Some(false)` 确知没禁、`None` 读不到。
+    pub(crate) keyboard_disabled_after: Option<bool>,
+    /// 请求后共享私密标志（回调查出私密会置真）。
+    pub(crate) shared_private_after: bool,
+    /// 请求本身失败（会话没受理成）。
+    pub(crate) request_failed: bool,
+}
+
+/// 探针请求后按重读结果定级。`pre` / `post` 是请求前 /
+/// 请求后重读的新鲜探针 `(结果, 作用域指纹)`，外层
+/// `None` = 没查过 / 已过期，内层 `None` = 查不到作用域。
+///
+/// - 同步回调已落地普通作用域且复核全过：本拍即
+///   `Ordinary`，首按不再白等一拍。
+/// - 回调查出私密、共享私密置真、或复查禁键盘：`Private`，
+///   普通证据不许盖掉。
+/// - 异步还没回来 / 超时没落地（`post` 为 `None`）：
+///   `Unknown`，不拿请求前的 `None` 或已过期值放行；
+///   请求前那份若仍新鲜，重读时它还在缓存里，`post`
+///   自然带着它，不需要回退用 `pre`。
+/// - 请求中纪元 / 焦点上下文变了（切字段、迟到回调落到
+///   新字段上）：`Unknown`，重读到的普通证据整份不认，
+///   字段隔离不为首按让路。
+/// - 请求失败：不升级，只保留请求前仍新鲜的那份
+///   （`pre` 为 `None` 即 `Unknown`）；失败前回调若已
+///   查出私密，共享私密复核在上面先拦成 `Private`。
+pub(crate) fn resolve_probe_refresh(
+    pre: Option<(Option<bool>, u64)>,
+    post: Option<(Option<bool>, u64)>,
+    guards: ProbeRefreshGuards,
+) -> (FieldGrade, u64) {
+    if guards.shared_private_after || guards.keyboard_disabled_after == Some(true) {
+        let fingerprint = post.or(pre).map_or(0, |(_, fingerprint)| fingerprint);
+        return (FieldGrade::Private, fingerprint);
+    }
+    if !guards.epoch_unchanged || !guards.context_unchanged {
+        return (FieldGrade::Unknown, 0);
+    }
+    if guards.keyboard_disabled_after.is_none() {
+        return (FieldGrade::Unknown, 0);
+    }
+    if guards.request_failed {
+        return match pre {
+            Some((result, fingerprint)) => {
+                (grade_from_probe(Some(result), false, false), fingerprint)
+            }
+            None => (FieldGrade::Unknown, 0),
+        };
+    }
+    match post {
+        Some((result, fingerprint)) => (grade_from_probe(Some(result), false, false), fingerprint),
+        None => (FieldGrade::Unknown, 0),
+    }
+}
+
 /// 代次跟踪：身份 / 等级 / 纪元任一变化就递增。
 /// 首次观测从 1 起（0 留给「从没报过」，Server 据此区分）。
 #[derive(Debug, Clone, Copy)]
@@ -712,6 +783,127 @@ mod tests {
         assert_eq!(
             grade_from_probe(Some(Some(false)), false, true),
             FieldGrade::Ordinary
+        );
+    }
+
+    fn refresh_guards() -> ProbeRefreshGuards {
+        ProbeRefreshGuards {
+            epoch_unchanged: true,
+            context_unchanged: true,
+            keyboard_disabled_after: Some(false),
+            shared_private_after: false,
+            request_failed: false,
+        }
+    }
+
+    #[test]
+    fn synchronous_probe_completion_grades_first_press() {
+        // B18 首按：请求前没探针，回调在请求返回前同步
+        // 落地普通作用域，重读即 Ordinary，不等下一拍。
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), refresh_guards()),
+            (FieldGrade::Ordinary, 7)
+        );
+        // 请求前是查不到作用域的旧结果，同步回调刷新成
+        // 普通：认新结果，不沿用陈旧值。
+        assert_eq!(
+            resolve_probe_refresh(Some((None, 0)), Some((Some(false), 7)), refresh_guards()),
+            (FieldGrade::Ordinary, 7)
+        );
+        // 同步回调查出私密：Private，不放行；共享私密
+        // 已置真时哪怕重读是普通也不许盖掉。
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(true), 9)), refresh_guards()).0,
+            FieldGrade::Private
+        );
+        let mut guards = refresh_guards();
+        guards.shared_private_after = true;
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards).0,
+            FieldGrade::Private
+        );
+        // 复查禁键盘：Private；禁键盘读不到：Unknown。
+        let mut guards = refresh_guards();
+        guards.keyboard_disabled_after = Some(true);
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards).0,
+            FieldGrade::Private
+        );
+        let mut guards = refresh_guards();
+        guards.keyboard_disabled_after = None;
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+    }
+
+    #[test]
+    fn pending_or_failed_probe_never_grades_ordinary() {
+        // 异步还没回来 / 超时没落地：重读为空，Unknown，
+        // 请求前的 None 不构成证据。
+        assert_eq!(
+            resolve_probe_refresh(None, None, refresh_guards()),
+            (FieldGrade::Unknown, 0)
+        );
+        // 同步回调回来但查不到作用域：Unknown，不是普通。
+        assert_eq!(
+            resolve_probe_refresh(None, Some((None, 0)), refresh_guards()),
+            (FieldGrade::Unknown, 0)
+        );
+        // 请求失败且请求前没探针：Unknown。
+        let mut guards = refresh_guards();
+        guards.request_failed = true;
+        assert_eq!(
+            resolve_probe_refresh(None, None, guards),
+            (FieldGrade::Unknown, 0)
+        );
+        // 请求失败但请求前那份仍新鲜普通：只保留旧证据，
+        // 不凭失败升级；旧证据是私密 / 未知也照旧。
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), None, guards),
+            (FieldGrade::Ordinary, 7)
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(true), 9)), None, guards).0,
+            FieldGrade::Private
+        );
+        assert_eq!(
+            resolve_probe_refresh(Some((None, 0)), None, guards),
+            (FieldGrade::Unknown, 0)
+        );
+        // 续查同步回来把普通刷新成未知：认新结果降级，
+        // 不拿请求前的普通盖掉新证据。
+        assert_eq!(
+            resolve_probe_refresh(Some((Some(false), 7)), Some((None, 0)), refresh_guards()),
+            (FieldGrade::Unknown, 0)
+        );
+    }
+
+    #[test]
+    fn probe_refresh_rejected_when_field_changes_mid_request() {
+        // 请求中失效纪元变（切字段 / 失焦）：重读到的
+        // 普通证据整份不认，字段隔离不为首按让路。
+        let mut guards = refresh_guards();
+        guards.epoch_unchanged = false;
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        // 请求后焦点上下文已不是请求时那个：同样不认。
+        let mut guards = refresh_guards();
+        guards.context_unchanged = false;
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards),
+            (FieldGrade::Unknown, 0)
+        );
+        // 切到私密字段的组合：纪元变 + 共享私密置真，
+        // 按 Private 拒绝，不降成 Unknown 含糊过去。
+        let mut guards = refresh_guards();
+        guards.epoch_unchanged = false;
+        guards.shared_private_after = true;
+        assert_eq!(
+            resolve_probe_refresh(None, Some((Some(false), 7)), guards).0,
+            FieldGrade::Private
         );
     }
 

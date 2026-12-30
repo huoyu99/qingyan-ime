@@ -1371,6 +1371,27 @@ function Set-ElementValue($El, [string]$Value) {
         return $false
     }
 }
+# Actual UIA selection length for the stage element (-1 when
+# TextPattern is unavailable): the matrix must not claim a
+# 'selected' / 'caret' shape it did not observe. Length only,
+# never selection content.
+function Get-SelectionLength($El) {
+    try {
+        if ($null -eq $El) { return -1 }
+        Add-UiaTypes
+        $pat = $null
+        if (-not $El.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$pat) -or
+            $null -eq $pat) { return -1 }
+        $total = 0
+        foreach ($range in $pat.GetSelection()) {
+            $total += $range.GetText(-1).Length
+        }
+        return $total
+    } catch {
+        Write-Host "SMOKE INFO: Get-SelectionLength failed: $(Format-ProbeError $_)"
+        return -1
+    }
+}
 # Re-verify the shared preconditions immediately before a trigger:
 # Edge foreground, candidate profile active, exactly the same
 # single Server pid. Returns $true only when all three hold.
@@ -1430,8 +1451,23 @@ function Invoke-MatrixStage([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [uint32]$Edge
     $preOk = Test-DualPreconditions $EdgeHwnd $ServerPid "matrix-$Stage-before"
     $val = Get-ElementValue $el
     $valueLen = if ($null -eq $val) { -1 } else { $val.Length }
-    if (-not $focusOk -or -not $preOk -or -not $valueSet) {
-        Write-Host "SMOKE UNVERIFIED: matrix stage=$Stage field=$FieldName setup not proven (focusOk=$focusOk preOk=$preOk valueSet=$valueSet valueLen=$valueLen focusedName=$(if ($focused) { $focused.Current.Name } else { '<null>' })); stage NOT verified"
+    # Preconditions must match the trial window and the claimed
+    # selection shape, not just the field name: the foreground
+    # window owner pid must be the verified Edge owner, and a
+    # select-all stage must actually observe a full-length
+    # selection (caret/none must observe an empty one) whenever
+    # TextPattern can report it. Mismatch = setup not proven.
+    $selectionLen = Get-SelectionLength $el
+    $windowOwnerPid = [uint32][DualProbe]::WindowPid($EdgeHwnd)
+    $ownerOk = ($windowOwnerPid -eq $EdgeOwnerPid)
+    $shapeOk = $true
+    if ($Selection -eq 'select-all' -and $valueLen -gt 0 -and $selectionLen -ge 0) {
+        $shapeOk = ($selectionLen -eq $valueLen)
+    } elseif (($Selection -eq 'caret-end' -or $Selection -eq 'none') -and $selectionLen -gt 0) {
+        $shapeOk = $false
+    }
+    if (-not $focusOk -or -not $preOk -or -not $valueSet -or -not $ownerOk -or -not $shapeOk) {
+        Write-Host "SMOKE UNVERIFIED: matrix stage=$Stage field=$FieldName setup not proven (focusOk=$focusOk preOk=$preOk valueSet=$valueSet valueLen=$valueLen selectionLen=$selectionLen shapeOk=$shapeOk windowOwnerPid=$windowOwnerPid edgeOwnerPid=$EdgeOwnerPid ownerOk=$ownerOk focusedName=$(if ($focused) { $focused.Current.Name } else { '<null>' })); stage NOT verified"
         Write-DiagnosticLogSince "matrix-$Stage" $snap $ServerPid $EdgeOwnerPid
         return $null
     }
@@ -1440,7 +1476,7 @@ function Invoke-MatrixStage([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [uint32]$Edge
     $promptInfo = [DualProbe]::PromptInfo($ServerPid)
     [DualProbe]::HotkeyUp()
     $postOk = Test-DualPreconditions $EdgeHwnd $ServerPid "matrix-$Stage-after"
-    Write-Host "SMOKE INFO: matrix stage=$Stage field=$FieldName expectPrivate=$ExpectPrivate selection=$Selection valueLen=$valueLen promptSeen=$promptSeen prompt='$promptInfo' postOk=$postOk"
+    Write-Host "SMOKE INFO: matrix stage=$Stage field=$FieldName expectPrivate=$ExpectPrivate selection=$Selection valueLen=$valueLen selectionLen=$selectionLen shapeOk=$shapeOk ownerOk=$ownerOk promptSeen=$promptSeen prompt='$promptInfo' postOk=$postOk"
     Write-DiagnosticLogSince "matrix-$Stage" $snap $ServerPid $EdgeOwnerPid
     if ($promptSeen -and $ExpectPrivate) {
         Write-Host "SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PRIVATE-EXPECTED FIELD matrix stage=$Stage field=$FieldName; investigate before trusting B01"
@@ -1451,6 +1487,70 @@ function Invoke-MatrixStage([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [uint32]$Edge
     }
     [void](Wait-PromptState $ServerPid $false 6000)
     return $promptSeen
+}
+# First-press vs repeat on the same field with identical
+# content and no selection change between presses (B18): focus
+# the password field, then switch to the text field and hotkey
+# immediately (no settle sleep for the poll probe), wait for the
+# prompt to clear, hotkey again. The first press must not need
+# the second one to grade Ordinary; selection is held constant
+# so 'selected text' cannot be mistaken for the cause. Evidence
+# only, same prompt semantics as Invoke-MatrixStage.
+function Invoke-FirstPressStage([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [uint32]$EdgeOwnerPid,
+                                [string]$Value) {
+    $snap = Get-DiagnosticLogSnapshot
+    if (-not (Wait-PromptState $ServerPid $false 6000)) {
+        Write-Host 'SMOKE UNVERIFIED: first-press baseline prompt not clean; stage NOT verified'
+        return $null
+    }
+    $text = Get-ElementByName $EdgeHwnd 'qingyan-text'
+    $pass = Get-ElementByName $EdgeHwnd 'qingyan-pass'
+    if ($null -eq $text -or $null -eq $pass) {
+        Write-Host 'SMOKE UNVERIFIED: first-press fields not found via UIA; stage NOT verified'
+        Write-DiagnosticLogSince 'matrix-first-press' $snap $ServerPid $EdgeOwnerPid
+        return $null
+    }
+    $text.SetFocus()
+    Start-Sleep -Milliseconds 500
+    [void](Set-ElementValue $text $Value)
+    $text.SetFocus()
+    Start-Sleep -Milliseconds 500
+    [DualProbe]::EndKey()
+    Start-Sleep -Milliseconds 300
+    $selectionLen = Get-SelectionLength $text
+    $pass.SetFocus()
+    Start-Sleep -Milliseconds 700
+    $preOk = Test-DualPreconditions $EdgeHwnd $ServerPid 'matrix-first-press-before'
+    $ownerOk = ([uint32][DualProbe]::WindowPid($EdgeHwnd) -eq $EdgeOwnerPid)
+    if (-not $preOk -or -not $ownerOk -or $selectionLen -gt 0) {
+        Write-Host "SMOKE UNVERIFIED: first-press setup not proven (preOk=$preOk ownerOk=$ownerOk selectionLen=$selectionLen); stage NOT verified"
+        Write-DiagnosticLogSince 'matrix-first-press' $snap $ServerPid $EdgeOwnerPid
+        return $null
+    }
+    # Switch field and press at once: no sleep for the 320 ms
+    # poll to land the probe first.
+    $text.SetFocus()
+    [DualProbe]::HotkeyDown()
+    $firstSeen = Wait-PromptState $ServerPid $true 2000
+    [DualProbe]::HotkeyUp()
+    [void](Wait-PromptState $ServerPid $false 6000)
+    $focused = Get-FocusedElementSafe
+    $focusedName = if ($focused) { $focused.Current.Name } else { '<null>' }
+    [DualProbe]::HotkeyDown()
+    $repeatSeen = Wait-PromptState $ServerPid $true 2000
+    [DualProbe]::HotkeyUp()
+    $postOk = Test-DualPreconditions $EdgeHwnd $ServerPid 'matrix-first-press-after'
+    Write-Host "SMOKE INFO: matrix stage=first-press-repeat field=qingyan-text valueLen=$($Value.Length) selectionLen=$selectionLen focusedName=$focusedName firstPromptSeen=$firstSeen repeatPromptSeen=$repeatSeen postOk=$postOk"
+    Write-DiagnosticLogSince 'matrix-first-press' $snap $ServerPid $EdgeOwnerPid
+    if ($firstSeen -and $postOk) {
+        Write-Host 'SMOKE OK: matrix stage=first-press-repeat first hotkey after field switch showed voice notice prompt (first press graded Ordinary; no model so no recording)'
+    } elseif (-not $firstSeen -and $repeatSeen) {
+        Write-Host 'SMOKE UNVERIFIED: matrix stage=first-press-repeat first press missed but repeat showed prompt (first-press Unknown still present)'
+    } else {
+        Write-Host 'SMOKE UNVERIFIED: matrix stage=first-press-repeat no voice prompt on first or repeat press; ordinary grading NOT verified'
+    }
+    [void](Wait-PromptState $ServerPid $false 6000)
+    return $firstSeen
 }
 # Launch one more verified Edge probe window (InPrivate / Guest
 # matrix legs) with its own user-data-dir. Returns a hashtable
@@ -1723,6 +1823,7 @@ try {
                     # Invoke-MatrixStage. Synthetic values only,
                     # lengths logged, never content.
                     $matrixValue = 'qingyan synthetic matrix text'
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'text-empty' 'qingyan-text' $false $false '' 'none')
                     [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'text-nonempty-caret' 'qingyan-text' $false $false $matrixValue 'caret-end')
                     [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'text-nonempty-selected' 'qingyan-text' $false $false '' 'select-all')
                     [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'textarea-empty' 'qingyan-textarea' $false $false '' 'none')
@@ -1734,6 +1835,7 @@ try {
                     [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'password-nonempty-selected' 'qingyan-pass' $true $true 'qingyan-synthetic-pass' 'select-all')
                     [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'adjacent-text-selected-after-password' 'qingyan-text' $false $false '' 'select-all')
                     [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'adjacent-password-after-text' 'qingyan-pass' $true $true '' 'select-all')
+                    [void](Invoke-FirstPressStage $edgeHwnd $srvPidDual $edgeOwnerPid $matrixValue)
                     # Defocus: click the empty page area below the
                     # fields, then hotkey with no fixture field
                     # focused. Prompt here would be a warning.
@@ -1855,3 +1957,6 @@ Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-
 # B18 diagnostic matrix: same-field empty/non-empty/selected,
 # textarea/contenteditable/search-type/search-mode/password,
 # adjacent switches, defocus, InPrivate/Guest legs.
+# B18 first-press: probe re-read after synchronous completion;
+# matrix adds text-empty, selection-shape + window-owner-pid
+# preconditions, immediate first-press vs repeat same field.
