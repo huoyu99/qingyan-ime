@@ -1740,6 +1740,44 @@ try {
                         }
                     }
                     [void](Wait-PromptState $srvPidDual $false 6000)
+                    # Compare the original UIA-only empty field probe with
+                    # an injected left click on the same unchanged empty field,
+                    # before the private-field or warmed matrix stages. A
+                    # click recovery is diagnostic only, not a cold-start pass.
+                    $coldClickSnap = Get-DiagnosticLogSnapshot
+                    if (Wait-PromptState $srvPidDual $false 6000) {
+                        try {
+                            $pt = $textEdit.GetClickablePoint()
+                            [DualProbe]::LeftClickAt([int]$pt.X, [int]$pt.Y)
+                            Start-Sleep -Milliseconds 300
+                            $coldFocused = Get-FocusedElementSafe
+                            $coldValue = Get-ElementValue $textEdit
+                            $coldPre = Test-DualPreconditions $edgeHwnd $srvPidDual 'cold-click-before'
+                            $coldFieldOk = ($null -ne $coldFocused -and $coldFocused.Current.Name -eq 'qingyan-text' -and
+                                -not $coldFocused.Current.IsPassword -and $textEdit.Current.HasKeyboardFocus -and
+                                $null -ne $coldValue -and $coldValue.Length -eq 0)
+                            if ($coldFieldOk -and $coldPre) {
+                                try {
+                                    [DualProbe]::HotkeyDown()
+                                    $coldClickSeen = Wait-PromptState $srvPidDual $true 2500
+                                } finally {
+                                    [DualProbe]::HotkeyUp()
+                                }
+                                $coldPost = Test-DualPreconditions $edgeHwnd $srvPidDual 'cold-click-after'
+                                $coldAfter = Get-ElementValue $textEdit
+                                Write-Host "SMOKE INFO: cold-click comparison uiaPositive=$kbPositive clickPromptSeen=$coldClickSeen postOk=$coldPost valueLen=$(if ($null -eq $coldAfter) { -1 } else { $coldAfter.Length }); no model; retry after UIA, not independent cold launch"
+                            } else {
+                                Write-Host "SMOKE UNVERIFIED: cold-click comparison focus or empty-field precondition failed (fieldOk=$coldFieldOk sameServerAndProfile=$coldPre)"
+                            }
+                        } catch {
+                            Write-Host "SMOKE UNVERIFIED: cold-click comparison failed: $(Format-ProbeError $_)"
+                        } finally {
+                            Write-DiagnosticLogSince 'edge-cold-click-after-uia' $coldClickSnap $srvPidDual $edgeOwnerPid
+                            [void](Wait-PromptState $srvPidDual $false 6000)
+                        }
+                    } else {
+                        Write-Host 'SMOKE UNVERIFIED: cold-click comparison baseline prompt not clean'
+                    }
                     # Mouse on ordinary field: no model => gate closed
                     # by design, native menu, no prompt. INFO only,
                     # never an OK line (see header).
