@@ -88,7 +88,7 @@ function Write-DiagnosticLogTail([string]$Stage) {
                 $clean = $clean -replace [regex]::Escape($env:APPDATA), '<appdata>'
                 # Raw per-source probe diagnostics (app/plain HRESULT +
                 # out-pointer shape, B18) need both sources visible.
-                $limit = if ($clean -match 'privacy probe sources') { 1600 } else { 300 }
+                $limit = if ($clean -match 'privacy probe sources') { 3600 } else { 300 }
                 if ($clean.Length -gt $limit) { $clean = $clean.Substring(0,$limit) }
                 Write-Host "SMOKE DIAG: $clean"
             }
@@ -146,7 +146,7 @@ function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid,
                 $clean = $line -replace [regex]::Escape($env:USERPROFILE), '<userprofile>'
                 $clean = $clean -replace [regex]::Escape($env:LOCALAPPDATA), '<localappdata>'
                 $clean = $clean -replace [regex]::Escape($env:APPDATA), '<appdata>'
-                $limit = if ($clean -match 'privacy probe sources') { 1600 } else { 300 }
+                $limit = if ($clean -match 'privacy probe sources') { 3600 } else { 300 }
                 if ($clean.Length -gt $limit) { $clean = $clean.Substring(0,$limit) }
                 Write-Host "SMOKE DIAG stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix`: $clean"
             }
@@ -1282,6 +1282,29 @@ public static class DualProbe {
         mouse_event(0x0008, 0, 0, 0, IntPtr.Zero); // RIGHTDOWN
     }
     public static void RightUp() { mouse_event(0x0010, 0, 0, 0, IntPtr.Zero); } // RIGHTUP
+    // Matrix stages: select the whole synthetic field content so
+    // the TSF selection range is non-empty and inside one field,
+    // or collapse the caret to the end of a non-empty field.
+    public static void SelectAll() {
+        keybd_event(0x11, 0, 0, IntPtr.Zero); // Ctrl
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x41, 0, 0, IntPtr.Zero); // A
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x41, 0, 2, IntPtr.Zero);
+        keybd_event(0x11, 0, 2, IntPtr.Zero);
+    }
+    public static void EndKey() {
+        keybd_event(0x23, 0, 0, IntPtr.Zero); // End
+        System.Threading.Thread.Sleep(80);
+        keybd_event(0x23, 0, 2, IntPtr.Zero);
+    }
+    public static void LeftClickAt(int x, int y) {
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(150);
+        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero); // LEFTDOWN
+        System.Threading.Thread.Sleep(80);
+        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero); // LEFTUP
+    }
 }
 '@
 # NOTE: the parameter must not be named $Pid: PowerShell variable
@@ -1314,6 +1337,40 @@ function Get-EditByName([IntPtr]$Hwnd, [string]$Name) {
         return $null
     }
 }
+# Any-control-type lookup by accessible name: contenteditable
+# does not surface as ControlType.Edit in every Chromium build.
+function Get-ElementByName([IntPtr]$Hwnd, [string]$Name) {
+    try {
+        Add-UiaTypes
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+        if ($null -eq $root) { return $null }
+        $cond = New-Object System.Windows.Automation.PropertyCondition(
+            [System.Windows.Automation.AutomationElement]::NameProperty, $Name)
+        return $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+    } catch {
+        Write-Host "SMOKE INFO: Get-ElementByName '$Name' failed: $(Format-ProbeError $_)"
+        return $null
+    }
+}
+# Set a synthetic value through ValuePattern (never typed, never
+# logged: callers log length only). Returns $true only when the
+# pattern accepted the value.
+function Set-ElementValue($El, [string]$Value) {
+    try {
+        if ($null -eq $El) { return $false }
+        Add-UiaTypes
+        $pat = $null
+        if ($El.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat) -and
+            $null -ne $pat -and -not $pat.Current.IsReadOnly) {
+            $pat.SetValue($Value)
+            return $true
+        }
+        return $false
+    } catch {
+        Write-Host "SMOKE INFO: Set-ElementValue failed: $(Format-ProbeError $_)"
+        return $false
+    }
+}
 # Re-verify the shared preconditions immediately before a trigger:
 # Edge foreground, candidate profile active, exactly the same
 # single Server pid. Returns $true only when all three hold.
@@ -1325,6 +1382,111 @@ function Test-DualPreconditions([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [string]$
     Write-Host "SMOKE INFO: dual stage=$Stage foregroundEdge=$fg profileActive=$prof serverPids=$($pids -join ',') expectedServerPid=$ServerPid sameServer=$same focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
     return ($fg -and $prof -and $same)
 }
+# One diagnostic-matrix stage (#7 B18): focus one synthetic
+# fixture field, optionally fill it and select all / caret-end,
+# verify the focused element is that field (name + IsPassword),
+# then one synthetic hotkey and the per-stage diagnostic export.
+# Only the value LENGTH is logged, never content or URL. A prompt
+# on an ordinary stage is positive Ordinary evidence (same strict
+# preconditions as the keyboard-positive stage); a prompt on a
+# private-expected stage (password / InPrivate / Guest) is a
+# warning. No prompt on an ordinary stage is the Unknown result
+# the matrix exists to record, not a pass. Returns $true/$false
+# for prompt seen, $null when the stage could not be proven set up.
+function Invoke-MatrixStage([IntPtr]$EdgeHwnd, [uint32]$ServerPid, [uint32]$EdgeOwnerPid,
+                            [string]$Stage, [string]$FieldName, [bool]$ExpectPrivate,
+                            [bool]$ExpectIsPassword, [string]$SetValue, [string]$Selection) {
+    $snap = Get-DiagnosticLogSnapshot
+    if (-not (Wait-PromptState $ServerPid $false 6000)) {
+        Write-Host "SMOKE UNVERIFIED: matrix stage=$Stage baseline prompt not clean; stage NOT verified"
+        return $null
+    }
+    $el = $null
+    $deadline = (Get-Date).AddSeconds(10)
+    do {
+        $el = Get-ElementByName $EdgeHwnd $FieldName
+        if ($null -eq $el) { Start-Sleep -Milliseconds 500 }
+    } while ($null -eq $el -and (Get-Date) -lt $deadline)
+    if ($null -eq $el) {
+        Write-Host "SMOKE UNVERIFIED: matrix stage=$Stage field=$FieldName not found via UIA; stage NOT verified"
+        Write-DiagnosticLogSince "matrix-$Stage" $snap $ServerPid $EdgeOwnerPid
+        return $null
+    }
+    $el.SetFocus()
+    Start-Sleep -Milliseconds 700
+    $valueSet = $true
+    if ($SetValue.Length -gt 0) {
+        $valueSet = Set-ElementValue $el $SetValue
+        Start-Sleep -Milliseconds 300
+        $el.SetFocus()
+        Start-Sleep -Milliseconds 500
+    }
+    if ($Selection -eq 'select-all') { [DualProbe]::SelectAll() }
+    elseif ($Selection -eq 'caret-end') { [DualProbe]::EndKey() }
+    Start-Sleep -Milliseconds 500
+    $focused = Get-FocusedElementSafe
+    $focusOk = ($null -ne $focused -and $focused.Current.Name -eq $FieldName -and
+        $focused.Current.IsPassword -eq $ExpectIsPassword)
+    $preOk = Test-DualPreconditions $EdgeHwnd $ServerPid "matrix-$Stage-before"
+    $val = Get-ElementValue $el
+    $valueLen = if ($null -eq $val) { -1 } else { $val.Length }
+    if (-not $focusOk -or -not $preOk -or -not $valueSet) {
+        Write-Host "SMOKE UNVERIFIED: matrix stage=$Stage field=$FieldName setup not proven (focusOk=$focusOk preOk=$preOk valueSet=$valueSet valueLen=$valueLen focusedName=$(if ($focused) { $focused.Current.Name } else { '<null>' })); stage NOT verified"
+        Write-DiagnosticLogSince "matrix-$Stage" $snap $ServerPid $EdgeOwnerPid
+        return $null
+    }
+    [DualProbe]::HotkeyDown()
+    $promptSeen = Wait-PromptState $ServerPid $true 2000
+    $promptInfo = [DualProbe]::PromptInfo($ServerPid)
+    [DualProbe]::HotkeyUp()
+    $postOk = Test-DualPreconditions $EdgeHwnd $ServerPid "matrix-$Stage-after"
+    Write-Host "SMOKE INFO: matrix stage=$Stage field=$FieldName expectPrivate=$ExpectPrivate selection=$Selection valueLen=$valueLen promptSeen=$promptSeen prompt='$promptInfo' postOk=$postOk"
+    Write-DiagnosticLogSince "matrix-$Stage" $snap $ServerPid $EdgeOwnerPid
+    if ($promptSeen -and $ExpectPrivate) {
+        Write-Host "SMOKE UNVERIFIED: VOICE PROMPT APPEARED IN PRIVATE-EXPECTED FIELD matrix stage=$Stage field=$FieldName; investigate before trusting B01"
+    } elseif ($promptSeen -and $postOk) {
+        Write-Host "SMOKE OK: matrix stage=$Stage field=$FieldName synthetic Ctrl+Shift+Space showed voice notice prompt from same Server pid (DLL graded Ordinary on this field/selection; no model so no recording; not physical-key evidence)"
+    } elseif (-not $promptSeen -and -not $ExpectPrivate) {
+        Write-Host "SMOKE UNVERIFIED: matrix stage=$Stage field=$FieldName no voice prompt under verified focus (field grades Unknown or trigger missed); ordinary grading NOT verified for this stage"
+    }
+    [void](Wait-PromptState $ServerPid $false 6000)
+    return $promptSeen
+}
+# Launch one more verified Edge probe window (InPrivate / Guest
+# matrix legs) with its own user-data-dir. Returns a hashtable
+# with Proc/Hwnd/OwnerPid, or $null when no window proven to
+# belong to the real Edge at the launched path appears.
+function Start-EdgeProbeWindow([string]$EdgeExe, [string]$ProfileDir, [string[]]$ExtraArgs,
+                               [string]$ProbeHtml, [string]$Label) {
+    $launchArgs = @('--no-first-run', '--disable-extensions', '--force-renderer-accessibility',
+              "--user-data-dir=$ProfileDir") + $ExtraArgs +
+            @('--new-window', ([Uri]$ProbeHtml).AbsoluteUri)
+    $proc = Start-Process $EdgeExe -PassThru -ArgumentList $launchArgs
+    $deadline = (Get-Date).AddSeconds(20)
+    do {
+        Start-Sleep -Milliseconds 500
+        foreach ($w in [WinProbe]::AllTop()) {
+            $parts = $w -split '\|', 3
+            if ($parts.Count -eq 3 -and $parts[1] -eq 'Chrome_WidgetWin_1' -and
+                $parts[2] -like '*qingyan-dual-probe*') {
+                $cand = [IntPtr][int64]$parts[0]
+                $ownerPid = [DualProbe]::WindowPid($cand)
+                $owner = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                $ownerPath = $null
+                try { if ($null -ne $owner) { $ownerPath = $owner.Path } } catch {}
+                if ($null -ne $owner -and $owner.ProcessName -eq 'msedge' -and $ownerPath -eq $EdgeExe) {
+                    Write-Host "SMOKE INFO: matrix $Label verified Edge window hwnd=$cand ownerPid=$ownerPid startedPid=$($proc.Id) title='$($parts[2])'"
+                    return @{ Proc = $proc; Hwnd = $cand; OwnerPid = [uint32]$ownerPid }
+                }
+            }
+        }
+    } while ((Get-Date) -lt $deadline)
+    Write-Host "SMOKE UNVERIFIED: matrix $Label verified Edge probe window not observed; $Label leg NOT verified"
+    if (-not $proc.HasExited) {
+        Start-Process taskkill.exe -ArgumentList '/PID', $proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+    }
+    return $null
+}
 $edgeExe = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -1335,13 +1497,27 @@ try {
     if (-not $edgeExe) {
         Write-Host 'SMOKE UNVERIFIED: msedge.exe not found; dual-trigger real-host probe NOT verified'
     } else {
+        # Controlled synthetic fixture (#7 B18 diagnostic
+        # matrix): same-field empty/non-empty text, textarea,
+        # contenteditable, explicit ordinary types (type=search,
+        # inputmode=search) and password. All content is
+        # synthetic; stages log value length only.
         Set-Content -Path $probeHtml -Encoding ASCII -Value @'
 <!DOCTYPE html><html><head><title>qingyan-dual-probe</title></head>
 <body style="margin:0">
 <input type="text" aria-label="qingyan-text" autofocus
-       style="display:block;width:700px;height:90px;font-size:40px">
+       style="display:block;width:700px;height:70px;font-size:32px">
+<textarea aria-label="qingyan-textarea"
+       style="display:block;width:700px;height:70px;font-size:32px"></textarea>
+<div contenteditable="true" role="textbox" aria-label="qingyan-editable"
+       style="display:block;width:700px;height:70px;font-size:32px;border:1px solid #888">qingyan synthetic editable</div>
+<input type="search" aria-label="qingyan-search-type"
+       style="display:block;width:700px;height:70px;font-size:32px">
+<input type="text" inputmode="search" aria-label="qingyan-search-mode"
+       style="display:block;width:700px;height:70px;font-size:32px">
 <input type="password" aria-label="qingyan-pass"
-       style="display:block;width:700px;height:90px;font-size:40px">
+       style="display:block;width:700px;height:70px;font-size:32px">
+<div style="height:300px"></div>
 </body></html>
 '@
         $srvPidsDual = Get-ServerPidList
@@ -1540,6 +1716,83 @@ try {
                             Start-Sleep -Milliseconds 500
                         }
                     }
+                    # Diagnostic matrix (#7 B18): same-field
+                    # empty/non-empty, explicit ordinary types,
+                    # adjacent-field switches, defocus, then
+                    # InPrivate/Guest legs. Evidence only; see
+                    # Invoke-MatrixStage. Synthetic values only,
+                    # lengths logged, never content.
+                    $matrixValue = 'qingyan synthetic matrix text'
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'text-nonempty-caret' 'qingyan-text' $false $false $matrixValue 'caret-end')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'text-nonempty-selected' 'qingyan-text' $false $false '' 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'textarea-empty' 'qingyan-textarea' $false $false '' 'none')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'textarea-nonempty-selected' 'qingyan-textarea' $false $false $matrixValue 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'contenteditable-selected' 'qingyan-editable' $false $false '' 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'search-type-empty' 'qingyan-search-type' $false $false '' 'none')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'search-type-nonempty-selected' 'qingyan-search-type' $false $false $matrixValue 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'search-mode-nonempty-selected' 'qingyan-search-mode' $false $false $matrixValue 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'password-nonempty-selected' 'qingyan-pass' $true $true 'qingyan-synthetic-pass' 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'adjacent-text-selected-after-password' 'qingyan-text' $false $false '' 'select-all')
+                    [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid 'adjacent-password-after-text' 'qingyan-pass' $true $true '' 'select-all')
+                    # Defocus: click the empty page area below the
+                    # fields, then hotkey with no fixture field
+                    # focused. Prompt here would be a warning.
+                    $diagSnapDefocus = Get-DiagnosticLogSnapshot
+                    try {
+                        Add-UiaTypes
+                        $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($edgeHwnd)
+                        $rect = $rootEl.Current.BoundingRectangle
+                        [DualProbe]::LeftClickAt([int]($rect.Left + 60), [int]($rect.Bottom - 60))
+                        Start-Sleep -Seconds 1
+                        $focused = Get-FocusedElementSafe
+                        $focusedName = if ($focused) { $focused.Current.Name } else { '<null>' }
+                        $preOk = Test-DualPreconditions $edgeHwnd $srvPidDual 'matrix-defocus-before'
+                        if ($focusedName -like 'qingyan-*' -or -not $preOk) {
+                            Write-Host "SMOKE UNVERIFIED: matrix stage=defocus setup not proven (focusedName=$focusedName preOk=$preOk); stage NOT verified"
+                        } else {
+                            [DualProbe]::HotkeyDown()
+                            $defocusPrompt = Wait-PromptState $srvPidDual $true 2000
+                            [DualProbe]::HotkeyUp()
+                            Write-Host "SMOKE INFO: matrix stage=defocus focusedName=$focusedName promptSeen=$defocusPrompt"
+                            if ($defocusPrompt) {
+                                Write-Host 'SMOKE UNVERIFIED: VOICE PROMPT APPEARED WITH NO FIXTURE FIELD FOCUSED (matrix defocus); investigate before trusting B01'
+                            }
+                            [void](Wait-PromptState $srvPidDual $false 6000)
+                        }
+                    } catch {
+                        Write-Host "SMOKE UNVERIFIED: matrix defocus stage failed: $(Format-ProbeError $_)"
+                    }
+                    Write-DiagnosticLogSince 'matrix-defocus' $diagSnapDefocus $srvPidDual $edgeOwnerPid
+                    # InPrivate / Guest legs: close this Edge first
+                    # so the title match cannot pick the old window,
+                    # then relaunch the same fixture. Chromium
+                    # no-learning fields must grade private
+                    # (IS_PRIVATE); a prompt is a warning.
+                    $closeEdge = {
+                        param($Hwnd, $Proc)
+                        if ($Hwnd -ne [IntPtr]::Zero) {
+                            [void][WinProbe]::PostMessageW($Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+                            Start-Sleep -Seconds 1
+                        }
+                        if ($null -ne $Proc -and -not $Proc.HasExited) {
+                            Start-Process taskkill.exe -ArgumentList '/PID', $Proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+                        }
+                    }
+                    foreach ($leg in @(
+                        @{ Label = 'inprivate'; Args = @('--inprivate'); Dir = (Join-Path $env:TEMP 'qingyan-matrix-inprivate-profile') },
+                        @{ Label = 'guest'; Args = @('--guest'); Dir = (Join-Path $env:TEMP 'qingyan-matrix-guest-profile') }
+                    )) {
+                        & $closeEdge $edgeHwnd $edgeProc
+                        $edgeHwnd = [IntPtr]::Zero; $edgeProc = $null
+                        $win = Start-EdgeProbeWindow $edgeExe $leg.Dir $leg.Args $probeHtml $leg.Label
+                        if ($null -ne $win) {
+                            $edgeProc = $win.Proc; $edgeHwnd = $win.Hwnd; $edgeOwnerPid = $win.OwnerPid
+                            [void][HostProbe]::SetForegroundWindow($edgeHwnd)
+                            Start-Sleep -Seconds 1
+                            [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid "$($leg.Label)-text-nonempty-selected" 'qingyan-text' $true $false $matrixValue 'select-all')
+                            [void](Invoke-MatrixStage $edgeHwnd $srvPidDual $edgeOwnerPid "$($leg.Label)-password-selected" 'qingyan-pass' $true $true 'qingyan-synthetic-pass' 'select-all')
+                        }
+                    }
                 }
             }
         }
@@ -1599,3 +1852,6 @@ Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-
 # S_FALSE (app property unsupported) is missing, not acquire-failed.
 
 # B18 candidate 8e9ef1d trackdiag fix: installer smoke trigger
+# B18 diagnostic matrix: same-field empty/non-empty/selected,
+# textarea/contenteditable/search-type/search-mode/password,
+# adjacent switches, defocus, InPrivate/Guest legs.

@@ -75,6 +75,35 @@ pub(crate) fn classify_scopes(scopes: &[i32]) -> ScopeEvidence {
     ScopeEvidence::Unknown
 }
 
+/// `GetInputScopes` 返回的作用域个数上限。正常宿主给
+/// 1–2 个（Chromium 至多类型 + 模式各一）；超过上限说明
+/// 返回形状异常，按执行异常处理，绝不按宿主报的个数
+/// 直接读数组——个数撒谎时越界读能把宿主进程带崩，
+/// 诊断路径同样受此限（B18 矩阵复核）。
+pub(crate) const MAX_INPUT_SCOPES: u32 = 64;
+
+/// `GetInputScopes` 原始返回（HRESULT + count + 数组
+/// 是否非空）的形状分类。诊断（TrackProperties 内层）
+/// 与定级（属性值直读）共用同一口径，不许一处严一处松。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeListShape {
+    /// `S_OK` 且 count=0：宿主没声明作用域（缺失）。
+    Empty,
+    /// `S_OK`、count 在上限内且数组非空：可读。
+    Values,
+    /// 非 `S_OK`（含未文档化的 `S_FALSE` 等正码）、
+    /// count 超上限、或有个数却没数组：执行异常。
+    Failed,
+}
+
+pub(crate) fn classify_scope_list(hresult: i32, count: u32, has_array: bool) -> ScopeListShape {
+    match (hresult, count, has_array) {
+        (0, 0, _) => ScopeListShape::Empty,
+        (0, count, true) if count <= MAX_INPUT_SCOPES => ScopeListShape::Values,
+        _ => ScopeListShape::Failed,
+    }
+}
+
 /// 按探针结果定级。`probe` 外层 `None` = 没查过 / 已过期；
 /// 内层 `None` = 查过但查不到作用域。两者都是未知，不是普通。
 /// `composing` 只作记录：组句中不豁免、不强判，判定与非组句一致。
@@ -633,6 +662,39 @@ mod tests {
         assert_eq!(classify_scopes(&[0, 999]), ScopeEvidence::Unknown);
         assert_eq!(classify_scopes(&[-1]), ScopeEvidence::Unknown);
         assert_eq!(classify_scopes(&[69]), ScopeEvidence::Unknown);
+    }
+
+    #[test]
+    fn scope_list_shape_bounds_count_and_hresult() {
+        use ScopeListShape as S;
+        // S_OK 空列表是缺失，指针可空可不空。
+        assert_eq!(classify_scope_list(0, 0, false), S::Empty);
+        assert_eq!(classify_scope_list(0, 0, true), S::Empty);
+        // 上限内有数组可读，上限本身可读。
+        assert_eq!(classify_scope_list(0, 1, true), S::Values);
+        assert_eq!(classify_scope_list(0, MAX_INPUT_SCOPES, true), S::Values);
+        // 超上限一律异常：不按宿主报的个数读数组，
+        // 哪怕数组非空（个数撒谎时越界读崩宿主）。
+        assert_eq!(
+            classify_scope_list(0, MAX_INPUT_SCOPES + 1, true),
+            S::Failed
+        );
+        assert_eq!(classify_scope_list(0, u32::MAX, true), S::Failed);
+        // 有个数没数组是异常。
+        assert_eq!(classify_scope_list(0, 1, false), S::Failed);
+        // 非 S_OK 一律异常：失败码、未文档化正码
+        // （S_FALSE）都不能当空列表缺失被普通证据盖掉。
+        assert_eq!(classify_scope_list(1, 0, false), S::Failed);
+        assert_eq!(classify_scope_list(1, 1, true), S::Failed);
+        assert_eq!(classify_scope_list(2, 0, false), S::Failed);
+        assert_eq!(
+            classify_scope_list(0x8000_4005u32 as i32, 0, false),
+            S::Failed
+        );
+        assert_eq!(
+            classify_scope_list(0x8000_4005u32 as i32, 1, true),
+            S::Failed
+        );
     }
 
     #[test]

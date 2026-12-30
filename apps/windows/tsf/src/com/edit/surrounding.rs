@@ -14,8 +14,9 @@ use windows::Win32::UI::TextServices::{
 use windows::core::Interface;
 
 use crate::com::field::{
-    EnumNext, ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence,
-    classify_enum_next, classify_property_acquire_raw, classify_scopes, enumeration_evidence,
+    EnumNext, MAX_INPUT_SCOPES, ProbeUnknown, RangeEvidence, ScopeEvidence, ScopeListShape,
+    aggregate_range_evidence, classify_enum_next, classify_property_acquire_raw,
+    classify_scope_list, classify_scopes, enumeration_evidence,
 };
 use crate::com::log::log;
 
@@ -123,12 +124,16 @@ pub(crate) fn context_private(
     // 不被前一范围的缺失 / 空列表遮蔽。
     // 只查折叠起点一处会把本可确知的普通框误判 Unknown
     // （B18），只查选区又可能漏掉边界另一侧的私密声明。
-    let mut ranges = Vec::new();
+    // 范围带标签进诊断：矩阵要分清证据来自折叠起点 /
+    // 终点还是选区本身（同字段非空选择范围是 B18 下一
+    // 步要验的正证据路径），只记标签与空 / 非空形状，
+    // 不记文本。
+    let mut ranges: Vec<(&str, ITfRange)> = Vec::new();
     let mut range_failures = 0usize;
-    for anchor in [TF_ANCHOR_START, TF_ANCHOR_END] {
+    for (label, anchor) in [("start", TF_ANCHOR_START), ("end", TF_ANCHOR_END)] {
         match unsafe { selection.Clone() } {
             Ok(collapsed) if unsafe { collapsed.Collapse(ec, anchor) }.is_ok() => {
-                ranges.push(collapsed);
+                ranges.push((label, collapsed));
             }
             // 克隆 / 折叠失败的范围没查成：记执行异常参与
             // 聚合，不静默省略（省略等于当它没声明，可能
@@ -136,7 +141,7 @@ pub(crate) fn context_private(
             _ => range_failures += 1,
         }
     }
-    ranges.push(selection);
+    ranges.push(("selection", selection));
     // 指纹按作用域值并集算：同一字段在几个范围上重复声明
     // 同一作用域，指纹不变，不误触发代次递增作废录音。
     // 三个范围全查完再聚合（不早退）：私密优先、未知值与
@@ -149,12 +154,12 @@ pub(crate) fn context_private(
     // `input_scopes`），三个范围共用同一份枚举结果、
     // 各自按当前范围扫值，不重复枚举。
     let mut enumerated: Option<EnumeratedProperties> = None;
-    for range in &ranges {
+    for (label, range) in &ranges {
         // 每个范围两个属性来源各一份证据一起聚合（见
         // `input_scopes`）：来源冲突私密胜，任一来源执行
         // 异常不被另一来源的普通盖掉。
         for ((range_evidence, values), diagnostic) in
-            input_scopes(context, ec, range, &mut enumerated)
+            input_scopes(context, ec, label, range, &mut enumerated)
         {
             union.extend(values.iter().copied());
             evidence.push(range_evidence);
@@ -220,6 +225,7 @@ fn scope_fingerprint(scopes: impl IntoIterator<Item = i32>) -> u64 {
 fn input_scopes(
     context: &ITfContext,
     ec: u32,
+    label: &str,
     range: &ITfRange,
     enumerated: &mut Option<EnumeratedProperties>,
 ) -> Vec<((RangeEvidence, Vec<i32>), String)> {
@@ -233,7 +239,10 @@ fn input_scopes(
     let track_diag = track_properties_diag(context, ec, range);
     let mut sources = vec![(
         source_evidence(app),
-        format!("app[{app_diag}] track[{track_diag}]"),
+        format!(
+            "range={label} shape[{}] app[{app_diag}] track[{track_diag}]",
+            range_shape_diag(ec, range)
+        ),
     )];
     match acquire_plain_property(context) {
         (Ok(property), diag) => {
@@ -246,7 +255,10 @@ fn input_scopes(
                 // 异常，不是没声明。
                 Err(_) => (Err(ProbeUnknown::ValueNotInputScope), diag),
             };
-            sources.push((source_evidence(plain), format!("plain[{plain_diag}]")));
+            sources.push((
+                source_evidence(plain),
+                format!("range={label} plain[{plain_diag}]"),
+            ));
         }
         (Err(reason), diag) if reason == ProbeUnknown::PropertyAcquireFailed => {
             // 普通属性获取异常（Edge 实测 E_FAIL）：不泛化
@@ -283,11 +295,17 @@ fn input_scopes(
                 } else {
                     Vec::new()
                 };
-                sources.push(((evidence, values), format!("plain[{enum_diag}]")));
+                sources.push((
+                    (evidence, values),
+                    format!("range={label} plain[{enum_diag}]"),
+                ));
             }
         }
         (Err(reason), diag) => {
-            sources.push((source_evidence(Err(reason)), format!("plain[{diag}]")));
+            sources.push((
+                source_evidence(Err(reason)),
+                format!("range={label} plain[{diag}]"),
+            ));
         }
     }
     sources
@@ -417,6 +435,24 @@ fn scan_enumerated_input_scopes(
     (found, value_failures)
 }
 
+/// 范围形状诊断：只记空 / 非空与原始 HRESULT，不读
+/// 文本、不记长度（长度也可能泄露字段内容量级）。
+/// 矩阵靠它核对证据确实来自同字段非空选择范围，而
+/// 不是折叠插入点。debug 关时不做任何额外 COM 工作，
+/// 与 `track_properties_diag` 同口径。
+fn range_shape_diag(ec: u32, range: &ITfRange) -> String {
+    if !crate::com::log::enabled() {
+        return "off".to_owned();
+    }
+    let mut empty = windows::core::BOOL(0);
+    // SAFETY: range 是活接口，empty 是可写的 out 槽。
+    let hr = unsafe { (range.vtable().IsEmpty)(range.as_raw(), ec, &mut empty) };
+    if hr.0 != 0 {
+        return format!("empty_hr={:#010x} empty=unknown", hr.0 as u32);
+    }
+    format!("empty_hr=0x00000000 empty={}", empty.as_bool())
+}
+
 /// 探查 `TrackProperties` 对同一当前范围的应用属性
 /// GUID 能否可靠读出输入作用域（B18 普通证据路径）。
 /// 只进诊断、不参与定级：真机证实其值与当前字段绑定
@@ -489,6 +525,7 @@ fn track_properties_diag(context: &ITfContext, ec: u32, range: &ITfRange) -> Str
     // （classify_enum_next），超上限 / 形状矛盾记失败停。
     let mut diag = format!("hr=0x00000000 getvalue_hr=0x00000000 vt={vt}");
     let mut seen = 0usize;
+    let mut matched = 0usize;
     loop {
         if seen >= MAX_ENUMERATED_PROPERTIES {
             diag.push_str(" enum=over_cap");
@@ -510,6 +547,7 @@ fn track_properties_diag(context: &ITfContext, ec: u32, range: &ITfRange) -> Str
         for item in batch.iter_mut().take(take) {
             seen += 1;
             if item.guidId == GUID_PROP_INPUTSCOPE {
+                matched += 1;
                 diag.push_str(&track_scope_diag(&mut item.varValue));
             }
             // SAFETY: varValue 是枚举填好的有效 VARIANT，只清一次。
@@ -517,7 +555,7 @@ fn track_properties_diag(context: &ITfContext, ec: u32, range: &ITfRange) -> Str
         }
         match classify_enum_next(next_hr.0, fetched, batch.len() as u32) {
             EnumNext::Complete => {
-                diag.push_str(&format!(" enum=complete seen={seen}"));
+                diag.push_str(&format!(" enum=complete seen={seen} matched={matched}"));
                 break;
             }
             EnumNext::Continue => {}
@@ -559,16 +597,20 @@ fn track_scope_diag(value: &mut windows::Win32::System::Variant::VARIANT) -> Str
     // SAFETY: scope 是活接口，scopes / count 可写；成功时
     // 数组由 CoTaskMem 分配、下面释放。
     let hr = unsafe { (scope.vtable().GetInputScopes)(scope.as_raw(), &mut scopes, &mut count) };
-    if hr.0 != 0 || (count > 0 && scopes.is_null()) {
+    // 与定级路径同一形状口径：count 超上限 / 非 S_OK /
+    // 有个数没数组一律异常，只记 hr 与 count、不读数组
+    // （诊断也不能按宿主报的个数越界读）。
+    if classify_scope_list(hr.0, count, !scopes.is_null()) == ScopeListShape::Failed {
         if !scopes.is_null() {
             unsafe { CoTaskMemFree(Some(scopes.cast())) };
         }
         return format!(
-            " matched_vt={vt} scopes_hr={:#010x} count={count}",
+            " matched_vt={vt} scopes_hr={:#010x} count={count} count_cap={MAX_INPUT_SCOPES} shape=failed",
             hr.0 as u32
         );
     }
-    // SAFETY: count 个元素的 CoTaskMem 数组（count=0 时可空）。
+    // SAFETY: 形状已验：count 在上限内，count>0 时数组
+    // 非空且是 count 个元素的 CoTaskMem 数组。
     let values: Vec<i32> = if count == 0 {
         Vec::new()
     } else {
@@ -753,30 +795,29 @@ fn read_input_scope_value(
         "getvalue_hr={:#010x} vt={vt} scopes_hr={:#010x} count={count}",
         hr.0 as u32, scopes_hr.0 as u32
     );
-    if scopes_hr.0 != 0 {
-        if !scopes.is_null() {
-            unsafe { CoTaskMemFree(Some(scopes.cast())) };
+    // 形状口径与诊断路径共用 `classify_scope_list`：
+    // 非 S_OK、count 超上限、有个数没数组都是执行异常，
+    // 不按宿主报的个数读数组；明确空列表属缺失。
+    match classify_scope_list(scopes_hr.0, count, !scopes.is_null()) {
+        ScopeListShape::Failed => {
+            if !scopes.is_null() {
+                unsafe { CoTaskMemFree(Some(scopes.cast())) };
+            }
+            return (
+                ScopeRead::Found(Err(ProbeUnknown::ScopeListUnavailable)),
+                format!("{diag} count_cap={MAX_INPUT_SCOPES} shape=failed"),
+            );
         }
-        return (
-            ScopeRead::Found(Err(ProbeUnknown::ScopeListUnavailable)),
-            diag,
-        );
-    }
-    if count == 0 {
-        // 明确空列表：宿主没声明任何作用域，属缺失（指针
-        // 可为 null）；有个数却没数组才是执行异常。
-        if !scopes.is_null() {
-            unsafe { CoTaskMemFree(Some(scopes.cast())) };
+        ScopeListShape::Empty => {
+            if !scopes.is_null() {
+                unsafe { CoTaskMemFree(Some(scopes.cast())) };
+            }
+            return (ScopeRead::Found(Ok(Vec::new())), diag);
         }
-        return (ScopeRead::Found(Ok(Vec::new())), diag);
+        ScopeListShape::Values => {}
     }
-    if scopes.is_null() {
-        return (
-            ScopeRead::Found(Err(ProbeUnknown::ScopeListUnavailable)),
-            diag,
-        );
-    }
-    // SAFETY: GetInputScopes 返回 count 个元素的 CoTaskMem 数组，由调用方释放。
+    // SAFETY: 形状已验：count 在上限内且数组非空，是
+    // count 个元素的 CoTaskMem 数组，由调用方释放。
     let list = unsafe {
         let list = std::slice::from_raw_parts(scopes, count as usize).to_vec();
         CoTaskMemFree(Some(scopes.cast()));
