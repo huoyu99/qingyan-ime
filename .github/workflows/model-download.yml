@@ -2,9 +2,11 @@ name: model-download
 on:
   workflow_dispatch:
   push:
-    branches: [test/b18-b02-b11-20261228]
+    branches: [test/b18-b02-b11-20261228, test/chatgpt-b18-fallback-20261230]
     paths:
       - '.github/workflows/model-download.yml'
+      - '.github/workflows/personal-test-installer.yml'
+      - 'apps/windows/installer/smoke-test.ps1'
       - 'apps/settings/src/jobs/voice_model.rs'
       - 'crates/qingjian-download/src/verified.rs'
       - 'crates/qingjian-download/src/http.rs'
