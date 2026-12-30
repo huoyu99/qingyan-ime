@@ -2,10 +2,11 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -42,7 +43,9 @@ fn with_server(
     let stopping = stop.clone();
     let server = std::thread::spawn(move || {
         let mut replies = replies.into_iter();
-        while !stopping.load(Ordering::Relaxed) {
+        // 有界：测试 panic 或请求没来时 join 也不能无限等下去。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stopping.load(Ordering::Relaxed) && Instant::now() < deadline {
             let (mut stream, _) = match listener.accept() {
                 Ok(value) => value,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -54,6 +57,9 @@ fn with_server(
             stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut reader = BufReader::new(&stream);
             let mut length = 0;
@@ -78,9 +84,15 @@ fn with_server(
         }
     });
     let path = scratch();
-    test(&config, &path, &calls);
+    // 测试闭包 panic（例如探活等待超时断言）时也必须停服务并 join，
+    // 不能 unwind 跳过清理、把服务线程漏在 accept 循环里。
+    let result = catch_unwind(AssertUnwindSafe(|| test(&config, &path, &calls)));
     stop.store(true, Ordering::Relaxed);
-    server.join().unwrap();
+    let joined = server.join();
+    match result {
+        Ok(()) => joined.unwrap(),
+        Err(panic) => resume_unwind(panic),
+    }
 }
 
 fn schema() -> ReplySchema {
@@ -241,4 +253,16 @@ fn connection_test_uses_the_same_usage_recorder() {
         assert_eq!(calls.try_iter().count(), 1);
         assert_eq!(ApiUsageStats::load(path).unwrap().total_tokens, 312);
     });
+}
+
+/// 回归：测试闭包 panic 时 `with_server` 仍停服务并 join 后才继续 unwind，
+/// panic 原样传出且不挂死（探活超时断言走的就是这条路）。
+#[test]
+fn with_server_cleans_up_and_repanics_when_test_panics() {
+    let start = std::time::Instant::now();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        with_server(vec![], |_, _, _| panic!("probe timed out"));
+    }));
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
