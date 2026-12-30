@@ -272,12 +272,78 @@ pub(crate) fn classify_property_acquire_raw(
 /// 在当前范围给出 `ITfInputScope` 值，才证实普通属性
 /// 不存在。枚举失败 / 没走完保持获取异常；找到输入
 /// 作用域值时不用缺失结论，调用方按读到的值严格聚合
-/// （私密胜、未知值不放行）。
+/// （私密胜、未知值不放行）。非空枚举无属性身份可核，
+/// 只认严格空枚举（见函数内口径与 [`enumeration_evidence`]）。
 pub(crate) fn plain_absent_by_enumeration(
     enumeration_completed: bool,
-    found_input_scope_value: bool,
+    property_count: usize,
+    value_failures: usize,
 ) -> bool {
-    enumeration_completed && !found_input_scope_value
+    // 保守口径（B18 复核）：枚举出的属性没有 GUID 身份
+    // 可核（`GetType` 是样式类别、不是属性 GUID），非空
+    // 枚举里任一属性都可能是输入作用域属性而值恰好读
+    // 不出 / 不是作用域形状，无法证实它不存在。只有严格
+    // 空枚举（完整走完、零属性、零读值失败）才证实缺失。
+    enumeration_completed && property_count == 0 && value_failures == 0
+}
+
+/// `IEnumTfProperties::Next` 一批返回的严格分类。文档
+/// 口径：取满一批 `S_OK`，取不满（含取空）`S_FALSE`。
+/// 其余形状（`S_OK` 短取、`S_FALSE` 取满、未文档化正
+/// 码、失败码、`fetched` 超过请求数）一律枚举失败、
+/// 不算走完，不许把不规范返回当遍历结束证实缺失。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnumNext {
+    /// 取满一批，继续取。
+    Continue,
+    /// 取不满一批，枚举完整结束。
+    Complete,
+    /// 返回形状不规范 / 失败，枚举没走完。
+    Failed,
+}
+
+pub(crate) fn classify_enum_next(hresult: i32, fetched: u32, requested: u32) -> EnumNext {
+    match (hresult, fetched) {
+        (0, fetched) if fetched == requested && requested > 0 => EnumNext::Continue,
+        (1, fetched) if fetched < requested => EnumNext::Complete,
+        _ => EnumNext::Failed,
+    }
+}
+
+/// 普通属性获取异常时，枚举扫描结果转证据（保守口径）。
+///
+/// - 已读到私密作用域：私密优先，其余不完整 / 失败不
+///   改变私密结论。
+/// - 严格空枚举：缺失（见 [`plain_absent_by_enumeration`]）。
+/// - 其余一律未知：枚举没走完、读值 / 转接口失败、或
+///   非空枚举无法确认属性身份时，读到的「普通 / 空列
+///   表」降为未知值，不当普通证据；没读到任何作用域
+///   值时记获取异常。普通证据不许盖掉这些未知。
+pub(crate) fn enumeration_evidence(
+    enumeration_completed: bool,
+    property_count: usize,
+    found: &[RangeEvidence],
+    value_failures: usize,
+) -> Vec<RangeEvidence> {
+    if found.contains(&RangeEvidence::Secret) {
+        return vec![RangeEvidence::Secret];
+    }
+    if plain_absent_by_enumeration(enumeration_completed, property_count, value_failures)
+        && found.is_empty()
+    {
+        return vec![RangeEvidence::Missing(ProbeUnknown::PlainPropertyAbsent)];
+    }
+    let mut evidence: Vec<RangeEvidence> = found
+        .iter()
+        .map(|item| match item {
+            RangeEvidence::Ordinary | RangeEvidence::Missing(_) => RangeEvidence::UnknownValue,
+            other => *other,
+        })
+        .collect();
+    if !enumeration_completed || value_failures > 0 || evidence.is_empty() {
+        evidence.push(RangeEvidence::Failed(ProbeUnknown::PropertyAcquireFailed));
+    }
+    evidence
 }
 
 /// 一个范围的作用域证据（选区 / 起点 / 终点各一份）。
@@ -872,24 +938,20 @@ mod tests {
     }
 
     #[test]
-    fn plain_absent_only_when_enumeration_completes_without_input_scope() {
+    fn enumeration_evidence_is_conservative() {
         use ProbeUnknown as U;
         use RangeEvidence as R;
-        // 枚举成功走完且没找到输入作用域值：普通属性缺失，
-        // 可被应用属性的普通证据补上（B18 Edge 普通框形状：
-        // app 普通 + plain E_FAIL 经枚举证实缺失 = 普通）。
-        assert!(plain_absent_by_enumeration(true, false));
-        assert!(U::PlainPropertyAbsent.is_missing());
+        // 严格空枚举才证实缺失，可被应用属性普通证据补上；
+        // 全缺失仍未知，私密仍胜。
+        assert!(plain_absent_by_enumeration(true, 0, 0));
+        assert_eq!(
+            enumeration_evidence(true, 0, &[], 0),
+            vec![R::Missing(U::PlainPropertyAbsent)]
+        );
         assert_eq!(
             aggregate_range_evidence(&[R::Ordinary, R::Missing(U::PlainPropertyAbsent)]),
             (Some(false), None)
         );
-        // 私密仍胜：枚举缺失不许盖掉应用属性的私密声明。
-        assert_eq!(
-            aggregate_range_evidence(&[R::Secret, R::Missing(U::PlainPropertyAbsent)]),
-            (Some(true), None)
-        );
-        // 全缺失仍未知：缺失本身不是普通证据。
         assert_eq!(
             aggregate_range_evidence(&[
                 R::Missing(U::PlainPropertyAbsent),
@@ -898,24 +960,64 @@ mod tests {
             .0,
             None
         );
-        // 枚举没走完 / 失败：不证实缺失，调用方保持
-        // PropertyAcquireFailed，普通证据盖不掉它。
-        assert!(!plain_absent_by_enumeration(false, false));
+        // 非空枚举无属性身份可核：没找到作用域值、找到
+        // 普通、找到空列表都不证实缺失 / 普通，一律未知。
+        assert!(!plain_absent_by_enumeration(true, 3, 0));
         assert_eq!(
-            aggregate_range_evidence(&[R::Ordinary, R::Failed(U::PropertyAcquireFailed)]),
-            (None, Some(U::PropertyAcquireFailed))
+            enumeration_evidence(true, 3, &[], 0),
+            vec![R::Failed(U::PropertyAcquireFailed)]
         );
-        // 找到输入作用域值：不用缺失结论，按读到的值聚合
-        // （读到私密即私密，读到未知值即未知）。
-        assert!(!plain_absent_by_enumeration(true, true));
+        assert_eq!(
+            enumeration_evidence(true, 3, &[R::Ordinary], 0),
+            vec![R::UnknownValue]
+        );
+        assert_eq!(
+            enumeration_evidence(true, 3, &[R::Missing(U::EmptyScopeList)], 0),
+            vec![R::UnknownValue]
+        );
+        // found Ordinary + 未完成 / + 读取失败：未知不被盖掉。
+        assert_eq!(
+            enumeration_evidence(false, 3, &[R::Ordinary], 0),
+            vec![R::UnknownValue, R::Failed(U::PropertyAcquireFailed)]
+        );
+        assert_eq!(
+            enumeration_evidence(true, 3, &[R::Ordinary], 1),
+            vec![R::UnknownValue, R::Failed(U::PropertyAcquireFailed)]
+        );
+        // 空 / 未知值 + 失败：保持未知。
+        assert_eq!(
+            enumeration_evidence(true, 0, &[], 1),
+            vec![R::Failed(U::PropertyAcquireFailed)]
+        );
+        assert_eq!(
+            enumeration_evidence(false, 2, &[R::UnknownValue], 1),
+            vec![R::UnknownValue, R::Failed(U::PropertyAcquireFailed)]
+        );
+        // 已读 Secret 优先：未完成 / 失败不改变私密结论。
+        assert_eq!(
+            enumeration_evidence(false, 3, &[R::Ordinary, R::Secret], 2),
+            vec![R::Secret]
+        );
         assert_eq!(
             aggregate_range_evidence(&[R::Ordinary, R::Secret]),
             (Some(true), None)
         );
-        assert_eq!(
-            aggregate_range_evidence(&[R::Ordinary, R::UnknownValue]).0,
-            None
-        );
+    }
+
+    #[test]
+    fn enum_next_strict_hresult_and_fetched() {
+        // 文档口径：取满 S_OK 继续，取不满 S_FALSE 结束。
+        assert_eq!(classify_enum_next(0, 16, 16), EnumNext::Continue);
+        assert_eq!(classify_enum_next(1, 0, 16), EnumNext::Complete);
+        assert_eq!(classify_enum_next(1, 3, 16), EnumNext::Complete);
+        // 异常 HRESULT / fetched 一律失败，不算走完。
+        assert_eq!(classify_enum_next(0, 3, 16), EnumNext::Failed);
+        assert_eq!(classify_enum_next(0, 0, 16), EnumNext::Failed);
+        assert_eq!(classify_enum_next(1, 16, 16), EnumNext::Failed);
+        assert_eq!(classify_enum_next(2, 0, 16), EnumNext::Failed);
+        assert_eq!(classify_enum_next(-2147467259, 0, 16), EnumNext::Failed);
+        assert_eq!(classify_enum_next(0, 17, 16), EnumNext::Failed);
+        assert_eq!(classify_enum_next(1, 17, 16), EnumNext::Failed);
     }
 
     #[test]

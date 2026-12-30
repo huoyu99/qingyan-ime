@@ -14,8 +14,8 @@ use windows::Win32::UI::TextServices::{
 use windows::core::Interface;
 
 use crate::com::field::{
-    ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence,
-    classify_property_acquire_raw, classify_scopes, plain_absent_by_enumeration,
+    EnumNext, ProbeUnknown, RangeEvidence, ScopeEvidence, aggregate_range_evidence,
+    classify_enum_next, classify_property_acquire_raw, classify_scopes, enumeration_evidence,
 };
 use crate::com::log::log;
 
@@ -230,7 +230,11 @@ fn input_scopes(
         }
         (Err(reason), diag) => (Err(reason), diag),
     };
-    let mut sources = vec![(source_evidence(app), format!("app[{app_diag}]"))];
+    let track_diag = track_properties_diag(context, ec, range);
+    let mut sources = vec![(
+        source_evidence(app),
+        format!("app[{app_diag}] track[{track_diag}]"),
+    )];
     match acquire_plain_property(context) {
         (Ok(property), diag) => {
             let (plain, plain_diag) = match property.cast::<ITfReadOnlyProperty>() {
@@ -256,21 +260,30 @@ fn input_scopes(
                 snapshot.diag,
                 found.len()
             );
-            if plain_absent_by_enumeration(snapshot.completed, !found.is_empty()) {
-                sources.push((
-                    source_evidence(Err(ProbeUnknown::PlainPropertyAbsent)),
-                    format!("plain[{enum_diag}]"),
-                ));
-            } else if found.is_empty() {
-                // 枚举没走完 / 失败：保持获取异常，普通证据
-                // 盖不掉它。
-                sources.push((source_evidence(Err(reason)), format!("plain[{enum_diag}]")));
-            } else {
-                // 枚举里读到了输入作用域值：按读到的值严格
-                // 聚合（每份一份证据，私密胜、未知值不放行）。
-                for result in found {
-                    sources.push((source_evidence(result), format!("plain[{enum_diag}]")));
-                }
+            let _ = reason;
+            // 保守聚合（`enumeration_evidence`）：只有严格
+            // 空枚举证实缺失；未完成 / 读值失败 / 非空无
+            // 身份一律未知，已读私密优先。指纹只并已读
+            // 私密值，未确认身份的普通值不进指纹。
+            let found_evidence: Vec<RangeEvidence> = found
+                .iter()
+                .map(|result| source_evidence(result.clone()).0)
+                .collect();
+            for evidence in enumeration_evidence(
+                snapshot.completed,
+                snapshot.properties.len(),
+                &found_evidence,
+                value_failures,
+            ) {
+                let values = if evidence == RangeEvidence::Secret {
+                    found
+                        .iter()
+                        .flat_map(|result| source_evidence(result.clone()).1)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                sources.push(((evidence, values), format!("plain[{enum_diag}]")));
             }
         }
         (Err(reason), diag) => {
@@ -338,7 +351,7 @@ fn enumerate_properties(context: &ITfContext) -> EnumeratedProperties {
             )
         };
         next_hr = hr.0;
-        if hr.0 < 0 || fetched as usize > batch.len() {
+        if classify_enum_next(hr.0, fetched, batch.len() as u32) == EnumNext::Failed {
             // 枚举出错 / 返回形状矛盾：没走完。已取到的
             // 对象仍要释放（转成接口类型随 Vec 一起 drop）。
             for slot in batch.iter().take((fetched as usize).min(batch.len())) {
@@ -359,9 +372,9 @@ fn enumerate_properties(context: &ITfContext) -> EnumeratedProperties {
         if !shape_ok {
             break;
         }
-        if (fetched as usize) < batch.len() {
-            // 取不满一批且没报错：枚举结束（S_FALSE 或
-            // S_OK 取空都算走完）。
+        if classify_enum_next(hr.0, fetched, batch.len() as u32) == EnumNext::Complete {
+            // 严格 S_FALSE 短取才算完整结束；S_OK 短取等
+            // 不规范形状已在上面按失败处理。
             completed = true;
             break;
         }
@@ -380,9 +393,9 @@ fn enumerate_properties(context: &ITfContext) -> EnumeratedProperties {
 /// 在当前范围扫枚举属性的值：值是 `ITfInputScope` 的
 /// 收集其作用域结果（读列表失败也算找到、按异常聚合）；
 /// 值是其它类型 / `VT_EMPTY` 的不是输入作用域属性；
-/// `GetValue` 报错的属性在当前范围给不出值、计入
-/// `value_failures` 进诊断，但不单独否决枚举结论——
-/// 否决只看枚举本身有没有走完。
+/// `GetValue` 报错 / 转接口失败的属性在当前范围给不出
+/// 值、计入 `value_failures`，参与保守聚合否决缺失 /
+/// 普通结论（见 `enumeration_evidence`）。
 fn scan_enumerated_input_scopes(
     snapshot: &EnumeratedProperties,
     ec: u32,
@@ -402,6 +415,40 @@ fn scan_enumerated_input_scopes(
         }
     }
     (found, value_failures)
+}
+
+/// 探查 `TrackProperties` 对同一当前范围的应用属性
+/// GUID 能否可靠读出输入作用域（B18 普通证据路径）。
+/// 只进诊断、不参与定级：真机证实其值与当前字段绑定
+/// 且普通 / 密码 / 未知可分之前，不凭它放行。
+fn track_properties_diag(context: &ITfContext, ec: u32, range: &ITfRange) -> String {
+    let app_guids: [*const windows::core::GUID; 1] = [&GUID_PROP_INPUTSCOPE];
+    let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: context 是活接口，app_guids / raw 是可读 /
+    // 可写的槽；返回对象（若有）下面持有或释放。
+    let hr = unsafe {
+        (context.vtable().TrackProperties)(
+            context.as_raw(),
+            std::ptr::null(),
+            0,
+            app_guids.as_ptr(),
+            1,
+            &mut raw,
+        )
+    };
+    if hr.0 != 0 || raw.is_null() {
+        if !raw.is_null() {
+            drop(unsafe { ITfReadOnlyProperty::from_raw(raw) });
+        }
+        return format!(
+            "hr={:#010x} ptr={}",
+            hr.0 as u32,
+            if raw.is_null() { "null" } else { "nonnull" }
+        );
+    }
+    let property = unsafe { ITfReadOnlyProperty::from_raw(raw) };
+    let (_, read_diag) = read_input_scope_value(&property, ec, range);
+    format!("hr=0x00000000 {read_diag}")
 }
 
 /// 原始调用 `GetAppProperty(GUID_PROP_INPUTSCOPE)`：
@@ -521,7 +568,7 @@ fn read_input_scope_value(
     // SAFETY: property / range 是活接口，value 是可写的 out 槽。
     let hr =
         unsafe { (property.vtable().GetValue)(property.as_raw(), ec, range.as_raw(), &mut value) };
-    if hr.0 < 0 {
+    if hr.0 != 0 {
         // SAFETY: value 是本函数初始化的 VARIANT；失败时
         // 宿主按 COM 约定不填，清理空值无副作用。
         let _ = unsafe { VariantClear(&mut value) };
@@ -574,7 +621,7 @@ fn read_input_scope_value(
         "getvalue_hr={:#010x} vt={vt} scopes_hr={:#010x} count={count}",
         hr.0 as u32, scopes_hr.0 as u32
     );
-    if scopes_hr.0 < 0 {
+    if scopes_hr.0 != 0 {
         if !scopes.is_null() {
             unsafe { CoTaskMemFree(Some(scopes.cast())) };
         }
