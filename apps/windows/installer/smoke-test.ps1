@@ -1597,3 +1597,5 @@ Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-
 # Rebuild personal test package at zbus 6.11.0 head (RUSTSEC-2026-0740).
 # B18: raw GetAppProperty/GetProperty HRESULT + out-pointer probe;
 # S_FALSE (app property unsupported) is missing, not acquire-failed.
+
+# B18 candidate 8e9ef1d trackdiag fix: installer smoke trigger
