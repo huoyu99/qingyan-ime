@@ -1524,3 +1524,5 @@ Write-Host 'SMOKE UNVERIFIED: real mic recording + model recognition (needs mic 
 Write-Host 'SMOKE PASS: install/register/profile/com-activate/server/IPC/pinyin-commit/indicator-toggle/menu-reopen-esc/voice-grade-gate/settings-process/uninstall'
 
 # B18 retrigger package
+
+# Rebuild personal test package at zbus 6.11.0 head (RUSTSEC-2026-0740).
