@@ -30,6 +30,80 @@ use crate::com::key::inject::{
 use crate::com::key::preserved;
 use crate::com::log::{key_label, log};
 
+/// 按下快照发送前复核（B18 / v15 安全回归）：判定拿到
+/// 普通等级 / 代次后还要发探针请求、可能重连，这期间
+/// 字段可能已切走、私密置真、纪元失效。发送前任一
+/// 条件不成立就整记放弃，绝不拿旧快照在失效字段开录
+/// 或把文本提交过去。只判状态，不阻塞宿主：复核都是
+/// 本地读 + 一次新鲜定级，不等待异步结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoicePressReject {
+    NoContext,
+    SharedPrivate,
+    KeyboardDisabled,
+    KeyboardStateUnknown,
+    EpochChanged,
+    ContextChanged,
+    NotFocused,
+    GradeChanged,
+}
+
+impl VoicePressReject {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::NoContext => "no-context",
+            Self::SharedPrivate => "shared-private",
+            Self::KeyboardDisabled => "keyboard-disabled",
+            Self::KeyboardStateUnknown => "keyboard-state-unknown",
+            Self::EpochChanged => "epoch-changed",
+            Self::ContextChanged => "context-changed",
+            Self::NotFocused => "not-focused",
+            Self::GradeChanged => "grade-or-generation-changed",
+        }
+    }
+}
+
+/// 复核输入全是调用方刚读到的当前状态；`snapshot` 是
+/// 判定那一刻的 `(等级, 代次)`，`current` 是发送前
+/// 重读的新鲜定级。两者必须完全一致且为确知普通。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn voice_press_reject(
+    snapshot: (qingjian_platform::protocol::FieldGrade, u64),
+    current: (qingjian_platform::protocol::FieldGrade, u64),
+    has_context: bool,
+    shared_private: bool,
+    keyboard_disabled: Option<bool>,
+    epoch_unchanged: bool,
+    context_unchanged: bool,
+    focused: bool,
+) -> Option<VoicePressReject> {
+    use qingjian_platform::protocol::FieldGrade;
+    if !has_context {
+        return Some(VoicePressReject::NoContext);
+    }
+    if shared_private {
+        return Some(VoicePressReject::SharedPrivate);
+    }
+    match keyboard_disabled {
+        Some(true) => return Some(VoicePressReject::KeyboardDisabled),
+        None => return Some(VoicePressReject::KeyboardStateUnknown),
+        Some(false) => {}
+    }
+    if !epoch_unchanged {
+        return Some(VoicePressReject::EpochChanged);
+    }
+    if !context_unchanged {
+        return Some(VoicePressReject::ContextChanged);
+    }
+    if !focused {
+        return Some(VoicePressReject::NotFocused);
+    }
+    if snapshot.0 != FieldGrade::Ordinary || snapshot.1 == 0 || current != snapshot {
+        return Some(VoicePressReject::GradeChanged);
+    }
+    None
+}
+
 impl ITfKeyEventSink_Impl for TextService_Impl {
     /// 失焦：把敲了一半的拼音原样落定（对应 macOS 的 `commitComposition`）。切窗口时这条回调不触发，
     /// 靠的是 [`crate::com::focus`]；两条路都汇到 [`TextService_Impl::set_focus`]，落定只有一份。
@@ -367,6 +441,9 @@ impl TextService_Impl {
         }
         // 快照按下这一刻的触发键：松开只认它，录音中改配置不影响收尾。
         self.voice_hotkey_snapshot.set(Some(hotkey));
+        // 快照失效纪元：探针请求 / 重连期间切字段、失焦
+        // 都会让纪元变化，发送前复核据此整记放弃。
+        let epoch_before = crate::com::field::current_epoch();
         let context = pic.ok().ok().cloned();
         if let Some(context) = &context {
             // 最终文本经轮询交回时要写进这个文档，先记下上下文。
@@ -387,6 +464,39 @@ impl TextService_Impl {
             self.voice_key_down.set(false);
             self.voice_hotkey_snapshot.set(None);
             log("voice key: server not connected, not recording");
+            return;
+        }
+        // 发送前复核（v15 安全回归）：判定后发过探针
+        // 请求、可能重连过，期间字段可能已失效 / 切走 /
+        // 私密置真。重读当前焦点上下文、共享私密、禁
+        // 键盘三态、纪元与新鲜定级，任一与按下快照对
+        // 不上就放弃这一记，绝不拿旧 grade/generation
+        // 在失效字段开录。复核不等待异步探针，不阻塞
+        // 宿主；放弃后松开判定靠 voice_key_down 已清，
+        // 不会误发收尾。诊断只记原因分类与等级代次。
+        let reject = match &context {
+            None => Some(VoicePressReject::NoContext),
+            Some(context) => voice_press_reject(
+                (grade, generation),
+                self.field_grade(),
+                true,
+                self.shared.is_private(),
+                crate::com::context::keyboard_disabled_state(context),
+                crate::com::field::epoch_current(epoch_before),
+                self.focus_document_context().is_some_and(|current| {
+                    crate::com::canonical_id(&current) == crate::com::canonical_id(context)
+                }),
+                self.context_is_focused(context),
+            ),
+        };
+        if let Some(reject) = reject {
+            self.voice_key_down.set(false);
+            self.voice_hotkey_snapshot.set(None);
+            log(&format!(
+                "voice key down aborted before send: reason={} grade={grade:?} generation={generation} epoch={}",
+                reject.label(),
+                crate::com::field::current_epoch()
+            ));
             return;
         }
         // 提示浮窗的退路锚点：组句时量到的候选锚点最准；没组句时 anchor 已被清、

@@ -355,3 +355,133 @@ fn extended_flag_is_lparam_bit_24() {
     assert!(!is_extended(LPARAM(1 << 30))); // 自动重复
     assert!(is_extended(LPARAM((1 << 24) | (1 << 30) | (1 << 31))));
 }
+
+#[test]
+fn voice_press_reverify_rejects_stale_snapshot() {
+    use super::{VoicePressReject, voice_press_reject};
+    use qingjian_platform::protocol::FieldGrade;
+    // 基线：快照与发送前重读完全一致、其余全过才放行。
+    let ok = |current, private, disabled, epoch, context, focused| {
+        voice_press_reject(
+            (FieldGrade::Ordinary, 4),
+            current,
+            true,
+            private,
+            disabled,
+            epoch,
+            context,
+            focused,
+        )
+    };
+    assert_eq!(
+        ok(
+            (FieldGrade::Ordinary, 4),
+            false,
+            Some(false),
+            true,
+            true,
+            true
+        ),
+        None
+    );
+    // 探针 / 重连期间切私密、切字段、失焦、纪元失效：
+    // 任一都整记放弃，不拿旧快照开录。
+    assert_eq!(
+        ok(
+            (FieldGrade::Private, 5),
+            true,
+            Some(false),
+            true,
+            true,
+            true
+        ),
+        Some(VoicePressReject::SharedPrivate)
+    );
+    assert_eq!(
+        ok(
+            (FieldGrade::Ordinary, 4),
+            false,
+            Some(true),
+            true,
+            true,
+            true
+        ),
+        Some(VoicePressReject::KeyboardDisabled)
+    );
+    assert_eq!(
+        ok((FieldGrade::Ordinary, 4), false, None, true, true, true),
+        Some(VoicePressReject::KeyboardStateUnknown)
+    );
+    assert_eq!(
+        ok(
+            (FieldGrade::Ordinary, 4),
+            false,
+            Some(false),
+            false,
+            true,
+            true
+        ),
+        Some(VoicePressReject::EpochChanged)
+    );
+    assert_eq!(
+        ok(
+            (FieldGrade::Ordinary, 4),
+            false,
+            Some(false),
+            true,
+            false,
+            true
+        ),
+        Some(VoicePressReject::ContextChanged)
+    );
+    assert_eq!(
+        ok(
+            (FieldGrade::Ordinary, 4),
+            false,
+            Some(false),
+            true,
+            true,
+            false
+        ),
+        Some(VoicePressReject::NotFocused)
+    );
+    // 等级 / 代次任一漂移（未知、新字段普通）都不认旧快照。
+    for current in [
+        (FieldGrade::Unknown, 4),
+        (FieldGrade::Ordinary, 5),
+        (FieldGrade::Ordinary, 0),
+    ] {
+        assert_eq!(
+            ok(current, false, Some(false), true, true, true),
+            Some(VoicePressReject::GradeChanged),
+            "{current:?}"
+        );
+    }
+    // 无上下文、快照本身非普通 / 代次 0 同样拒绝。
+    assert_eq!(
+        voice_press_reject(
+            (FieldGrade::Ordinary, 4),
+            (FieldGrade::Ordinary, 4),
+            false,
+            false,
+            Some(false),
+            true,
+            true,
+            true,
+        ),
+        Some(VoicePressReject::NoContext)
+    );
+    assert_eq!(
+        voice_press_reject(
+            (FieldGrade::Unknown, 4),
+            (FieldGrade::Unknown, 4),
+            true,
+            false,
+            Some(false),
+            true,
+            true,
+            true,
+        ),
+        Some(VoicePressReject::GradeChanged)
+    );
+}

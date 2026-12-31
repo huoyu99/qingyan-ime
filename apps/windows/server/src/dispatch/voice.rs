@@ -172,6 +172,42 @@ fn classify_field_reason(
     }
 }
 
+/// 原子落报能不能认（v15 安全回归）：代次 0 永不认；
+/// 代次倒退（迟到 / 重复旧报）不认，绝不拿旧普通盖掉
+/// 已存的更新私密 / 未知；同代次只认同级或降级
+/// （普通→未知 / 私密、未知→私密），同代次升级
+/// （未知 / 私密→普通、私密→未知）是证据冲突，不认；
+/// 代次前进（真换字段）或首报（已存 0）认。拒绝时
+/// 调用方整份不落、不刷新可编辑真值、且禁止本次触发，
+/// 不能沿已存新鲜普通开录。
+fn atomic_report_accepted(
+    prev_grade: qingjian_platform::protocol::FieldGrade,
+    prev_generation: u64,
+    grade: qingjian_platform::protocol::FieldGrade,
+    generation: u64,
+) -> bool {
+    use qingjian_platform::protocol::FieldGrade;
+    if generation == 0 {
+        return false;
+    }
+    if prev_generation == 0 || generation > prev_generation {
+        return true;
+    }
+    if generation < prev_generation {
+        return false;
+    }
+    // 同代次：同级重复认；降级（更保守）认；升级不认。
+    matches!(
+        (prev_grade, grade),
+        (FieldGrade::Ordinary, _)
+            | (
+                FieldGrade::Unknown,
+                FieldGrade::Unknown | FieldGrade::Private
+            )
+            | (FieldGrade::Private, FieldGrade::Private)
+    )
+}
+
 impl Router {
     /// 按 `[voice]` 装配 / 重构造识别方（启动时 main 调、热加载配置变了调，
     /// 仿 `attach_cloud`）。正在进行的一段先作废。右键长按钩子同在这里启停：
@@ -499,6 +535,26 @@ impl Router {
             .sessions
             .get(&session)
             .map_or(0, |info| info.generation);
+        // 倒退 / 同代次升级等无效落报整份拒绝：不改已存
+        // 等级代次、不刷新可编辑真值、不复活旧标记；
+        // 返回 false，调用方禁止本次触发（不能沿已存
+        // 新鲜 Ordinary 开录，v15 安全回归）。
+        if !atomic_report_accepted(
+            prev_grade.unwrap_or(qingjian_platform::protocol::FieldGrade::Unknown),
+            prev_generation,
+            grade,
+            generation,
+        ) {
+            tracing::info!(
+                ?session,
+                ?grade,
+                generation,
+                ?prev_grade,
+                prev_generation,
+                "voice atomic field report rejected: stale or conflicting generation"
+            );
+            return false;
+        }
         self.note_field_report(session, grade, generation);
         if grade == FieldGrade::Ordinary {
             self.note_editable(session, true);
@@ -1848,6 +1904,135 @@ mod tests {
         }
         let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Ordinary), Some(0)));
         assert!(!router.voice_active());
+    }
+
+    #[test]
+    fn atomic_invalid_report_never_triggers_on_stale_fresh_ordinary() {
+        use qingjian_platform::protocol::FieldGrade;
+        // v15 安全回归：已存新鲜 Ordinary 时，无效原子报
+        // （代次 0 / 缺失 / 半缺失）不能沿旧值开录，
+        // 也不刷新真值。旧测试先把已存改 Unknown，
+        // 盖不住这条。
+        for (grade, generation) in [
+            (Some(FieldGrade::Ordinary), Some(0)),
+            (None, None),
+            (Some(FieldGrade::Ordinary), None),
+            (None, Some(2)),
+        ] {
+            let (mut router, session) = router_with("chrome.exe");
+            router.sessions.get_mut(&session).unwrap().protocol = 15;
+            assert!(router.voice_delivery_allowed(session));
+            let editable_before = router.sessions.get(&session).unwrap().editable;
+            let _ = router.handle(voice_key_msg(session, grade, generation));
+            assert!(!router.voice_active(), "{grade:?}/{generation:?}");
+            assert!(router.voice_notice.is_none(), "{grade:?}/{generation:?}");
+            let info = router.sessions.get(&session).unwrap();
+            assert_eq!((info.grade, info.generation), (FieldGrade::Ordinary, 1));
+            assert_eq!(info.editable, editable_before, "无效报不刷新真值");
+        }
+    }
+
+    #[test]
+    fn atomic_stale_or_conflicting_generation_never_revives_ordinary() {
+        use qingjian_platform::protocol::FieldGrade;
+        // 已存更新的私密 / 未知：倒退代次的旧 Ordinary、
+        // 同代次升级 Ordinary 都不认、不开录、不改已存。
+        for (stored, stored_gen, grade, generation) in [
+            (FieldGrade::Private, 4, FieldGrade::Ordinary, 3),
+            (FieldGrade::Unknown, 4, FieldGrade::Ordinary, 3),
+            (FieldGrade::Private, 4, FieldGrade::Ordinary, 4),
+            (FieldGrade::Unknown, 4, FieldGrade::Ordinary, 4),
+            (FieldGrade::Private, 4, FieldGrade::Unknown, 4),
+        ] {
+            let (mut router, session) = router_with("chrome.exe");
+            {
+                let info = router.sessions.get_mut(&session).unwrap();
+                info.grade = stored;
+                info.generation = stored_gen;
+                info.protocol = 15;
+            }
+            let _ = router.handle(voice_key_msg(session, Some(grade), Some(generation)));
+            assert!(!router.voice_active(), "{stored:?} {grade:?}/{generation}");
+            let info = router.sessions.get(&session).unwrap();
+            assert_eq!((info.grade, info.generation), (stored, stored_gen));
+            assert!(!router.voice_delivery_allowed(session));
+        }
+        // 同代次降级认：Ordinary gen1 + Private gen1 立刻关。
+        let (mut router, session) = router_with("chrome.exe");
+        router.sessions.get_mut(&session).unwrap().protocol = 15;
+        let _ = router.handle(voice_key_msg(session, Some(FieldGrade::Private), Some(1)));
+        assert!(!router.voice_active());
+        assert_eq!(
+            router.sessions.get(&session).unwrap().grade,
+            FieldGrade::Private
+        );
+        assert!(!router.voice_delivery_allowed(session));
+        // 纯函数矩阵：首报 / 前进认，0 / 倒退不认。
+        assert!(atomic_report_accepted(
+            FieldGrade::Unknown,
+            0,
+            FieldGrade::Ordinary,
+            1
+        ));
+        assert!(atomic_report_accepted(
+            FieldGrade::Private,
+            4,
+            FieldGrade::Ordinary,
+            5
+        ));
+        assert!(!atomic_report_accepted(
+            FieldGrade::Ordinary,
+            1,
+            FieldGrade::Ordinary,
+            0
+        ));
+        assert!(!atomic_report_accepted(
+            FieldGrade::Private,
+            4,
+            FieldGrade::Ordinary,
+            4
+        ));
+    }
+
+    #[test]
+    fn atomic_old_protocol_forged_fields_never_trigger() {
+        use qingjian_platform::protocol::FieldGrade;
+        // 旧协议会话带字段（伪造 / 半缺失）：哪怕已存
+        // 新鲜 Ordinary 也禁止本次触发；旧协议无字段
+        // 才走已存值门控（老 DLL 兼容）。
+        for (grade, generation) in [
+            (Some(FieldGrade::Ordinary), Some(2)),
+            (Some(FieldGrade::Ordinary), None),
+            (None, Some(2)),
+        ] {
+            let (mut router, session) = router_with("chrome.exe");
+            router.sessions.get_mut(&session).unwrap().protocol = 14;
+            let _ = router.handle(voice_key_msg(session, grade, generation));
+            assert!(!router.voice_active(), "{grade:?}/{generation:?}");
+            assert_eq!(router.sessions.get(&session).unwrap().generation, 1);
+        }
+    }
+
+    #[test]
+    fn atomic_up_and_anchor_do_not_start_or_regrade() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+        // 松开带字段不落报不开录；锚点补发带新私密也
+        // 不改已存等级（锚点只换浮窗位置）。
+        let (mut router, session) = router_with("chrome.exe");
+        router.sessions.get_mut(&session).unwrap().protocol = 15;
+        for (down, anchor_only) in [(false, false), (true, true)] {
+            let _ = router.handle(ClientMessage::VoiceKey {
+                session,
+                down,
+                rect: None,
+                anchor_only,
+                grade: Some(FieldGrade::Private),
+                generation: Some(9),
+            });
+            assert!(!router.voice_active(), "down={down} anchor={anchor_only}");
+            let info = router.sessions.get(&session).unwrap();
+            assert_eq!((info.grade, info.generation), (FieldGrade::Ordinary, 1));
+        }
     }
 
     #[test]

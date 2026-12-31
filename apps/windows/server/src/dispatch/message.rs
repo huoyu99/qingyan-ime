@@ -243,18 +243,30 @@ impl Router {
                 // 绕过拒绝。锚点补发 / 松开不落报，绝不凭
                 // 补发改字段状态或重开录音。
                 if down && !anchor_only {
-                    match (grade, generation) {
+                    // v15 安全回归：真实 v15 非锚点按下必须
+                    // 同条带完整有效等级 / 代次且落报成功，
+                    // 否则禁止本次触发——绝不能忽略落报
+                    // 失败、沿已存新鲜 Ordinary 开录。旧
+                    // 协议带任何字段（伪造 / 半缺失）同样
+                    // 禁止；旧协议无字段才走已存值门控
+                    // （老 DLL 兼容）。松开 / 锚点不走这里，
+                    // 不误收也不掐正在收尾的一段。
+                    let accepted = match (grade, generation) {
                         (Some(grade), Some(generation)) if protocol >= 15 => {
-                            self.note_atomic_voice_field(session, grade, generation);
+                            self.note_atomic_voice_field(session, grade, generation)
                         }
-                        (Some(_), Some(_)) => {
-                            tracing::warn!(
-                                ?session,
-                                protocol,
-                                "旧协议会话随 VoiceKey 带等级 / 代次，不落报"
-                            );
-                        }
-                        _ => {}
+                        (None, None) if protocol < 15 => true,
+                        _ => false,
+                    };
+                    if !accepted {
+                        tracing::warn!(
+                            ?session,
+                            protocol,
+                            ?grade,
+                            ?generation,
+                            "voice trigger down rejected: atomic field report missing or invalid"
+                        );
+                        return None;
                     }
                 }
                 self.handle_voice_key(
