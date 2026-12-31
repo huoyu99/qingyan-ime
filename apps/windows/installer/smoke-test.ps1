@@ -958,7 +958,39 @@ public static class HostProbe {
     }
 }
 '@
-    $notepad = Start-Process notepad.exe -PassThru
+    # Prefer a genuinely non-elevated host for B02. The runner's default
+    # Start-Process produced High integrity in the preceding real test.
+    # Reuse the ordinary-user trust-level launcher already used for Server;
+    # the requested trust level is NOT proof of the resulting process RID.
+    $notepadBefore = @(Get-Process notepad -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+    $probeSession = (Get-Process -Id $PID).SessionId
+    try {
+        Start-Process runas.exe -ArgumentList '/trustlevel:0x20000', 'notepad.exe'
+        $mediumDeadline = (Get-Date).AddSeconds(12)
+        $fallbackNotepad = $null
+        do {
+            Start-Sleep -Milliseconds 400
+            $newNotepads = @(Get-Process notepad -ErrorAction SilentlyContinue | Where-Object {
+                $_.SessionId -eq $probeSession -and $_.Id -notin $notepadBefore -and $_.MainWindowHandle -ne 0
+            })
+            foreach ($candidate in $newNotepads) {
+                $candidateOwner = [HostProbe]::PidOf($candidate.MainWindowHandle)
+                if ($candidateOwner -ne $candidate.Id) { continue }
+                $candidateRid = [HostProbe]::IntegrityRid($candidateOwner)
+                if ($candidateRid -eq 8192) { $notepad = $candidate; break }
+                if ($null -eq $fallbackNotepad) { $fallbackNotepad = $candidate }
+            }
+        } while ($null -eq $notepad -and (Get-Date) -lt $mediumDeadline)
+        if ($null -ne $notepad) {
+            Write-Host 'SMOKE INFO: B02 ordinary Medium host fixture verified by window-owner token RID'
+        } else {
+            Write-Host 'SMOKE UNVERIFIED: trust-level launch did not produce a verified Medium Notepad; ordinary recovery positive remains unverified'
+            $notepad = $fallbackNotepad
+        }
+    } catch {
+        Write-Host 'SMOKE UNVERIFIED: ordinary Notepad launch attempt failed; Medium recovery positive not verified'
+    }
+    if ($null -eq $notepad) { $notepad = Start-Process notepad.exe -PassThru }
     $deadline = (Get-Date).AddSeconds(10)
     do {
         Start-Sleep -Milliseconds 500
@@ -1066,8 +1098,12 @@ public static class HostProbe {
                                                 $pidsAfter = Get-ServerPidList
                                                 $expect2 = $expectNihao + $expectNihao
                                                 $text2 = if ($null -eq $hostText2) { $null } else { $hostText2.Trim() }
-                                                Write-Host "SMOKE INFO: recovery stage=$stage readOk=$readOk2 textLen=$(if ($null -ne $text2) { $text2.Length } else { -1 }) serverPids=$($pidsAfter -join ',') pidBefore=$pidBefore"
+                                                $afterForeground = ([HostProbe]::GetForegroundWindow() -eq $notepad.MainWindowHandle)
+                                                $afterProfile = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                                                $newServerRid = if ($pidsAfter.Count -eq 1) { [HostProbe]::IntegrityRid([uint32]$pidsAfter[0]) } else { -1 }
+                                                Write-Host "SMOKE INFO: recovery stage=$stage readOk=$readOk2 textLen=$(if ($null -ne $text2) { $text2.Length } else { -1 }) serverPids=$($pidsAfter -join ',') pidBefore=$pidBefore foreground=$afterForeground profileActive=$afterProfile newServerIntegrityRid=$newServerRid"
                                                 if ($readOk2 -and $null -ne $text2 -and $text2 -eq $expect2 -and
+                                                    $afterForeground -and $afterProfile -and $hostRid -eq 8192 -and $newServerRid -eq 8192 -and
                                                     $pidsAfter.Count -eq 1 -and [uint32]$pidsAfter[0] -ne $pidBefore) {
                                                     $recovered = $true
                                                     break
@@ -1075,7 +1111,7 @@ public static class HostProbe {
                                                 if ($readOk2 -and $null -ne $text2 -and $text2.Length -gt 2) { break }
                                             }
                                             if ($recovered) {
-                                                Write-Host 'SMOKE OK: server killed under live Notepad host, relaunched with new pid, second commit appended exactly (synthetic keys)'
+                                                Write-Host 'SMOKE OK: server killed under verified Medium Notepad host, relaunched at Medium with new pid, second commit appended exactly (synthetic keys)'
                                             } else {
                                                 Write-Host 'SMOKE UNVERIFIED: server kill host recovery did not produce exact second commit under a relaunched server pid; see stage log above'
                                             }
