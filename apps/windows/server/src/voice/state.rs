@@ -1174,3 +1174,5 @@ mod tests {
 }
 
 // v15 safety candidate d0fd344 same-SHA model evidence trigger retry
+
+// installer fix 624ade0 same-SHA three-evidence trigger
