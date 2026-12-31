@@ -388,3 +388,5 @@ begin
     end;
   end;
 end;
+
+; v15 safety candidate d0fd344 same-SHA installer evidence trigger
