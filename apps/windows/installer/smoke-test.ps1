@@ -286,7 +286,7 @@ Write-Host "SMOKE INFO: pipe $pipeName"
 $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName,
     [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
 $pipe.Connect(15000)
-Send-Frame $pipe '{"OpenSession":{"session":4242,"app":"smoke.exe","protocol":14}}'
+Send-Frame $pipe '{"OpenSession":{"session":4242,"app":"smoke.exe","protocol":15}}'
 $opened = (Read-Frame $pipe) | ConvertFrom-Json
 Assert ($null -ne $opened.SessionOpened) 'OpenSession round-trip is SessionOpened'
 Assert ($opened.SessionOpened.session -eq 4242) 'SessionOpened session id echoes 4242'
@@ -465,8 +465,8 @@ Send-Frame $pipe '{"SyncMode":{"session":4242,"editable":true,"grade":"Ordinary"
 $vsync = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
 Assert ($vsync.input.voice_active -eq $false) 'voice inactive before trigger'
 Assert ($vsync.input.voice_hotkey -eq 'control+shift+space') 'voice hotkey issued despite missing model'
-Assert ($vsync.input.server_protocol -eq 14) 'server protocol 14'
-Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":false}}'
+Assert ($vsync.input.server_protocol -eq 15) 'server protocol 15 (atomic voice fields)'
+Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":false,"grade":"Ordinary","generation":1}}'
 Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":true}}'
 Send-Frame $pipe '{"Poll":{"session":4242,"grade":"Ordinary","generation":1}}'
 $upd = ((Read-Frame $pipe) | ConvertFrom-Json).Update
@@ -498,7 +498,7 @@ foreach ($grade in 'Private','Unknown') {
     Send-Frame $pipe ('{"SyncMode":{"session":4242,"editable":true,"grade":"' + $grade + '","generation":' + $gen + '}}')
     $gsync = ((Read-Frame $pipe) | ConvertFrom-Json).ModeSync
     Assert ($null -ne $gsync) "SyncMode grade $grade answered"
-    Send-Frame $pipe '{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":false}}'
+    Send-Frame $pipe ('{"VoiceKey":{"session":4242,"down":true,"rect":{"left":100,"top":100,"right":102,"bottom":120},"anchor_only":false,"grade":"' + $grade + '","generation":' + $gen + '}}')
     Send-Frame $pipe ('{"Poll":{"session":4242,"grade":"' + $grade + '","generation":' + $gen + '}}')
     $gupd = ((Read-Frame $pipe) | ConvertFrom-Json).Update
     Assert ($null -ne $gupd) "Poll grade $grade is Update"
