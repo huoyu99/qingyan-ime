@@ -1055,10 +1055,12 @@ impl Router {
             self.refresh_voice_prompt();
             return;
         };
-        // 这一段结束了（上屏或出错）：先收提示浮窗。
+        // 这一段结束了（上屏或出错）：浮窗在下面按结果同步
+        // （Final 收起、Failed 转原因提示），别先 refresh 把
+        // 锚点清掉——异步录音错误在锚点等待内到达时，原因
+        // 提示没锚点可摆，用户零反馈（B18）。
         self.voice_trigger = None;
         self.voice_mouse_foreground_pid = None;
-        self.refresh_voice_prompt();
         match outcome {
             VoiceOutcome::Final { session, text } => {
                 let prefix = self.take_voice_prefix(session);
@@ -1083,12 +1085,27 @@ impl Router {
             VoiceOutcome::Failed { session } => {
                 let prefix = self.take_voice_prefix(session);
                 // 前缀与 Final 同一道守卫：焦点已离开 / 落进私密框就不交回，
-                // 免得旧拼音延迟落进下一个输入框。
-                if !prefix.is_empty() && self.voice_delivery_allowed(session) {
-                    self.deliver_voice_text(session, prefix);
+                // 免得旧拼音延迟落进下一个输入框。原因提示同守卫：
+                // 还在原普通字段才摆浮窗，切走 / 私密不提示。
+                if self.voice_delivery_allowed(session) {
+                    if !prefix.is_empty() {
+                        self.deliver_voice_text(session, prefix);
+                    }
+                    // 异步失败（无设备 / 识别错误 / 超时 / 静音）原因
+                    // 只记在状态里，不转 notice 用户什么都看不到；
+                    // 双触发共用这一路。状态缺失也给兜底文案，
+                    // 不零反馈。
+                    let status = self
+                        .voice
+                        .status()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "语音输入失败，请重试".to_owned());
+                    self.voice_notice = Some((status, Instant::now() + Duration::from_secs(3)));
+                    tracing::info!(?session, "voice notice set: segment failed");
                 }
             }
         }
+        self.refresh_voice_prompt();
         // 这一段已交付 / 作废，字段绑定随之解除；再触发开新段时重绑。
         self.voice_field = None;
         // Finishing 期间又按下且交付这一刻仍按住：立即开新一段，
@@ -1319,6 +1336,24 @@ mod tests {
         fn cancel(&mut self) {}
         fn poll(&mut self) -> Option<qingjian_core::voice::TranscriptEvent> {
             None
+        }
+    }
+
+    /// 识别方异步报错：开录成功后第一拍 advance 交 Error，
+    /// 模拟无麦克风 / 识别失败的异步 Failed（B18 零反馈）。
+    struct ErrorTranscriber;
+    impl qingjian_core::voice::Transcriber for ErrorTranscriber {
+        fn available(&self) -> bool {
+            true
+        }
+        fn start(&mut self, _sample_rate: u32) {}
+        fn feed(&mut self, _samples: &[i16]) {}
+        fn finish(&mut self) {}
+        fn cancel(&mut self) {}
+        fn poll(&mut self) -> Option<qingjian_core::voice::TranscriptEvent> {
+            Some(qingjian_core::voice::TranscriptEvent::Error(
+                "没有麦克风".to_owned(),
+            ))
         }
     }
 
@@ -1766,6 +1801,42 @@ mod tests {
         // 排除宿主即使带着新鲜真值，交付也不放行（旧守卫漏了这一项）
         let (router, session) = router_with("explorer.exe");
         assert!(!router.voice_delivery_allowed(session));
+    }
+
+    #[test]
+    fn async_failed_segment_sets_notice_and_private_stays_silent() {
+        // 普通字段开录后异步 Failed：原因必须转 notice 浮窗，
+        // 不能只记状态零反馈（双触发共用 advance_voice）。
+        for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+            let (mut router, session) = router_with("chrome.exe");
+            router.voice.set_transcriber(Box::new(ErrorTranscriber));
+            router.handle_voice_key(session, true, None, false, source);
+            assert!(router.voice_active(), "{source:?} 应先开录");
+            assert!(router.voice_notice.is_none(), "{source:?}");
+            router.advance_voice();
+            assert!(!router.voice_active(), "{source:?}");
+            let (notice, until) = router
+                .voice_notice
+                .clone()
+                .unwrap_or_else(|| panic!("{source:?} Failed 应置原因 notice"));
+            assert!(!notice.is_empty(), "{source:?}");
+            assert!(until > Instant::now(), "{source:?} notice 应未过期");
+        }
+        // 私密 / Unknown：不开录、无提示（负例不回归）。
+        for grade in [
+            qingjian_platform::protocol::FieldGrade::Private,
+            qingjian_platform::protocol::FieldGrade::Unknown,
+        ] {
+            let (mut router, session) = router_with("chrome.exe");
+            router.voice.set_transcriber(Box::new(ErrorTranscriber));
+            router.sessions.get_mut(&session).unwrap().grade = grade;
+            for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+                router.handle_voice_key(session, true, None, false, source);
+                router.advance_voice();
+                assert!(!router.voice_active(), "{grade:?} {source:?}");
+                assert!(router.voice_notice.is_none(), "{grade:?} {source:?}");
+            }
+        }
     }
 
     // ---- B18 原子触发：按下同条携带等级 / 代次有序落报 ----
