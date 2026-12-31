@@ -154,6 +154,50 @@ $diagResult = Convert-DiagnosticStateLine $diagFixture
 if ($diagResult -ne '2026-01-01T00:00:00Z recorder_event=first_sample sample_count=160') { throw 'SMOKE FAIL: recorder timing redaction self-test' }
 if ($null -ne (Convert-DiagnosticStateLine '2026-01-01T00:00:00Z INFO qingjian_windows_server::voice::state: arbitrary redaction-fixture')) { throw 'SMOKE FAIL: unrelated voice state leaked' }
 Write-Host 'SMOKE OK: diagnostic state-event redaction fixtures'
+# B02: only classified launch/connection decisions for the actual host PID.
+# Never return arbitrary connection errors or text.
+function Convert-RecoveryLaunchLine([string]$Line, [uint32]$OwnerPid) {
+    if ($Line -notmatch ('\[pid ' + $OwnerPid + '\]')) { return }
+    $stamp = if ($Line -match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+') { $Matches[0] } else { 'timestamp-unknown' }
+    $events = [ordered]@{
+        'connect_failed' = '\u8fde Server \u5931\u8d25'
+        'connect_ok' = '\u5df2\u8fde\u4e0a Server'
+        'refused_integrity' = '\u5bbf\u4e3b\u8fdb\u7a0b\u4e0d\u662f\u666e\u901a\u684c\u9762\u5e94\u7528'
+        'refused_installer' = '\u5b89\u88c5\u7a0b\u5e8f\u6b63\u5728\u8fd0\u884c\uff0c\u4e0d\u62c9\u8d77 Server'
+        'refused_missing_exe' = '\u627e\u4e0d\u5230\u4e0e DLL \u540c\u76ee\u5f55\u7684 qingjian-server\.exe'
+        'requested' = '\u5df2\u8bf7\u6c42\u542f\u52a8 qingjian-server'
+        'shell_failed' = '\u542f\u52a8 qingjian-server \u5931\u8d25\uff0c\u8fd4\u56de\u503c '
+    }
+    foreach ($key in $events.Keys) {
+        if ($Line -match $events[$key]) {
+            $code = ''
+            if ($key -eq 'shell_failed' -and $Line -match ($events[$key] + '(-?\d+)')) { $code = ' return_code=' + $Matches[1] }
+            return "$stamp launch_event=$key$code"
+        }
+    }
+}
+function Write-RecoveryLaunchEvents($Snapshot, [uint32]$OwnerPid) {
+    try {
+        $file = Join-Path $env:LOCALAPPDATA ("Qingjian\logs\tsf." + (Get-Date -Format 'yyyy-MM-dd') + '.log')
+        if (-not (Test-Path $file)) { Write-Host 'SMOKE UNVERIFIED: B02 TSF launch log not present'; return }
+        $all = @(Get-Content $file -Encoding UTF8 -ErrorAction SilentlyContinue)
+        if ($null -eq $Snapshot -or -not $Snapshot.ContainsKey('tsf') -or [int]$Snapshot['tsf'] -gt $all.Count) {
+            Write-Host 'SMOKE UNVERIFIED: B02 TSF log snapshot missing or rotated'; return
+        }
+        $from = [int]$Snapshot['tsf']
+        $new = if ($all.Count -gt $from) { @($all[$from..($all.Count - 1)]) } else { @() }
+        $events = @($new | ForEach-Object { Convert-RecoveryLaunchLine $_ $OwnerPid } | Select-Object -Last 60)
+        Write-Host "SMOKE INFO: recovery launch-events ownerPid=$OwnerPid newLines=$($new.Count) matched=$($events.Count)"
+        foreach ($event in $events) { Write-Host "SMOKE DIAG B02: $event" }
+    } catch {
+        Write-Host "SMOKE UNVERIFIED: B02 TSF launch event export failed: $(Format-ProbeError $_)"
+    }
+}
+$launchFixture = '2026-01-01 00:00:00.000 [pid 123] ' + [regex]::Unescape('\u5bbf\u4e3b\u8fdb\u7a0b\u4e0d\u662f\u666e\u901a\u684c\u9762\u5e94\u7528') + ' private=fixture'
+if ((Convert-RecoveryLaunchLine $launchFixture 123) -ne '2026-01-01 00:00:00.000 launch_event=refused_integrity' -or
+    $null -ne (Convert-RecoveryLaunchLine $launchFixture 124)) { throw 'SMOKE FAIL: B02 launch event classification self-test' }
+Write-Host 'SMOKE OK: B02 launch event classification and owner filter'
+
 function Write-DiagnosticLogTail([string]$Stage) {
     try {
         $logDir = Join-Path $env:LOCALAPPDATA 'Qingjian\logs'
@@ -753,6 +797,43 @@ public static class HostProbe {
     [DllImport("ole32.dll")] static extern int CoInitializeEx(IntPtr r, uint flags);
     [DllImport("ole32.dll")] static extern void CoUninitialize();
     [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
+
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr buffer, uint size, out uint needed);
+    [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
+    [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+    public static uint WindowOwnerPid(IntPtr hwnd) {
+        uint pid;
+        GetWindowThreadProcessId(hwnd, out pid);
+        return pid;
+    }
+    // Read-only TOKEN_QUERY. No privilege change; -1 means unknown.
+    public static int IntegrityRid(uint pid) {
+        IntPtr process = OpenProcess(0x1000, false, pid);
+        if (process == IntPtr.Zero) return -1;
+        IntPtr token = IntPtr.Zero, buffer = IntPtr.Zero;
+        try {
+            if (!OpenProcessToken(process, 0x0008, out token)) return -1;
+            uint needed;
+            GetTokenInformation(token, 25, IntPtr.Zero, 0, out needed);
+            if (needed < IntPtr.Size || needed > 65536) return -1;
+            buffer = Marshal.AllocHGlobal((int)needed);
+            if (!GetTokenInformation(token, 25, buffer, needed, out needed)) return -1;
+            IntPtr sid = Marshal.ReadIntPtr(buffer);
+            if (sid == IntPtr.Zero) return -1;
+            IntPtr count = GetSidSubAuthorityCount(sid);
+            if (count == IntPtr.Zero || Marshal.ReadByte(count) == 0) return -1;
+            IntPtr rid = GetSidSubAuthority(sid, (uint)(Marshal.ReadByte(count) - 1));
+            return rid == IntPtr.Zero ? -1 : Marshal.ReadInt32(rid);
+        } finally {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            if (token != IntPtr.Zero) CloseHandle(token);
+            CloseHandle(process);
+        }
+    }
     public static void Tap(byte vk) {
         keybd_event(vk, 0, 0, IntPtr.Zero);
         System.Threading.Thread.Sleep(60);
@@ -947,6 +1028,11 @@ public static class HostProbe {
                             # failure locatable (a bare 'Value cannot
                             # be null' proved nothing either way).
                             $stage = 'before-kill'
+                            $recoveryOwnerPid = [HostProbe]::WindowOwnerPid($notepad.MainWindowHandle)
+                            $recoverySnap = Get-DiagnosticLogSnapshot
+                            $hostRid = [HostProbe]::IntegrityRid($recoveryOwnerPid)
+                            $scriptRid = [HostProbe]::IntegrityRid([uint32]$PID)
+                            Write-Host "SMOKE INFO: recovery hostPid=$recoveryOwnerPid launchedPid=$($notepad.Id) hostIntegrityRid=$hostRid scriptIntegrityRid=$scriptRid (8192=Medium; -1=unknown)"
                             try {
                                 $pidsBefore = Get-ServerPidList
                                 Write-Host "SMOKE INFO: recovery stage=$stage serverPids=$($pidsBefore -join ',') focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
@@ -1004,6 +1090,8 @@ public static class HostProbe {
                                 }
                             } catch {
                                 Write-Host "SMOKE UNVERIFIED: server kill host recovery failed at stage=$stage $(Format-ProbeError $_)"
+                            } finally {
+                                Write-RecoveryLaunchEvents $recoverySnap $recoveryOwnerPid
                             }
                         } else {
                             Write-Host "SMOKE UNVERIFIED: Notepad readback/profile check failed (readOk=$readOk stillActive=$stillActive len=$(if ($hostText) { $hostText.Length } else { -1 })); real TSF host typing NOT verified"
