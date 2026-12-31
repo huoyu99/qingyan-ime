@@ -47,9 +47,17 @@ const LAUNCH_MUTEX: windows::core::PCWSTR = w!("Local\\QingjianServerLaunch");
 /// 安装 / 卸载程序运行期间持有的互斥体，名字与 `qingjian.iss` 的 `HoldInstallerMutex` 一致。
 const INSTALLER_MUTEX: windows::core::PCWSTR = w!("Global\\QingjianInstaller");
 
-/// 普通桌面应用的完整性级别 RID（UAC 未提升的用户进程）。低一档是 AppContainer / 浏览器沙箱，
-/// 高一档是管理员提升、SYSTEM 与安全桌面上的进程——那些里都不拉 Server。
+/// 普通桌面应用的完整性级别 RID（UAC 未提升的用户进程）。
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
+/// 管理员提升的用户进程 RID：仍是交互桌面上的用户应用，Server 被杀后应能自拉起
+/// （GitHub runner / 管理员 Notepad 即此级）。SYSTEM（0x4000，含安全桌面）与
+/// Low/AppContainer（0x1000 及以下）仍拒绝。
+const HIGH_INTEGRITY_RID: u32 = 0x3000;
+
+/// 该完整性 RID 是否允许拉起 Server（纯判定，便于单测）。
+fn integrity_allows_launch(rid: u32) -> bool {
+    rid == MEDIUM_INTEGRITY_RID || rid == HIGH_INTEGRITY_RID
+}
 
 /// 上次尝试拉起的时间；本进程内所有文本服务实例共用。
 static LAST_LAUNCH: Mutex<Option<Instant>> = Mutex::new(None);
@@ -71,9 +79,14 @@ pub(super) fn launch_server() -> LaunchOutcome {
     if !cooldown_passed() {
         return LaunchOutcome::InFlight;
     }
-    if !host_is_plain_desktop_app() {
-        log("宿主进程不是普通桌面应用（完整性级别非 Medium），不拉起 Server");
-        return LaunchOutcome::Refused;
+    match host_integrity_rid() {
+        Some(rid) if integrity_allows_launch(rid) => {}
+        other => {
+            log(&format!(
+                "宿主完整性级别不允许拉起 Server（rid={other:?}），不拉起"
+            ));
+            return LaunchOutcome::Refused;
+        }
     }
     if installer_running() {
         log("安装程序正在运行，不拉起 Server");
@@ -133,10 +146,10 @@ fn cooldown_passed() -> bool {
 /// 读当前进程令牌的 `TokenIntegrityLevel`，SID 最后一个子授权值就是级别 RID。
 /// 读不到一律当成「不是」：宁可不拉（退回退避重连，下次登录时由启动文件夹的快捷方式起），
 /// 也不能在安全桌面上起出一个 SYSTEM 权限的 Server。
-fn host_is_plain_desktop_app() -> bool {
+fn host_integrity_rid() -> Option<u32> {
     let mut token = HANDLE::default();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
+        return None;
     }
     let mut needed = 0u32;
     // 两段式：第一次只问要多少字节（总是报缓冲区不够，属正常）。
@@ -157,7 +170,7 @@ fn host_is_plain_desktop_app() -> bool {
         .is_ok();
     let _ = unsafe { CloseHandle(token) };
     if !queried {
-        return false;
+        return None;
     }
     let label = unsafe {
         buffer
@@ -168,14 +181,18 @@ fn host_is_plain_desktop_app() -> bool {
     let sid = label.Label.Sid;
     let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
     if count_ptr.is_null() {
-        return false;
+        return None;
     }
     let count = unsafe { *count_ptr };
     if count == 0 {
-        return false;
+        return None;
     }
     let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count) - 1) };
-    !rid_ptr.is_null() && unsafe { *rid_ptr } == MEDIUM_INTEGRITY_RID
+    if rid_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { *rid_ptr })
+    }
 }
 
 /// 安装程序的互斥体在不在。它由提升的安装程序建，普通应用打开会被拒（`ERROR_ACCESS_DENIED`），拒也说明存在。
@@ -223,7 +240,16 @@ fn server_exe_path(module: &Path) -> PathBuf {
 mod tests {
     use std::path::Path;
 
-    use super::server_exe_path;
+    use super::{integrity_allows_launch, server_exe_path};
+
+    #[test]
+    fn integrity_gate_allows_medium_and_high_only() {
+        assert!(integrity_allows_launch(0x2000));
+        assert!(integrity_allows_launch(0x3000));
+        assert!(!integrity_allows_launch(0x1000));
+        assert!(!integrity_allows_launch(0x4000));
+        assert!(!integrity_allows_launch(0));
+    }
 
     #[test]
     fn server_exe_sits_next_to_the_dll() {
