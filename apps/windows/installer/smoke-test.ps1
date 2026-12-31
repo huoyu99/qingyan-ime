@@ -847,6 +847,40 @@ public static class HostProbe {
         GetWindowThreadProcessId(hwnd, out pid);
         return pid;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct GuiThreadInfo {
+        public uint cbSize, flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public int caretLeft, caretTop, caretRight, caretBottom;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr child);
+    public static bool TryFocusedNativeEditText(IntPtr parent, out IntPtr edit, out string text) {
+        edit = IntPtr.Zero; text = null;
+        if (parent == IntPtr.Zero || GetForegroundWindow() != parent) return false;
+        uint owner;
+        uint thread = GetWindowThreadProcessId(parent, out owner);
+        var info = new GuiThreadInfo();
+        info.cbSize = (uint)Marshal.SizeOf(typeof(GuiThreadInfo));
+        if (thread == 0 || owner == 0 || !GetGUIThreadInfo(thread, ref info) ||
+            info.hwndFocus == IntPtr.Zero || !IsChild(parent, info.hwndFocus)) return false;
+        var cls = new StringBuilder(256);
+        GetClassNameW(info.hwndFocus, cls, 256);
+        if (cls.ToString() != "Edit") return false;
+        uint editOwner;
+        GetWindowThreadProcessId(info.hwndFocus, out editOwner);
+        if (editOwner != owner) return false;
+        var buf = new StringBuilder(4096);
+        IntPtr result;
+        if (SendMessageTimeoutW(info.hwndFocus, 0x000D, (IntPtr)4096, buf, 0x0003, 2000, out result) == IntPtr.Zero ||
+            result.ToInt64() >= 4095) return false;
+        var after = new GuiThreadInfo();
+        after.cbSize = info.cbSize;
+        if (GetForegroundWindow() != parent || !GetGUIThreadInfo(thread, ref after) || after.hwndFocus != info.hwndFocus) return false;
+        edit = info.hwndFocus;
+        text = buf.ToString();
+        return true;
+    }
     public static void WinR() {
         keybd_event(0x5B, 0, 0, IntPtr.Zero); // LWIN down
         System.Threading.Thread.Sleep(80);
@@ -1159,18 +1193,39 @@ if ($null -eq (Get-Process qingjian-server -ErrorAction SilentlyContinue)) {
     while (-not $srv -and (Get-Date) -lt $deadline)
     Write-Host "SMOKE INFO: server running for system-host probes: $([bool]$srv)"
 }
-function Get-FocusedValue {
+# The Explorer rename editor may expose no ValuePattern. Read only the
+# known synthetic rename field; copy fallback runs in the isolated CI desktop,
+# never logs arbitrary clipboard contents and never commits a file rename.
+function Test-ProbeRenameFocus([IntPtr]$Hwnd) {
     try {
-        Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop
-        Add-Type -AssemblyName UIAutomationTypes -ErrorAction Stop
-        $el = [System.Windows.Automation.AutomationElement]::FocusedElement
-        if ($null -eq $el) { return $null }
-        $pat = $null
-        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
-            return $pat.Current.Value
-        }
-        return $null
+        $el = Get-FocusedElementSafe
+        if ($null -eq $el -or [HostProbe]::GetForegroundWindow() -ne $Hwnd) { return $false }
+        $cur = $el.Current
+        return ($cur.HasKeyboardFocus -and $cur.ProcessId -eq [HostProbe]::PidOf($Hwnd) -and
+            ($cur.ControlType -eq [System.Windows.Automation.ControlType]::Edit -or
+             ($cur.ControlType -eq [System.Windows.Automation.ControlType]::Pane -and $cur.ClassName -eq 'UIRenameTextElement')))
+    } catch { return $false }
+}
+function Read-ProbeRenameText([IntPtr]$Hwnd) {
+    if (-not (Test-ProbeRenameFocus $Hwnd)) { return $null }
+    $value = Get-ElementValue (Get-FocusedElementSafe)
+    if ($null -ne $value) { return [string]$value }
+    try {
+        $sentinel = 'qingyan-smoke-clipboard-' + [Guid]::NewGuid().ToString('N')
+        Set-Clipboard -Value $sentinel -ErrorAction Stop
+        [HostProbe]::CtrlTap([byte]0x41)
+        if (-not (Test-ProbeRenameFocus $Hwnd)) { return $null }
+        [HostProbe]::CtrlTap([byte]0x43)
+        Start-Sleep -Milliseconds 300
+        if (-not (Test-ProbeRenameFocus $Hwnd)) { return $null }
+        $text = Get-Clipboard -Raw -ErrorAction Stop
+        if ($null -eq $text -or $text -eq $sentinel) { return $null }
+        return [string]$text
     } catch { return $null }
+    finally {
+        # This clipboard is deliberately synthetic and belongs to the CI fixture.
+        try { Set-Clipboard -Value 'qingyan-smoke-probe' -ErrorAction Stop } catch {}
+    }
 }
 # Explorer F2 rename probe (real shell host). Typing starts only
 # after the rename Edit is proven focused with the probe file name
@@ -1238,19 +1293,11 @@ try {
                     [HostProbe]::Tap([byte]0x71) # F2 rename (synthetic)
                     Start-Sleep -Seconds 1
                     $focused = Get-FocusedElementSafe
-                    $beforeRename = Get-ElementValue $focused
-                    Write-Host "SMOKE INFO: Explorer F2 attempt $attempt focused=$(Format-ElementInfo $focused)"
-                    # Real focus here is UIRenameTextElement
-                    # (ControlType.Pane) on current Windows, not
-                    # Edit (install #10): accept Edit, or that
-                    # exact rename element class, only with
-                    # keyboard focus and the probe name as value.
-                    $isRenameField = ($null -ne $focused -and $focused.Current.HasKeyboardFocus -and
-                        ($focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -or
-                         ($focused.Current.ControlType -eq [System.Windows.Automation.ControlType]::Pane -and
-                          $focused.Current.ClassName -eq 'UIRenameTextElement')))
-                    if ($isRenameField -and
-                        $null -ne $beforeRename -and $beforeRename.Contains('probe')) {
+                    $isRenameField = Test-ProbeRenameFocus $explorerHwnd
+                    $beforeRename = if ($isRenameField) { Read-ProbeRenameText $explorerHwnd } else { $null }
+                    $baselineMatches = ($beforeRename -eq 'probe' -or $beforeRename -eq 'probe.txt')
+                    Write-Host "SMOKE INFO: Explorer F2 attempt $attempt focused=$(Format-ElementInfo $focused) renameFocused=$isRenameField baselineMatches=$baselineMatches"
+                    if ($isRenameField -and $baselineMatches -and (Test-ProbeRenameFocus $explorerHwnd)) {
                         $renameReady = $true
                         break
                     }
@@ -1258,15 +1305,18 @@ try {
                     Start-Sleep -Milliseconds 500
                 }
                 if (-not $renameReady) {
-                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename field (Edit or UIRenameTextElement Pane) with probe name never took focus; typing NOT attempted, NOT verified'
+                    Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename field or exact synthetic baseline not proven; typing NOT attempted, NOT verified'
                 } else {
+                    [HostProbe]::CtrlTap([byte]0x41)
+                    if (-not (Test-ProbeRenameFocus $explorerHwnd)) { throw 'rename focus lost before synthetic keys' }
                     Type-NihaoCommit
-                    $focusedAfter = Get-FocusedElementSafe
-                    $afterRename = Get-ElementValue $focusedAfter
+                    $afterRename = Read-ProbeRenameText $explorerHwnd
                     $stillActive = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
                     $fgAfter = ([HostProbe]::GetForegroundWindow() -eq $explorerHwnd)
-                    Write-Host "SMOKE INFO: Explorer F2 after typing focused=$(Format-ElementInfo $focusedAfter) profileActive=$stillActive foreground=$fgAfter"
-                    if ($null -ne $afterRename -and $afterRename.Contains($expectNihao) -and $stillActive -and $fgAfter) {
+                    $renameFocusedAfter = Test-ProbeRenameFocus $explorerHwnd
+                    $exactRename = ($afterRename -eq $expectNihao -or $afterRename -eq ($expectNihao + '.txt'))
+                    Write-Host "SMOKE INFO: Explorer F2 after typing exact=$exactRename readOk=$($null -ne $afterRename) renameFocused=$renameFocusedAfter profileActive=$stillActive foreground=$fgAfter"
+                    if ($exactRename -and $stillActive -and $fgAfter -and $renameFocusedAfter) {
                         Write-Host 'SMOKE OK: Explorer F2 rename field committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
                     } else {
                         Write-Host 'SMOKE UNVERIFIED: Explorer F2 rename readback/profile/foreground check did not prove committed candidate text'
@@ -1288,123 +1338,79 @@ try {
         [void][WinProbe]::PostMessageW($explorerHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) # WM_CLOSE
     }
 }
-# Win+R Run dialog probe (real shell host). The dialog's combo Edit
-# is focused through UIA and proven focused with an empty baseline
-# before typing; focus on the combo box shell alone is not typing
-# evidence. Esc closes, never Enter (nothing is run).
+# Win+R Run dialog: require the real foreground Run window, not an
+# arbitrary #32770 dialog, and a real focused native Edit belonging
+# to it. Bounded WM_GETTEXT avoids UIA ValuePattern/object[] failures.
+# Never press Enter; the probe must not execute anything.
 $runHwnd = [IntPtr]::Zero
+$runTitleZh = ([string][char]0x8FD0) + [char]0x884C
 try {
     [HostProbe]::WinR()
     $deadline = (Get-Date).AddSeconds(10)
     do {
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 400
+        $front = [HostProbe]::GetForegroundWindow()
         foreach ($w in [WinProbe]::AllTop()) {
             $parts = $w -split '\|', 3
-            if ($parts.Count -eq 3 -and $parts[1] -eq '#32770') {
-                $runHwnd = [IntPtr][int64]$parts[0]
+            if ($parts.Count -eq 3 -and $parts[1] -eq '#32770' -and
+                ($parts[2] -eq 'Run' -or $parts[2] -eq $runTitleZh) -and
+                [IntPtr][int64]$parts[0] -eq $front) {
+                $candidatePid = [HostProbe]::PidOf($front)
+                $owner = Get-Process -Id $candidatePid -ErrorAction SilentlyContinue
+                if ($null -ne $owner -and $owner.ProcessName -eq 'explorer') { $runHwnd = $front; break }
             }
         }
     } while ($runHwnd -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline)
     if ($runHwnd -eq [IntPtr]::Zero) {
-        Write-Host 'SMOKE UNVERIFIED: Run dialog (#32770) not observed after Win+R; typing NOT verified'
+        Write-Host 'SMOKE UNVERIFIED: foreground Run dialog title/class/owner not proven; no typing or focus-stealing attempted'
     } else {
-        Write-Host "SMOKE INFO: Run dialog hwnd=$runHwnd ownerPid=$([HostProbe]::PidOf($runHwnd))"
-        [void][HostProbe]::SetForegroundWindow($runHwnd)
-        Start-Sleep -Milliseconds 500
-        $fgOk = ([HostProbe]::GetForegroundWindow() -eq $runHwnd)
-        Write-Host "SMOKE INFO: Run dialog foreground=$fgOk focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
         $activateHr = 0
         $prevProfile = [HostProbe]::ActivateAndVerify($Clsid, $ProfileGuid, [uint16]0x0804, [ref]$activateHr)
-        if (-not $fgOk) {
-            Write-Host 'SMOKE UNVERIFIED: Run dialog did not take foreground; typing NOT verified'
-            [HostProbe]::Tap([byte]0x1B)
-        } elseif ($null -eq $prevProfile) {
-            Write-Host ("SMOKE UNVERIFIED: profile activation for Win+R probe failed hr=0x{0:X8}" -f $activateHr)
-            [HostProbe]::Tap([byte]0x1B)
+        if ($null -eq $prevProfile) {
+            Write-Host 'SMOKE UNVERIFIED: candidate profile activation failed for verified Run dialog'
         } else {
             try {
-                Add-UiaTypes
-                # The Run dialog combo may expose no Edit
-                # descendant at all (install #10): candidates are
-                # Edit and ComboBox descendants, plus the already
-                # focused element when it carries a readable value.
-                $edits = @(Get-DescendantsByType $runHwnd ([System.Windows.Automation.ControlType]::Edit)) +
-                         @(Get-DescendantsByType $runHwnd ([System.Windows.Automation.ControlType]::ComboBox))
-                Write-Host "SMOKE INFO: Run dialog Edit/ComboBox descendants=$($edits.Count)"
-                foreach ($e in $edits) { Write-Host "SMOKE INFO: Run dialog edit candidate $(Format-ElementInfo $e)" }
-                $runEdit = $null
-                foreach ($cand in $edits) {
-                    try { $cand.SetFocus() } catch { Write-Host "SMOKE INFO: Run candidate SetFocus failed: $(Format-ProbeError $_)" }
-                    Start-Sleep -Milliseconds 500
-                    $candFocused = Get-FocusedElementSafe
-                    # After SetFocus the real text element may be
-                    # a child Edit of the combo: prefer the focused
-                    # element itself when it has a readable value.
-                    if ($null -ne $candFocused -and $candFocused.Current.HasKeyboardFocus -and
-                        $null -ne (Get-ElementValue $candFocused)) {
-                        $runEdit = $candFocused
-                        break
-                    }
-                    if ($cand.Current.HasKeyboardFocus -and $null -ne (Get-ElementValue $cand)) {
-                        $runEdit = $cand
-                        break
-                    }
+                $editHwnd = [IntPtr]::Zero
+                $beforeRun = $null
+                $readOk = [HostProbe]::TryFocusedNativeEditText($runHwnd, [ref]$editHwnd, [ref]$beforeRun)
+                if ($readOk -and $null -ne $beforeRun -and $beforeRun.Length -gt 0) {
+                    [HostProbe]::CtrlTap([byte]0x41)
+                    [HostProbe]::Tap([byte]0x2E)
+                    Start-Sleep -Milliseconds 350
+                    $checkHwnd = [IntPtr]::Zero
+                    $readOk = [HostProbe]::TryFocusedNativeEditText($runHwnd, [ref]$checkHwnd, [ref]$beforeRun) -and $checkHwnd -eq $editHwnd
                 }
-                if ($null -eq $runEdit) {
-                    $alreadyFocused = Get-FocusedElementSafe
-                    if ($null -ne $alreadyFocused -and $alreadyFocused.Current.HasKeyboardFocus -and
-                        $null -ne (Get-ElementValue $alreadyFocused)) {
-                        $runEdit = $alreadyFocused
-                    }
-                }
-                if ($null -eq $runEdit) {
-                    Write-Host 'SMOKE UNVERIFIED: Run dialog has no focusable Edit/ComboBox with readable value; typing NOT attempted, NOT verified'
+                $baselineEmpty = ($readOk -and $null -ne $beforeRun -and $beforeRun.Length -eq 0)
+                Write-Host "SMOKE INFO: Win+R verified native Edit readOk=$readOk baselineEmpty=$baselineEmpty"
+                if (-not $baselineEmpty -or -not [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)) {
+                    Write-Host 'SMOKE UNVERIFIED: Win+R exact focused Edit baseline/profile not proven; typing NOT attempted'
                 } else {
-                    $focused = Get-FocusedElementSafe
-                    $editFocused = ($runEdit.Current.HasKeyboardFocus -and
-                        $null -ne (Get-ElementValue $runEdit))
-                    Write-Host "SMOKE INFO: Run dialog after SetFocus editFocused=$editFocused focused=$(Format-ElementInfo $focused)"
-                    if (-not $editFocused) {
-                        Write-Host 'SMOKE UNVERIFIED: Run dialog text element did not take keyboard focus; typing NOT attempted, NOT verified'
+                    Type-NihaoCommit
+                    $afterHwnd = [IntPtr]::Zero
+                    $afterRun = $null
+                    $afterOk = [HostProbe]::TryFocusedNativeEditText($runHwnd, [ref]$afterHwnd, [ref]$afterRun)
+                    $sameEdit = ($afterOk -and $afterHwnd -eq $editHwnd)
+                    $stillActive = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
+                    $exactRun = ($sameEdit -and $afterRun -eq $expectNihao)
+                    Write-Host "SMOKE INFO: Win+R after typing readOk=$afterOk sameEdit=$sameEdit exact=$exactRun profileActive=$stillActive"
+                    if ($exactRun -and $stillActive) {
+                        Write-Host 'SMOKE OK: Win+R Run dialog committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
                     } else {
-                        $beforeRun = Get-ElementValue $runEdit
-                        if ($null -ne $beforeRun -and $beforeRun.Length -gt 0) {
-                            # Prefilled history text is not a baseline:
-                            # clear it inside the dialog (Esc still
-                            # cancels, nothing runs) and re-read.
-                            [HostProbe]::CtrlTap([byte]0x41) # Ctrl+A
-                            Start-Sleep -Milliseconds 300
-                            [HostProbe]::Tap([byte]0x2E) # Delete
-                            Start-Sleep -Milliseconds 500
-                            $beforeRun = Get-ElementValue $runEdit
-                        }
-                        Write-Host "SMOKE INFO: Win+R baseline value=$(if ($null -eq $beforeRun) { '<null>' } else { "'$beforeRun'" })"
-                        if ($null -eq $beforeRun -or $beforeRun.Length -ne 0) {
-                            Write-Host 'SMOKE UNVERIFIED: Win+R baseline not empty/readable; typing NOT attempted, NOT verified'
-                        } else {
-                            Type-NihaoCommit
-                            $afterRun = Get-ElementValue $runEdit
-                            $stillActive = [HostProbe]::VerifyActive($Clsid, $ProfileGuid, [uint16]0x0804)
-                            $fgAfter = ([HostProbe]::GetForegroundWindow() -eq $runHwnd)
-                            Write-Host "SMOKE INFO: Win+R after typing value=$(if ($null -eq $afterRun) { '<null>' } else { "'$afterRun'" }) profileActive=$stillActive foreground=$fgAfter focused=$(Format-ElementInfo (Get-FocusedElementSafe))"
-                            if ($null -ne $afterRun -and $afterRun.Trim() -eq $expectNihao -and $stillActive -and $fgAfter) {
-                                Write-Host 'SMOKE OK: Win+R Run dialog committed expected candidate text under verified candidate profile (synthetic keys; not physical-key evidence)'
-                            } else {
-                                Write-Host 'SMOKE UNVERIFIED: Win+R Run dialog readback/profile/foreground check did not prove exact committed candidate text'
-                            }
-                        }
+                        Write-Host 'SMOKE UNVERIFIED: Run dialog exact native edit commit not proven'
                     }
                 }
             } finally {
-                [HostProbe]::Tap([byte]0x1B) # Esc closes Run, never Enter
-                Start-Sleep -Milliseconds 500
                 [HostProbe]::RestoreProfile($prevProfile)
             }
         }
     }
 } catch {
-    Write-Host "SMOKE UNVERIFIED: Win+R probe failed: $(Format-ProbeError $_)"
-    try { [HostProbe]::Tap([byte]0x1B) } catch {}
+    Write-Host 'SMOKE UNVERIFIED: Win+R native Edit probe failed'
+} finally {
+    if ($runHwnd -ne [IntPtr]::Zero -and [HostProbe]::GetForegroundWindow() -eq $runHwnd) {
+        [HostProbe]::Tap([byte]0x1B)
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 # 5f) Dual-trigger real-host probe (#7 B01/B18): Edge ordinary text
