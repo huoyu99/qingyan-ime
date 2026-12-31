@@ -258,13 +258,16 @@ pub struct Router {
     /// `configure_voice`，那样永远相等、热更新恒早退。
     applied_voice: Option<VoiceConfig>,
 
-    /// 鼠标段开录时前台应用的进程号：录音中每拍比对，切走就作废
-    /// （切到没青简会话的应用时没有任何消息报来，只能自己盯）。
+    /// 触发按下时前台应用的进程号：鼠标段录音中与原因提示
+    /// 显示期间每拍比对，切走就作废 / 清提示（切到没青简
+    /// 会话的应用时没有任何消息报来，只能自己盯）。
     voice_mouse_foreground_pid: Option<u32>,
 
-    /// 语音不可用 / 没开始成时浮窗短暂显示的原因（文字、显示到何时）：
-    /// 键盘触发没反馈用户只会以为坏了；右键路靠门控关着出菜单反馈。
-    voice_notice: Option<(String, Instant)>,
+    /// 语音不可用 / 没开始成 / 异步失败时浮窗短暂显示的原因，
+    /// 绑定原会话与字段代次（会话、代次、文字、显示到何时）：
+    /// 切私密 / 未知 / 新代次 / 其他应用、失焦后立刻清除，
+    /// 绝不把旧字段的原因提示摆到新字段上（见 `dispatch::voice`）。
+    voice_notice: Option<(SessionId, u64, String, Instant)>,
 }
 
 impl Router {
@@ -413,6 +416,9 @@ impl Router {
     /// 处理一条消息；`None` 表示不用回话。到点顺带把学习数据落盘。
     pub fn handle(&mut self, message: ClientMessage) -> Option<ServerMessage> {
         let response = self.traced(message);
+        // 这条消息可能刚把字段切到私密 / 未知 / 新代次 / 其他
+        // 应用：绑定原会话代次的原因提示当场清，不等下一拍。
+        self.prune_voice_notice();
         // 会话 / 私密 / 模式状态可能刚变，右键长按门控跟着同步。
         self.sync_mouse_gate();
         if self.last_flush.elapsed() >= LEARNING_FLUSH_INTERVAL {

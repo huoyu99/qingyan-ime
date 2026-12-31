@@ -208,6 +208,16 @@ fn atomic_report_accepted(
     )
 }
 
+/// 原因提示浮窗显示多久：与既有三处提示一致（模型缺失 /
+/// 没开始成 / 异步失败），本批只绑会话代次、不改时长。
+const VOICE_NOTICE_TTL: Duration = Duration::from_secs(3);
+
+/// 前台是不是已切离触发时的应用：查不到前台（0）不误判，
+/// 本进程窗口（状态条菜单）不算切走。
+fn foreground_left(start_pid: u32, now_pid: u32, own_pid: u32) -> bool {
+    start_pid != 0 && now_pid != 0 && now_pid != start_pid && now_pid != own_pid
+}
+
 impl Router {
     /// 按 `[voice]` 装配 / 重构造识别方（启动时 main 调、热加载配置变了调，
     /// 仿 `attach_cloud`）。正在进行的一段先作废。右键长按钩子同在这里启停：
@@ -237,9 +247,65 @@ impl Router {
             }
         }
         let _ = self.mouse_hook.drain();
+        // 配置已换：旧配置下的原因提示一并清，别摆到新状态上。
+        self.voice_notice = None;
         self.refresh_voice_prompt();
         self.voice_user_dirs = user.cloned();
         self.sync_mouse_gate();
+    }
+
+    /// 置原因提示，绑定原会话与此刻字段代次：之后切私密 /
+    /// 未知 / 新代次 / 其他应用、失焦，提示立刻作废
+    /// （见 [`Self::voice_notice_current`] 与各清除路径），
+    /// 不把旧字段的原因摆到新字段上。
+    fn set_voice_notice(&mut self, session: SessionId, text: String) {
+        let generation = self
+            .sessions
+            .get(&session)
+            .map_or(0, |info| info.generation);
+        self.voice_notice = Some((session, generation, text, Instant::now() + VOICE_NOTICE_TTL));
+    }
+
+    /// 原因提示现在还成立吗：没过期、原会话还在、字段代次
+    /// 没变、当前字段仍确知普通、青简仍在原会话前台。
+    /// 任一不成立返回 `None`，调用方清掉不显示。
+    fn voice_notice_current(&self) -> Option<&str> {
+        let (owner, generation, text, until) = self.voice_notice.as_ref()?;
+        let current = Instant::now() < *until
+            && self.ime_active
+            && self.mode_session == Some(*owner)
+            && self
+                .sessions
+                .get(owner)
+                .is_some_and(|info| info.generation == *generation)
+            && self.field_class(*owner, None) == FieldClass::Ordinary;
+        current.then_some(text.as_str())
+    }
+
+    /// 清掉这个会话的原因提示（失焦 / 私密 / 会话关闭时调）；
+    /// 别的会话的提示不动。浮窗收起由调用方的刷新负责。
+    fn clear_voice_notice_for(&mut self, session: SessionId) {
+        if self
+            .voice_notice
+            .as_ref()
+            .is_some_and(|(owner, _, _, _)| *owner == session)
+        {
+            self.voice_notice = None;
+        }
+    }
+
+    /// 提示已过期或绑定失效就当场清并收浮窗：每条消息处理
+    /// 后与每拍推进时调，切字段 / 切应用不靠过期兜底。
+    /// 提示仍成立时什么都不做，不扰动锚点等待。
+    pub(super) fn prune_voice_notice(&mut self) {
+        if self.voice_notice.is_some() && self.voice_notice_current().is_none() {
+            tracing::debug!("语音原因提示绑定失效，清除");
+            self.voice_notice = None;
+            if !self.voice.is_active() {
+                self.voice_mouse_foreground_pid = None;
+            }
+            self.refresh_voice_prompt();
+        }
     }
 
     /// 把右键长按门控同步给鼠标钩子：青简是当前输入法、模式会话还在、
@@ -382,9 +448,13 @@ impl Router {
         self.voice_pending = None;
         self.voice_retrigger = None;
         self.voice_prefix = None;
+        // 前台已无青简：原因提示不管绑哪个会话都清、浮窗收起。
+        self.voice_notice = None;
+        self.voice_mouse_foreground_pid = None;
         if !self.voice.is_active() {
             self.voice_trigger = None;
         }
+        self.refresh_voice_prompt();
     }
 
     /// 另一会话报来可编辑焦点 / 模式变化，说明前台已切到别的应用：
@@ -392,6 +462,19 @@ impl Router {
     /// 浮窗停旧锚点、文本整份丢弃。键盘段靠 DLL 失焦发松开收尾，
     /// 不在这里动（双触发连带：两路失焦都收尾，路径不同）。
     pub(super) fn cancel_mouse_voice_if_focus_moved(&mut self, session: SessionId) {
+        // 前台已切到别的会话：旧会话的原因提示先清（双触发同口径，
+        // 不只鼠标段），别把提示留在新应用上。
+        if self
+            .voice_notice
+            .as_ref()
+            .is_some_and(|(owner, _, _, _)| *owner != session)
+        {
+            self.voice_notice = None;
+            if !self.voice.is_active() {
+                self.voice_mouse_foreground_pid = None;
+            }
+            self.refresh_voice_prompt();
+        }
         if self.voice_trigger != Some(VoiceTrigger::Mouse) {
             return;
         }
@@ -448,8 +531,11 @@ impl Router {
         {
             self.voice_field = None;
         }
+        // 失焦会话的原因提示一并清，浮窗不在新焦点处残留。
+        self.clear_voice_notice_for(session);
         if !self.voice.is_active() {
             self.voice_trigger = None;
+            self.voice_mouse_foreground_pid = None;
         }
         self.refresh_voice_prompt();
     }
@@ -490,6 +576,20 @@ impl Router {
                 .voice_prefix
                 .as_ref()
                 .is_some_and(|(owner, _)| *owner == session);
+        // 原因提示绑定原代次：切代次 / 非普通立刻清，哪怕
+        // 此刻没在录音（提示显示期间切私密框最常见）。
+        let notice_stale =
+            self.voice_notice
+                .as_ref()
+                .is_some_and(|(owner, bound_generation, _, _)| {
+                    *owner == session && (*bound_generation != generation || not_ordinary)
+                });
+        if notice_stale {
+            self.voice_notice = None;
+            if !self.voice.is_active() {
+                self.voice_mouse_foreground_pid = None;
+            }
+        }
         if voice_here && (field_changed || not_ordinary) {
             tracing::info!(
                 ?session,
@@ -499,6 +599,8 @@ impl Router {
                 "字段已换或非确知普通，语音段作废"
             );
             self.cancel_voice_focus_lost(session);
+        } else if notice_stale {
+            self.refresh_voice_prompt();
         }
     }
 
@@ -688,12 +790,14 @@ impl Router {
                     active = self.voice.is_active_for(session),
                     "语音浮窗锚点补发"
                 );
-                if self.voice.is_active_for(session)
-                    || self
+                // 迟到锚点只认原会话、绑定仍成立的提示：切字段 /
+                // 切应用后补发不许把旧提示重新摆出来或挪到新处。
+                let notice_here = self.voice_notice_current().is_some()
+                    && self
                         .voice_notice
                         .as_ref()
-                        .is_some_and(|(_, until)| Instant::now() < *until)
-                {
+                        .is_some_and(|(owner, _, _, _)| *owner == session);
+                if self.voice.is_active_for(session) || notice_here {
                     // 锚点补发到了（像样与否都算 DLL 量完了）：结束等待，
                     // 浮窗立刻显示——像样贴光标，不像样 / 没量到用鼠标兜底。
                     self.voice_prompt_anchor_wait = None;
@@ -731,6 +835,15 @@ impl Router {
                     tracing::debug!(?session, ?source, "语音进行中，忽略另一条路的触发按下");
                 }
             } else {
+                // 快速再次长按：旧原因提示先清，新一段开录 / 新
+                // 原因提示随后覆盖，被拒绝也不遗留旧提示。
+                self.voice_notice = None;
+                // 记按下时前台进程：提示显示期间切到无青简应用
+                // 靠它清（鼠标路 advance 已记，键盘路在这里记）。
+                let foreground_pid = self.mouse_hook.foreground_pid();
+                if foreground_pid != 0 {
+                    self.voice_mouse_foreground_pid = Some(foreground_pid);
+                }
                 if rect.is_some() {
                     self.voice_prompt_rect = rect;
                 }
@@ -766,16 +879,18 @@ impl Router {
     /// 文字没变不重画；不在语音中收起。没有锚点（老 DLL 没报 rect 且没组句过）
     /// 就不摆，语音本身不受影响。
     fn refresh_voice_prompt(&mut self) {
+        // 原因提示只显示绑定仍成立的：过期 / 切私密未知 /
+        // 新代次 / 其他应用 / 失焦一律清掉不摆。
+        if self.voice_notice.is_some() && self.voice_notice_current().is_none() {
+            self.voice_notice = None;
+            if !self.voice.is_active() {
+                self.voice_mouse_foreground_pid = None;
+            }
+        }
         let text = self
             .voice
             .prompt_text()
-            .or_else(|| match &self.voice_notice {
-                Some((notice, until)) if Instant::now() < *until => Some(notice.clone()),
-                _ => None,
-            });
-        if text.is_none() {
-            self.voice_notice = None;
-        }
+            .or_else(|| self.voice_notice_current().map(str::to_owned));
         // 右键触发等光标锚点中：浮窗先不摆，录音照常。锚点补发到会清
         // 等待并走到这里立刻显示；超时未到清等待，用鼠标位置兜底显示。
         // 这一段已结束（text 为空）也清等待，别留给下一段。
@@ -914,7 +1029,7 @@ impl Router {
                 unavailable_reason(&self.config.voice, self.voice_user_dirs.as_ref(), false)
             {
                 self.voice.set_status(reason.clone());
-                self.voice_notice = Some((reason, Instant::now() + Duration::from_secs(3)));
+                self.set_voice_notice(session, reason);
                 tracing::info!(
                     ?session,
                     "voice notice set: recognizer unavailable, prompt pending anchor"
@@ -947,7 +1062,7 @@ impl Router {
             // 没开始成（录音开不起来等）：原因浮窗短暂显示，别零反馈。
             if let Some(status) = self.voice.status() {
                 let status = status.to_owned();
-                self.voice_notice = Some((status, Instant::now() + Duration::from_secs(3)));
+                self.set_voice_notice(session, status);
                 self.voice_prompt_anchor_wait = Some(Instant::now());
                 tracing::info!(
                     ?session,
@@ -1031,25 +1146,40 @@ impl Router {
                 }
             }
         }
-        // 鼠标段录音中前台切走（Alt+Tab 到别的应用）：立刻作废收浮窗。
-        // 另一应用的 SyncMode / ModeChanged 也会取消，但切到没青简
-        // 会话的应用时没人报消息（真机：第一次切浮窗不消失），靠这里盯。
+        // 鼠标段录音中 / 原因提示显示期间前台切走（Alt+Tab 到
+        // 别的应用）：立刻作废 / 清提示收浮窗。另一应用的
+        // SyncMode / ModeChanged 也会取消，但切到没青简会话的
+        // 应用时没人报消息（真机：第一次切浮窗不消失），靠这里盯。
         // 本进程窗口（状态条菜单）不算切走；查不到前台（0）不误杀。
-        if self.voice_trigger == Some(VoiceTrigger::Mouse)
-            && let Some(owner) = self.voice.active_session()
+        // 键盘段录音不走这里（DLL 失焦松开收尾），提示期双路同盯。
+        let foreground_owner = if self.voice_trigger == Some(VoiceTrigger::Mouse) {
+            self.voice.active_session()
+        } else if self.voice_notice_current().is_some() {
+            self.voice_notice.as_ref().map(|(owner, _, _, _)| *owner)
+        } else {
+            None
+        };
+        if let Some(owner) = foreground_owner
             && let Some(start_pid) = self.voice_mouse_foreground_pid
-            && start_pid != 0
+            && foreground_left(
+                start_pid,
+                self.mouse_hook.foreground_pid(),
+                std::process::id(),
+            )
         {
-            let now_pid = self.mouse_hook.foreground_pid();
-            if now_pid != 0 && now_pid != start_pid && now_pid != std::process::id() {
-                tracing::info!(?owner, start_pid, now_pid, "前台切走，鼠标语音段作废");
+            tracing::info!(?owner, start_pid, "前台切走，语音段 / 原因提示作废");
+            if self.voice.is_active_for(owner) {
                 self.cancel_voice_focus_lost(owner);
-                self.voice_trigger = None;
-                self.voice_mouse_foreground_pid = None;
-                self.refresh_voice_prompt();
-                self.sync_mouse_gate();
+            } else {
+                self.clear_voice_notice_for(owner);
             }
+            self.voice_trigger = None;
+            self.voice_mouse_foreground_pid = None;
+            self.refresh_voice_prompt();
+            self.sync_mouse_gate();
         }
+        // 提示绑定失效 / 过期每拍清，不靠消息到达。
+        self.prune_voice_notice();
         let Some(outcome) = self.voice.advance() else {
             // 还在说话 / 等结果：Partial 变了就刷新浮窗。
             self.refresh_voice_prompt();
@@ -1060,7 +1190,8 @@ impl Router {
         // 锚点清掉——异步录音错误在锚点等待内到达时，原因
         // 提示没锚点可摆，用户零反馈（B18）。
         self.voice_trigger = None;
-        self.voice_mouse_foreground_pid = None;
+        // 前台进程号先留着：Failed 转原因提示后靠它盯切应用，
+        // Final / 无提示在下面清掉。
         match outcome {
             VoiceOutcome::Final { session, text } => {
                 let prefix = self.take_voice_prefix(session);
@@ -1100,7 +1231,7 @@ impl Router {
                         .status()
                         .map(str::to_owned)
                         .unwrap_or_else(|| "语音输入失败，请重试".to_owned());
-                    self.voice_notice = Some((status, Instant::now() + Duration::from_secs(3)));
+                    self.set_voice_notice(session, status);
                     tracing::info!(?session, "voice notice set: segment failed");
                 }
             }
@@ -1145,6 +1276,9 @@ impl Router {
             }
             self.refresh_voice_prompt();
         }
+        if !self.voice.is_active() && self.voice_notice.is_none() {
+            self.voice_mouse_foreground_pid = None;
+        }
     }
 
     /// 作废这个会话的语音（私密变真、会话关闭时调）。
@@ -1173,8 +1307,11 @@ impl Router {
             self.voice_retrigger = None;
         }
         self.voice.cancel_for(session);
+        // 私密 / 会话关闭：该会话原因提示一并清，不残留浮窗。
+        self.clear_voice_notice_for(session);
         if !self.voice.is_active() {
             self.voice_trigger = None;
+            self.voice_mouse_foreground_pid = None;
         }
         self.refresh_voice_prompt();
         if self
@@ -1366,6 +1503,32 @@ mod tests {
             _events: std::sync::mpsc::SyncSender<crate::voice::RecordEvent>,
         ) -> Result<(), String> {
             Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    /// 录音异步报错：start 成功后立刻发 RecordEvent::Error，
+    /// 模拟麦克风被占用 / 设备拔掉的实际 recorder Error。
+    struct ErrorRecorder;
+    impl crate::voice::Recorder for ErrorRecorder {
+        fn start(
+            &mut self,
+            events: std::sync::mpsc::SyncSender<crate::voice::RecordEvent>,
+        ) -> Result<(), String> {
+            let _ = events.send(crate::voice::RecordEvent::Error("麦克风被占用".to_owned()));
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    /// 录音同步起不来：start 直接 Err，走没开始成提示。
+    struct StartFailRecorder;
+    impl crate::voice::Recorder for StartFailRecorder {
+        fn start(
+            &mut self,
+            _events: std::sync::mpsc::SyncSender<crate::voice::RecordEvent>,
+        ) -> Result<(), String> {
+            Err("没有录音设备".to_owned())
         }
         fn stop(&mut self) {}
     }
@@ -1829,10 +1992,15 @@ mod tests {
             assert!(router.voice_notice.is_none(), "{source:?}");
             router.advance_voice();
             assert!(!router.voice_active(), "{source:?}");
-            let (notice, until) = router
+            let (owner, generation, notice, until) = router
                 .voice_notice
                 .clone()
                 .unwrap_or_else(|| panic!("{source:?} Failed 应置原因 notice"));
+            assert_eq!(
+                (owner, generation),
+                (session, 1),
+                "{source:?} 绑定原会话代次"
+            );
             assert!(!notice.is_empty(), "{source:?}");
             assert!(until > Instant::now(), "{source:?} notice 应未过期");
         }
@@ -1852,6 +2020,195 @@ mod tests {
                 assert!(router.voice_notice.is_none(), "{grade:?} {source:?}");
             }
         }
+    }
+
+    /// 普通字段异步失败后已显示原因提示的路由器（绑定 gen1）。
+    fn router_with_shown_notice() -> (Router, SessionId) {
+        let (mut router, session) = router_with("chrome.exe");
+        router.voice.set_transcriber(Box::new(ErrorTranscriber));
+        router.voice.set_recorder(Box::new(OkRecorder));
+        let rect = ScreenRect {
+            left: 100,
+            top: 100,
+            right: 100,
+            bottom: 120,
+        };
+        router.handle_voice_key(session, true, Some(rect), false, VoiceTrigger::Keyboard);
+        assert!(router.voice_active());
+        router.advance_voice();
+        assert!(router.voice_notice.is_some());
+        // 锚点等待结束即显示（真机靠补发 / 超时，测试直接清等待）。
+        router.voice_prompt_anchor_wait = None;
+        router.refresh_voice_prompt();
+        assert!(router.voice_prompt_shown.is_some(), "提示应已显示");
+        (router, session)
+    }
+
+    #[test]
+    fn recorder_error_injection_sets_bound_notice() {
+        // 实际 recorder Error（异步事件）与同步 start Err：
+        // 都必须转绑定原会话代次的原因提示，不零反馈。
+        for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
+            let (mut router, session) = router_with("chrome.exe");
+            router.voice.set_recorder(Box::new(ErrorRecorder));
+            router.handle_voice_key(session, true, None, false, source);
+            assert!(router.voice_active(), "{source:?} 应先开录");
+            router.advance_voice();
+            assert!(!router.voice_active(), "{source:?}");
+            let (owner, generation, notice, _) = router
+                .voice_notice
+                .clone()
+                .expect("recorder Error 应置提示");
+            assert_eq!((owner, generation), (session, 1), "{source:?}");
+            assert!(notice.contains("麦克风被占用"), "{source:?} {notice}");
+        }
+        let (mut router, session) = router_with("chrome.exe");
+        router.voice.set_recorder(Box::new(StartFailRecorder));
+        router.handle_voice_key(session, true, None, false, VoiceTrigger::Keyboard);
+        assert!(!router.voice_active());
+        let (owner, generation, notice, _) =
+            router.voice_notice.clone().expect("start Err 应置提示");
+        assert_eq!((owner, generation), (session, 1));
+        assert!(notice.contains("没有录音设备"), "{notice}");
+    }
+
+    #[test]
+    fn shown_notice_clears_on_private_unknown_and_new_generation() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+        // 已显示后切 Private / Unknown / 新代次普通：提示当场清、浮窗收。
+        for (grade, generation) in [
+            (FieldGrade::Private, 1),
+            (FieldGrade::Unknown, 1),
+            (FieldGrade::Ordinary, 2),
+        ] {
+            let (mut router, session) = router_with_shown_notice();
+            let _ = router.handle(ClientMessage::SyncMode {
+                session,
+                editable: grade == FieldGrade::Ordinary,
+                grade,
+                generation,
+            });
+            assert!(router.voice_notice.is_none(), "{grade:?}/{generation}");
+            assert!(
+                router.voice_prompt_shown.is_none(),
+                "{grade:?}/{generation}"
+            );
+        }
+        // 同代次普通重复上报：提示保留到过期，不误清。
+        let (mut router, session) = router_with_shown_notice();
+        let _ = router.handle(ClientMessage::SyncMode {
+            session,
+            editable: true,
+            grade: FieldGrade::Ordinary,
+            generation: 1,
+        });
+        assert!(router.voice_notice.is_some());
+        assert!(router.voice_prompt_shown.is_some());
+    }
+
+    #[test]
+    fn shown_notice_clears_on_focus_loss_close_and_other_app() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+        // 失焦（Commit）/ 会话关闭：提示清、浮窗收。
+        let (mut router, session) = router_with_shown_notice();
+        let _ = router.handle(ClientMessage::Commit { session });
+        assert!(router.voice_notice.is_none());
+        assert!(router.voice_prompt_shown.is_none());
+        let (mut router, session) = router_with_shown_notice();
+        let _ = router.handle(ClientMessage::CloseSession { session });
+        assert!(router.voice_notice.is_none());
+        assert!(router.voice_prompt_shown.is_none());
+        // 私密翻转（Privacy 消息）：提示清。
+        let (mut router, session) = router_with_shown_notice();
+        let _ = router.handle(ClientMessage::Privacy {
+            session,
+            private: true,
+        });
+        assert!(router.voice_notice.is_none());
+        assert!(router.voice_prompt_shown.is_none());
+        // 切其他应用：另一会话普通 SyncMode 抢占模式会话，旧提示清。
+        let (mut router, session) = router_with_shown_notice();
+        let other = SessionId(2);
+        router.sessions.insert(
+            other,
+            super::super::session::SessionInfo {
+                app: Some("Notepad.exe".to_owned()),
+                private: false,
+                english: None,
+                vietnamese: None,
+                editable: Some(Instant::now()),
+                editable_false_streak: 0,
+                protocol: 0,
+                grade: FieldGrade::Ordinary,
+                generation: 1,
+            },
+        );
+        let _ = router.handle(ClientMessage::SyncMode {
+            session: other,
+            editable: true,
+            grade: FieldGrade::Ordinary,
+            generation: 1,
+        });
+        assert_eq!(router.mode_session, Some(other));
+        assert!(router.voice_notice.is_none());
+        assert!(router.voice_prompt_shown.is_none());
+        let _ = session;
+    }
+
+    #[test]
+    fn late_anchor_and_quick_retrigger_do_not_revive_notice() {
+        use qingjian_platform::protocol::{ClientMessage, FieldGrade};
+        let rect = ScreenRect {
+            left: 300,
+            top: 300,
+            right: 300,
+            bottom: 320,
+        };
+        // 切新代次后迟到锚点补发：不重摆旧提示、不挪锚点。
+        let (mut router, session) = router_with_shown_notice();
+        let shown_rect = router.voice_prompt_rect;
+        let _ = router.handle(ClientMessage::SyncMode {
+            session,
+            editable: true,
+            grade: FieldGrade::Ordinary,
+            generation: 2,
+        });
+        assert!(router.voice_notice.is_none());
+        router.handle_voice_key(session, true, Some(rect), true, VoiceTrigger::Keyboard);
+        assert!(router.voice_notice.is_none());
+        assert!(router.voice_prompt_shown.is_none());
+        assert_ne!(router.voice_prompt_rect, Some(rect));
+        let _ = shown_rect;
+        // 别会话的迟到锚点不挪本会话提示锚点、不清等待。
+        let (mut router, _session) = router_with_shown_notice();
+        router.voice_prompt_anchor_wait = Some(Instant::now());
+        let before = router.voice_prompt_rect;
+        router.handle_voice_key(SessionId(9), true, Some(rect), true, VoiceTrigger::Keyboard);
+        assert_eq!(router.voice_prompt_rect, before);
+        assert!(router.voice_prompt_anchor_wait.is_some());
+        assert!(router.voice_notice.is_some());
+        // 快速再次长按：旧提示清，新段开录不遗留。
+        let (mut router, session) = router_with_shown_notice();
+        router.voice.set_transcriber(Box::new(AvailableTranscriber));
+        router.handle_voice_key(session, true, Some(rect), false, VoiceTrigger::Keyboard);
+        assert!(router.voice_active());
+        assert!(router.voice_notice.is_none());
+        // 快速再按被私密拒绝：旧提示不遗留、无新提示。
+        let (mut router, session) = router_with_shown_notice();
+        router.sessions.get_mut(&session).unwrap().grade = FieldGrade::Private;
+        router.handle_voice_key(session, true, Some(rect), false, VoiceTrigger::Keyboard);
+        assert!(!router.voice_active());
+        assert!(router.voice_notice.is_none());
+        assert!(router.voice_prompt_shown.is_none());
+    }
+
+    #[test]
+    fn foreground_left_only_on_real_switch() {
+        assert!(foreground_left(10, 20, 99));
+        assert!(!foreground_left(10, 10, 99));
+        assert!(!foreground_left(0, 20, 99));
+        assert!(!foreground_left(10, 0, 99));
+        assert!(!foreground_left(10, 99, 99));
     }
 
     // ---- B18 原子触发：按下同条携带等级 / 代次有序落报 ----
