@@ -798,18 +798,12 @@ public static class HostProbe {
     [DllImport("ole32.dll")] static extern void CoUninitialize();
     [DllImport("ole32.dll")] static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint ctx, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
 
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr buffer, uint size, out uint needed);
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
-    public static uint WindowOwnerPid(IntPtr hwnd) {
-        uint pid;
-        GetWindowThreadProcessId(hwnd, out pid);
-        return pid;
-    }
     // Read-only TOKEN_QUERY. No privilege change; -1 means unknown.
     public static int IntegrityRid(uint pid) {
         IntPtr process = OpenProcess(0x1000, false, pid);
@@ -1028,7 +1022,7 @@ public static class HostProbe {
                             # failure locatable (a bare 'Value cannot
                             # be null' proved nothing either way).
                             $stage = 'before-kill'
-                            $recoveryOwnerPid = [HostProbe]::WindowOwnerPid($notepad.MainWindowHandle)
+                            $recoveryOwnerPid = [HostProbe]::PidOf($notepad.MainWindowHandle)
                             $recoverySnap = Get-DiagnosticLogSnapshot
                             $hostRid = [HostProbe]::IntegrityRid($recoveryOwnerPid)
                             $scriptRid = [HostProbe]::IntegrityRid([uint32]$PID)
@@ -1110,6 +1104,9 @@ public static class HostProbe {
         Stop-Process -Id $notepad.Id -Force -ErrorAction SilentlyContinue
     }
 }
+
+# A compilation error in our own helper is not a host-availability issue.
+if (-not ('HostProbe' -as [type])) { throw 'SMOKE FAIL: required HostProbe did not compile' }
 
 # 5e) System-host probes: Explorer F2 rename and Win+R Run dialog.
 # Both are real shell hosts where the candidate profile must type and
