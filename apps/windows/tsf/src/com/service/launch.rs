@@ -49,14 +49,10 @@ const INSTALLER_MUTEX: windows::core::PCWSTR = w!("Global\\QingjianInstaller");
 
 /// 普通桌面应用的完整性级别 RID（UAC 未提升的用户进程）。
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
-/// 管理员提升的用户进程 RID：仍是交互桌面上的用户应用，Server 被杀后应能自拉起
-/// （GitHub runner / 管理员 Notepad 即此级）。SYSTEM（0x4000，含安全桌面）与
-/// Low/AppContainer（0x1000 及以下）仍拒绝。
-const HIGH_INTEGRITY_RID: u32 = 0x3000;
-
-/// 该完整性 RID 是否允许拉起 Server（纯判定，便于单测）。
-fn integrity_allows_launch(rid: u32) -> bool {
-    rid == MEDIUM_INTEGRITY_RID || rid == HIGH_INTEGRITY_RID
+/// 该完整性 RID 是否允许拉起 Server（纯判定，便于单测）：仅 Medium 最小权限门，
+/// High（0x3000）/ Low（0x1000）/ SYSTEM（0x4000）/ 未知一律拒绝。
+fn integrity_allows_launch(rid: Option<u32>) -> bool {
+    rid == Some(MEDIUM_INTEGRITY_RID)
 }
 
 /// 上次尝试拉起的时间；本进程内所有文本服务实例共用。
@@ -79,14 +75,12 @@ pub(super) fn launch_server() -> LaunchOutcome {
     if !cooldown_passed() {
         return LaunchOutcome::InFlight;
     }
-    match host_integrity_rid() {
-        Some(rid) if integrity_allows_launch(rid) => {}
-        other => {
-            log(&format!(
-                "宿主完整性级别不允许拉起 Server（rid={other:?}），不拉起"
-            ));
-            return LaunchOutcome::Refused;
-        }
+    let rid = host_integrity_rid();
+    if !integrity_allows_launch(rid) {
+        log(&format!(
+            "宿主进程不是普通桌面应用（rid={rid:?}），不拉起 Server"
+        ));
+        return LaunchOutcome::Refused;
     }
     if installer_running() {
         log("安装程序正在运行，不拉起 Server");
@@ -243,12 +237,13 @@ mod tests {
     use super::{integrity_allows_launch, server_exe_path};
 
     #[test]
-    fn integrity_gate_allows_medium_and_high_only() {
-        assert!(integrity_allows_launch(0x2000));
-        assert!(integrity_allows_launch(0x3000));
-        assert!(!integrity_allows_launch(0x1000));
-        assert!(!integrity_allows_launch(0x4000));
-        assert!(!integrity_allows_launch(0));
+    fn integrity_gate_allows_medium_only() {
+        assert!(integrity_allows_launch(Some(0x2000)));
+        assert!(!integrity_allows_launch(Some(0x3000)));
+        assert!(!integrity_allows_launch(Some(0x1000)));
+        assert!(!integrity_allows_launch(Some(0x4000)));
+        assert!(!integrity_allows_launch(Some(0)));
+        assert!(!integrity_allows_launch(None));
     }
 
     #[test]
