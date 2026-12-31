@@ -388,3 +388,5 @@ begin
     end;
   end;
 end;
+
+// installer fix same-SHA three-evidence trigger
