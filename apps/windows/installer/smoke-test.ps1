@@ -2054,6 +2054,79 @@ function Invoke-ModelTriggerLeg([IntPtr]$Hwnd, [uint32]$ServerPid, [uint32]$Owne
     return @{ Seen = ($seenSamples -gt 0); Sustained = $sustained; Cleared = $cleared;
               LenBefore = $lenBefore; LenAfter = $lenAfter }
 }
+
+# A visible failure notice is a different state from an active recording.
+# Switch while it is still visible, not after its normal 3s expiry.
+# Stage logs record UI timing separately from the actual Failed event and
+# field grade/epoch. A missing positive or unproven focus is UNVERIFIED.
+function Invoke-NoticeFieldSwitch([IntPtr]$Hwnd, [uint32]$ServerPid, [uint32]$OwnerPid,
+                                  [string]$TargetName, [bool]$ExpectPassword) {
+    $stage = "model-notice-switch-$TargetName"
+    $snap = Get-DiagnosticLogSnapshot
+    $held = $false
+    try {
+        if (-not (Wait-PromptState $ServerPid $false 6000)) {
+            throw 'notice switch baseline not clean'
+        }
+        $ordinary = Get-ElementByName $Hwnd 'qingyan-text'
+        $target = Get-ElementByName $Hwnd $TargetName
+        if ($null -eq $ordinary -or $null -eq $target) { throw 'fixture fields not found' }
+        $pt = $ordinary.GetClickablePoint()
+        [DualProbe]::LeftClickAt([int]$pt.X, [int]$pt.Y)
+        $focus = Get-FocusedElementSafe
+        if ($null -eq $focus -or $focus.Current.Name -ne 'qingyan-text' -or $focus.Current.IsPassword -or
+            -not (Test-DualPreconditions $Hwnd $ServerPid "$stage-before") -or
+            [uint32][DualProbe]::WindowPid($Hwnd) -ne $OwnerPid) {
+            throw 'ordinary preconditions not proven'
+        }
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        [DualProbe]::HotkeyDown()
+        $held = $true
+        while ($watch.ElapsedMilliseconds -lt 1200 -and -not [DualProbe]::PromptVisible($ServerPid)) {
+            Start-Sleep -Milliseconds 50
+        }
+        if (-not [DualProbe]::PromptVisible($ServerPid)) { throw 'no initial visible prompt' }
+        # Release the synthetic trigger, then keep the failure notice
+        # visible before changing focus. Actual recorder failure is
+        # independently checked in the sanitized stage log.
+        [DualProbe]::HotkeyUp()
+        $held = $false
+        Start-Sleep -Milliseconds 100
+        $preSwitchMs = $watch.ElapsedMilliseconds
+        if ($preSwitchMs -gt 1500 -or -not [DualProbe]::PromptVisible($ServerPid)) {
+            throw 'notice not visible early enough after release'
+        }
+        $switchUtc = [DateTime]::UtcNow.ToString('o')
+        $target.SetFocus()
+        $focusMs = -1; $clearMs = -1; $reshown = $false
+        $focusLost = $false
+        while ($watch.ElapsedMilliseconds -lt 4500) {
+            $focus = Get-FocusedElementSafe
+            $targetFocused = ($null -ne $focus -and $focus.Current.Name -eq $TargetName -and
+                $focus.Current.IsPassword -eq $ExpectPassword)
+            if ($targetFocused -and $focusMs -lt 0) { $focusMs = $watch.ElapsedMilliseconds }
+            if ($focusMs -ge 0 -and -not $targetFocused) { $focusLost = $true }
+            $visible = [DualProbe]::PromptVisible($ServerPid)
+            if ($focusMs -ge 0 -and -not $visible -and $clearMs -lt 0) { $clearMs = $watch.ElapsedMilliseconds }
+            if ($clearMs -ge 0 -and $visible) { $reshown = $true }
+            Start-Sleep -Milliseconds 50
+        }
+        $postOk = Test-DualPreconditions $Hwnd $ServerPid "$stage-after"
+        Write-Host "SMOKE INFO: notice-switch stage=$stage switchUtc=$switchUtc preSwitchMs=$preSwitchMs focusMs=$focusMs clearMs=$clearMs reshown=$reshown focusLost=$focusLost postOk=$postOk"
+        if ($focusMs -ge 0 -and $clearMs -ge 0 -and $clearMs -lt 2200 -and
+            ($clearMs - $focusMs) -le 500 -and -not $reshown -and -not $focusLost -and $postOk) {
+            Write-Host "SMOKE INFO: notice-switch stage=$stage early clear/no reshow observed (UI only; require actual pre-switch Failed notice and target field grade/generation evidence)"
+        } else {
+            Write-Host "SMOKE UNVERIFIED: notice-switch stage=$stage early clear or target focus not proven; inspect state timestamps"
+        }
+    } catch {
+        Write-Host "SMOKE UNVERIFIED: notice-switch stage=$stage $(Format-ProbeError $_)"
+    } finally {
+        if ($held) { [DualProbe]::HotkeyUp() }
+        Write-DiagnosticLogSince $stage $snap $ServerPid $OwnerPid
+    }
+}
+
 $edgeExe = @("$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
              "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -2446,6 +2519,28 @@ try {
                                         Start-Process taskkill.exe -ArgumentList '/PID', $clickWin.Proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
                                     }
                                     [void](Wait-PromptState $srvPidModel $false 6000)
+                                }
+                            }
+                            # Separate fresh profiles keep the old full-hold control intact.
+                            # A synthetic fixture contains no personal or sensitive input.
+                            foreach ($targetName in @('qingyan-pass','qingyan-textarea')) {
+                                $switchWin = Start-EdgeProbeWindow $edgeExe (Join-Path $env:TEMP "qingyan-model-notice-$targetName") @() $probeHtml "model-notice-$targetName"
+                                if ($null -ne $switchWin) {
+                                    try {
+                                        if ($switchWin.OwnerPid -eq $switchWin.Proc.Id) {
+                                            [void][HostProbe]::SetForegroundWindow($switchWin.Hwnd)
+                                            Start-Sleep -Milliseconds 500
+                                            Invoke-NoticeFieldSwitch $switchWin.Hwnd $srvPidModel $switchWin.OwnerPid $targetName ($targetName -eq 'qingyan-pass')
+                                        } else {
+                                            Write-Host "SMOKE UNVERIFIED: notice switch window owner mismatch ($targetName)"
+                                        }
+                                    } finally {
+                                        try { [DualProbe]::HotkeyUp() } catch {}
+                                        if (-not $switchWin.Proc.HasExited) {
+                                            Start-Process taskkill.exe -ArgumentList '/PID', $switchWin.Proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+                                        }
+                                        [void](Wait-PromptState $srvPidModel $false 6000)
+                                    }
                                 }
                             }
                             $win = Start-EdgeProbeWindow $edgeExe (Join-Path $env:TEMP 'qingyan-model-edge-profile') @() $probeHtml 'model-edge'
