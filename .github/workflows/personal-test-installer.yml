@@ -6,10 +6,25 @@ name: personal-test-installer
 on:
   push:
     branches: [hotfix/pipe-overlapped-20261227, test/b18-b02-b11-20261228]
-    paths: ['.github/workflows/personal-test-installer.yml', 'apps/windows/installer/smoke-test.ps1', 'apps/windows/installer/qingjian.iss']
+    # Relevant speech/installer changes share the same source SHA. No dummy source comments.
+    paths:
+      - '.github/workflows/personal-test-installer.yml'
+      - '.github/workflows/model-download.yml'
+      - 'apps/windows/installer/**'
+      - 'apps/windows/server/src/voice/**'
+      - 'apps/windows/server/src/dispatch/voice.rs'
+      - 'apps/windows/server/src/dispatch/message.rs'
+      - 'apps/windows/tsf/src/com/**'
+      - 'apps/settings/src/jobs/voice_model.rs'
+      - 'crates/qingjian-download/src/**'
+      - 'crates/qingjian-voice-offline/src/**'
 
 permissions:
   contents: write
+
+concurrency:
+  group: personal-test-installer-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always

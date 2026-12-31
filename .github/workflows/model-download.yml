@@ -3,20 +3,23 @@ on:
   workflow_dispatch:
   push:
     branches: [test/b18-b02-b11-20261228]
+    # Relevant speech/installer changes share the same source SHA. No dummy source comments.
     paths:
+      - '.github/workflows/personal-test-installer.yml'
       - '.github/workflows/model-download.yml'
+      - 'apps/windows/installer/**'
+      - 'apps/windows/server/src/voice/**'
+      - 'apps/windows/server/src/dispatch/voice.rs'
+      - 'apps/windows/server/src/dispatch/message.rs'
+      - 'apps/windows/tsf/src/com/**'
       - 'apps/settings/src/jobs/voice_model.rs'
-      - 'crates/qingjian-download/src/verified.rs'
-      - 'crates/qingjian-download/src/http.rs'
-      - 'crates/qingjian-voice-offline/src/worker.rs'
-      - 'apps/windows/server/src/voice/state.rs'
-      - 'apps/windows/tsf/src/com/edit/surrounding.rs'
-      - 'apps/windows/tsf/src/com/field.rs'
+      - 'crates/qingjian-download/src/**'
+      - 'crates/qingjian-voice-offline/src/**'
 permissions:
   contents: read
 concurrency:
   group: model-download-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
   SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives

@@ -228,6 +228,19 @@ function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid,
                 ForEach-Object { Convert-DiagnosticStateLine $_ } |
                 Select-Object -Last 60)
             Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix newLines=$($new.Count) matched=$($lines.Count)"
+            if ($prefix -eq 'server' -and $Stage -like 'model-*') {
+                $deviceError = @($lines | Where-Object { $_ -match 'voice_state_status=no_default_capture|voice_state_status=capture_start_failed|voice_state_status=open_capture_failed' }).Count
+                $failureNotices = @($lines | Where-Object { $_ -match 'voice notice set: segment failed' }).Count
+                $recorderStarts = @($lines | Where-Object { $_ -match 'recorder_event=stream_started' }).Count
+                $firstSamples = @($lines | Where-Object { $_ -match 'recorder_event=first_sample' }).Count
+                $promptEvents = @($lines | Where-Object { $_ -match 'dispatch_event=prompt_show' }).Count
+                Write-Host "SMOKE INFO: voice-evidence stage=$Stage deviceError=$deviceError asyncFailureNotice=$failureNotices streamStarted=$recorderStarts firstSample=$firstSamples promptShow=$promptEvents (state events only; observe sampled UI separately)"
+                if ($deviceError -gt 0 -and $failureNotices -eq 0) {
+                    Write-Host "SMOKE UNVERIFIED: stage=$Stage recorder failed but async failure notice not observed"
+                } elseif ($deviceError -gt 0 -and $failureNotices -gt 0) {
+                    Write-Host "SMOKE INFO: stage=$Stage async failure notice state observed after recorder failure; NOT a recording or speech commit pass"
+                }
+            }
             foreach ($line in $lines) {
                 $clean = $line -replace [regex]::Escape($env:USERPROFILE), '<userprofile>'
                 $clean = $clean -replace [regex]::Escape($env:LOCALAPPDATA), '<localappdata>'
