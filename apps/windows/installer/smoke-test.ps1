@@ -1872,7 +1872,7 @@ function Restart-SmokeServer([string]$InstallDir) {
 function Invoke-ModelTriggerLeg([IntPtr]$Hwnd, [uint32]$ServerPid, [uint32]$OwnerPid,
                                 [string]$Stage, [string]$FieldName, [bool]$ExpectPrivate,
                                 [bool]$ExpectIsPassword, [string]$Trigger, [int]$HoldMs,
-                                [int]$SettleMs = 700) {
+                                [int]$SettleMs = 700, [string]$FocusMethod = 'uia') {
     $snap = Get-DiagnosticLogSnapshot
     if (-not (Wait-PromptState $ServerPid $false 6000)) {
         Write-Host "SMOKE UNVERIFIED: model stage=$Stage baseline prompt not clean; leg NOT verified"
@@ -1889,7 +1889,12 @@ function Invoke-ModelTriggerLeg([IntPtr]$Hwnd, [uint32]$ServerPid, [uint32]$Owne
         Write-DiagnosticLogSince "model-$Stage" $snap $ServerPid $OwnerPid
         return $null
     }
-    $el.SetFocus()
+    if ($FocusMethod -eq 'click') {
+        $clickPoint = $el.GetClickablePoint()
+        [DualProbe]::LeftClickAt([int]$clickPoint.X, [int]$clickPoint.Y)
+    } else {
+        $el.SetFocus()
+    }
     if ($SettleMs -gt 0) { Start-Sleep -Milliseconds $SettleMs }
     $focused = Get-FocusedElementSafe
     $focusOk = ($null -ne $focused -and $focused.Current.Name -eq $FieldName -and
@@ -2320,6 +2325,29 @@ try {
                             # mouse, password both triggers,
                             # native short-right / double-click,
                             # defocus.
+                            # Independent model-installed cold-click test. The
+                            # no-model cold-click leg reached the Server; the
+                            # former model legs used UIA SetFocus only. Do not
+                            # pre-type or refocus through UIA in this click leg.
+                            $clickWin = Start-EdgeProbeWindow $edgeExe (Join-Path $env:TEMP 'qingyan-model-edge-click-profile') @() $probeHtml 'model-edge-click'
+                            if ($null -ne $clickWin) {
+                                try {
+                                    if ($clickWin.OwnerPid -ne $clickWin.Proc.Id) {
+                                        Write-Host 'SMOKE UNVERIFIED: independent model click window owner did not match started process'
+                                    } else {
+                                        [void][HostProbe]::SetForegroundWindow($clickWin.Hwnd)
+                                        Start-Sleep -Milliseconds 500
+                                        [void](Invoke-ModelTriggerLeg $clickWin.Hwnd $srvPidModel $clickWin.OwnerPid 'edge-cold-click-keyboard' 'qingyan-text' $false $false 'keyboard' 4500 0 'click')
+                                        [void](Invoke-ModelTriggerLeg $clickWin.Hwnd $srvPidModel $clickWin.OwnerPid 'edge-click-repeat-mouse' 'qingyan-text' $false $false 'mouse' 4500 700 'click')
+                                    }
+                                } finally {
+                                    try { [DualProbe]::HotkeyUp(); [DualProbe]::RightUp() } catch {}
+                                    if (-not $clickWin.Proc.HasExited) {
+                                        Start-Process taskkill.exe -ArgumentList '/PID', $clickWin.Proc.Id, '/T', '/F' -Wait -NoNewWindow -ErrorAction SilentlyContinue
+                                    }
+                                    [void](Wait-PromptState $srvPidModel $false 6000)
+                                }
+                            }
                             $win = Start-EdgeProbeWindow $edgeExe (Join-Path $env:TEMP 'qingyan-model-edge-profile') @() $probeHtml 'model-edge'
                             if ($null -ne $win) {
                                 $edgeProc = $win.Proc; $edgeHwnd = $win.Hwnd; $edgeOwnerPid = $win.OwnerPid
@@ -2341,7 +2369,7 @@ try {
                                 # UNVERIFIED line above and is never
                                 # privacy/recording evidence.
                                 Start-Sleep -Seconds 2
-                                Write-Host 'SMOKE INFO: model warm-field legs start (field already Ordinary; server trigger/available/atomic lines in staged diag are the evidence, prompt alone is not)'
+                                Write-Host 'SMOKE INFO: model warm-field legs start (scope Ordinary is NOT established unless staged source/grade evidence proves it; Server trigger/available/atomic lines, not prompt alone)'
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-warm-ordinary-keyboard' 'qingyan-text' $false $false 'keyboard' 4500)
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-warm-ordinary-mouse' 'qingyan-text' $false $false 'mouse' 4500)
                                 [void](Invoke-ModelTriggerLeg $edgeHwnd $srvPidModel $edgeOwnerPid 'edge-password-keyboard' 'qingyan-pass' $true $true 'keyboard' 2500)
