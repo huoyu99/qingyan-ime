@@ -1357,6 +1357,19 @@ mod tests {
         }
     }
 
+    /// 假录音：start 同步成功、不发采样，异步失败由识别方
+    /// Error 驱动；非 Windows 默认录音同步报错，开不了段。
+    struct OkRecorder;
+    impl crate::voice::Recorder for OkRecorder {
+        fn start(
+            &mut self,
+            _events: std::sync::mpsc::SyncSender<crate::voice::RecordEvent>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
     fn router_with(app: &str) -> (Router, SessionId) {
         let mut router = Router::new(
             qingjian_core::Engine::new(qingjian_dictionary::Dictionary::default()),
@@ -1810,6 +1823,7 @@ mod tests {
         for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
             let (mut router, session) = router_with("chrome.exe");
             router.voice.set_transcriber(Box::new(ErrorTranscriber));
+            router.voice.set_recorder(Box::new(OkRecorder));
             router.handle_voice_key(session, true, None, false, source);
             assert!(router.voice_active(), "{source:?} 应先开录");
             assert!(router.voice_notice.is_none(), "{source:?}");
@@ -1829,6 +1843,7 @@ mod tests {
         ] {
             let (mut router, session) = router_with("chrome.exe");
             router.voice.set_transcriber(Box::new(ErrorTranscriber));
+            router.voice.set_recorder(Box::new(OkRecorder));
             router.sessions.get_mut(&session).unwrap().grade = grade;
             for source in [VoiceTrigger::Keyboard, VoiceTrigger::Mouse] {
                 router.handle_voice_key(session, true, None, false, source);

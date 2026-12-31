@@ -117,6 +117,12 @@ impl VoiceSession {
         self.transcriber = transcriber;
     }
 
+    /// 换录音实现（测试注入假录音）：正在进行的一段先作废。
+    pub fn set_recorder(&mut self, recorder: Box<dyn Recorder>) {
+        self.cancel();
+        self.recorder = recorder;
+    }
+
     /// 识别方现在能不能用（离线模型装好了 / 云端配好了）。
     pub fn available(&self) -> bool {
         self.transcriber.available()
