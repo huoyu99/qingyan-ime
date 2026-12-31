@@ -390,3 +390,4 @@ begin
 end;
 
 // installer fix same-SHA three-evidence trigger
+; same-SHA evidence trigger: failed-notice candidate
