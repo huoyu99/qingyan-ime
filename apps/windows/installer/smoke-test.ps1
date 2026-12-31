@@ -71,6 +71,89 @@ $expectNihao = -join @([char]0x4F60, [char]0x597D)
 # Desanitized diagnostic log tail: only state-event lines matching
 # the voice-chain allowlist, paths/user profile stripped, capped.
 # Never dumps raw logs (they may contain typed text at debug level).
+# State-event export: UTF-8 logs; classify recorder/error events by fixed
+# event labels; retain only numeric lifecycle fields, never arbitrary status,
+# recognized text, audio, device names or error strings from the recorder.
+function Convert-DiagnosticStateLine([string]$Line) {
+    $stamp = if ($Line -match '^\d{4}-\d{2}-\d{2}T\S+') { $Matches[0] } else { 'timestamp-unknown' }
+    if ($Line -match 'qingjian_windows_server::voice::wasapi_recorder:') {
+        $events = [ordered]@{
+        'stream_started' = '\u9EA6\u514B\u98CE\u8BBE\u5907\u6D41\u5DF2\u542F\u52A8'
+        'first_sample' = '\u9EA6\u514B\u98CE\u9996\u5757\u91C7\u6837\u4EA4\u56DE'
+        'cancelled_before_stream' = '\u5F55\u97F3\u5728\u542F\u6D41\u524D\u5DF2\u53D6\u6D88'
+        'stop_failure' = 'stop_stream \u5931\u8D25'
+        'device_released' = '\u5F55\u97F3\u7EBF\u7A0B\u9000\u51FA\uFF0C\u8BBE\u5907\u5DF2\u91CA\u653E'
+        'stop_requested' = '\u5F55\u97F3\u505C\u6B62\u8BF7\u6C42'
+        'thread_joined' = '\u5F55\u97F3\u7EBF\u7A0B\u5DF2 join'
+        'join_timeout' = '\u5F55\u97F3\u7EBF\u7A0B\u505C\u673A\u8D85\u65F6'
+        'join_failure' = '\u5F00\u4E0D\u4E86\u5F55\u97F3 join \u7EBF\u7A0B'
+        'tail_complete' = '\u5F55\u97F3\u505C\u673A\u6807\u5FD7\u5DF2\u5904\u7406'
+        'stream_stopped' = '\u5F55\u97F3\u6D41\u5DF2\u505C'
+        'conversion_fallback' = 'WASAPI \u81EA\u52A8\u8F6C\u6362\u88AB\u62D2'
+        'max_capture' = '\u5F55\u97F3\u8FBE\u5230 90 \u79D2\u4E0A\u9650'
+        'event_queue_full' = '\u5F55\u97F3\u6536\u5C3E\u4E8B\u4EF6\u9001\u4E0D\u51FA'
+        }
+        foreach ($key in $events.Keys) {
+            if ($Line -match $events[$key]) {
+                $timing = @([regex]::Matches($Line, '\b(?:start_request_to_first_sample_ms|stream_start_to_first_sample_ms|start_request_to_stream_start_ms|stop_request_to_release_ms|last_sample_age_ms|last_sample_count|sample_count|capture_ok|join_wait_ms|stop_request_to_join_ms|stop_request_to_observed_ms|stop_stream_and_tail_ms|stop_stream_ok|tail_sample_count|tail_dropped|stop_request_to_stream_stopped_ms|dropped_chunks)=(?:Some\(\d+\)|None|\d+|true|false)') | ForEach-Object { $_.Value }) -join ' '
+                return "$stamp recorder_event=$key $timing"
+            }
+        }
+        return
+    }
+    if ($Line -match 'qingjian_windows_server::voice::state:') {
+        if ($Line -match '\u8BED\u97F3\u72B6\u6001') {
+            $reasons = [ordered]@{
+        'no_default_capture' = '\u6CA1\u6709\u53EF\u7528\u7684\u9EA6\u514B\u98CE'
+        'enumerator_failed' = '\u627E\u4E0D\u5230\u97F3\u9891\u8BBE\u5907'
+        'open_capture_failed' = '\u6253\u4E0D\u5F00\u9EA6\u514B\u98CE'
+        'capture_period_failed' = '\u8BFB\u4E0D\u5230\u9EA6\u514B\u98CE\u5468\u671F'
+        'capture_format_failed' = '\u8BFB\u4E0D\u5230\u9EA6\u514B\u98CE\u683C\u5F0F|\u9EA6\u514B\u98CE\u683C\u5F0F\u4E0D\u652F\u6301'
+        'capture_channel_failed' = '\u6253\u4E0D\u5F00\u5F55\u97F3\u901A\u9053'
+        'capture_start_failed' = '\u9EA6\u514B\u98CE\u542F\u52A8\u5931\u8D25'
+        'capture_read_failed' = '\u5F55\u97F3\u4E2D\u65AD'
+        'recorder_thread_failed' = '\u5F00\u4E0D\u4E86\u5F55\u97F3\u7EBF\u7A0B'
+        'recognition_timeout' = '\u8BED\u97F3\u8BC6\u522B\u8D85\u65F6'
+        'no_speech' = '\u6CA1\u542C\u5230\u58F0\u97F3'
+            }
+            $reason = 'other_status'
+            foreach ($key in $reasons.Keys) {
+                if ($Line -match $reasons[$key]) { $reason = $key; break }
+            }
+            return "$stamp voice_state_status=$reason"
+        }
+        if ($Line -match '\u8BED\u97F3\u5F00\u59CB') { return "$stamp voice_state_event=recording_phase" }
+        if ($Line -match '\u8BED\u97F3\u677E\u5F00') { return "$stamp voice_state_event=finishing_phase" }
+        if ($Line -match '\u8BED\u97F3\u4F5C\u5E9F') { return "$stamp voice_state_event=cancelled" }
+        return
+    }
+    if ($Line -match 'qingjian_windows_server::dispatch::voice:') {
+        $events = [ordered]@{
+        'focus_cancel' = '\u7126\u70B9\u4E22\u5931\uFF0C\u8BED\u97F3\u5F55\u97F3\u4F5C\u5E9F'
+        'foreground_cancel' = '\u524D\u53F0\u5207\u5230\u522B\u7684\u5E94\u7528\uFF0C\u9F20\u6807\u8BED\u97F3\u6BB5\u4F5C\u5E9F|\u524D\u53F0\u5207\u8D70\uFF0C\u9F20\u6807\u8BED\u97F3\u6BB5\u4F5C\u5E9F'
+        'prompt_fallback' = '\u8BED\u97F3\u6D6E\u7A97\u5149\u6807\u951A\u70B9\u8D85\u65F6'
+        'prompt_show' = '\u8BED\u97F3\u63D0\u793A\u6D6E\u7A97\u663E\u793A'
+        'prompt_hide' = '\u8BED\u97F3\u63D0\u793A\u6D6E\u7A97\u6536\u8D77'
+        'retry_pending' = '\u6536\u5C3E\u671F\u95F4\u518D\u6309\u4E0B'
+        'retry_failed' = '\u518D\u89E6\u53D1\u5F00\u65B0\u6BB5\u5931\u8D25'
+        }
+        foreach ($key in $events.Keys) {
+            if ($Line -match $events[$key]) { return "$stamp dispatch_event=$key" }
+        }
+    }
+    if ($Line -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|key context|focus context|voice trigger rejected|voice mouse trigger rejected|voice atomic') {
+        return $Line
+    }
+}
+# Verify redaction and the exact event allowlist before exporting any logs.
+$diagFixture = '2026-01-01T00:00:00Z WARN qingjian_windows_server::voice::state: ' + [regex]::Unescape('\u8BED\u97F3\u72B6\u6001') + ' status=' + [regex]::Unescape('\u6CA1\u6709\u53EF\u7528\u7684\u9EA6\u514B\u98CE') + ': redaction-fixture'
+$diagResult = Convert-DiagnosticStateLine $diagFixture
+if ($diagResult -ne '2026-01-01T00:00:00Z voice_state_status=no_default_capture') { throw 'SMOKE FAIL: recorder status redaction self-test' }
+$diagFixture = '2026-01-01T00:00:00Z INFO qingjian_windows_server::voice::wasapi_recorder: ' + [regex]::Unescape('\u9EA6\u514B\u98CE\u9996\u5757\u91C7\u6837\u4EA4\u56DE') + ' sample_count=160 private=redaction-fixture'
+$diagResult = Convert-DiagnosticStateLine $diagFixture
+if ($diagResult -ne '2026-01-01T00:00:00Z recorder_event=first_sample sample_count=160') { throw 'SMOKE FAIL: recorder timing redaction self-test' }
+if ($null -ne (Convert-DiagnosticStateLine '2026-01-01T00:00:00Z INFO qingjian_windows_server::voice::state: arbitrary redaction-fixture')) { throw 'SMOKE FAIL: unrelated voice state leaked' }
+Write-Host 'SMOKE OK: diagnostic state-event redaction fixtures'
 function Write-DiagnosticLogTail([string]$Stage) {
     try {
         $logDir = Join-Path $env:LOCALAPPDATA 'Qingjian\logs'
@@ -81,8 +164,8 @@ function Write-DiagnosticLogTail([string]$Stage) {
                 Write-Host "SMOKE INFO: diag stage=$Stage $prefix log not present"
                 continue
             }
-            $lines = @(Get-Content $file -Tail 400 -ErrorAction SilentlyContinue |
-                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|key context|focus context|voice trigger rejected|voice mouse trigger rejected|voice atomic|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
+            $lines = @(Get-Content $file -Encoding UTF8 -Tail 400 -ErrorAction SilentlyContinue |
+                ForEach-Object { Convert-DiagnosticStateLine $_ } |
                 Select-Object -Last 40)
             Write-Host "SMOKE INFO: diag stage=$Stage $prefix log matched $($lines.Count) state-event lines"
             foreach ($line in $lines) {
@@ -116,7 +199,7 @@ function Get-DiagnosticLogSnapshot {
         foreach ($prefix in 'tsf','server') {
             $file = Join-Path $logDir "$prefix.$today.log"
             $snapshot[$prefix] = if (Test-Path $file) {
-                @(Get-Content $file -ErrorAction SilentlyContinue).Count
+                @(Get-Content $file -Encoding UTF8 -ErrorAction SilentlyContinue).Count
             } else { 0 }
         }
     } catch {
@@ -134,7 +217,7 @@ function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid,
                 Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix log not present"
                 continue
             }
-            $all = @(Get-Content $file -ErrorAction SilentlyContinue)
+            $all = @(Get-Content $file -Encoding UTF8 -ErrorAction SilentlyContinue)
             $from = 0
             if ($null -ne $Snapshot -and $Snapshot.ContainsKey($prefix)) {
                 $from = [int]$Snapshot[$prefix]
@@ -142,7 +225,7 @@ function Write-DiagnosticLogSince([string]$Stage, $Snapshot, [uint32]$ServerPid,
             }
             $new = if ($all.Count -gt $from) { @($all[$from..($all.Count - 1)]) } else { @() }
             $lines = @($new |
-                Where-Object { $_ -match 'voice hotkey|privacy probe|voice trigger down|voice notice|voice key|field grade|key context|focus context|voice trigger rejected|voice mouse trigger rejected|voice atomic|grade=|generation=|\u8BED\u97F3\u5F00\u59CB|\u9EA6\u514B\u98CE|\u5F55\u97F3|\u8BED\u97F3\u72B6\u6001|\u8BED\u97F3\u677E\u5F00|\u8BED\u97F3\u4F5C\u5E9F' } |
+                ForEach-Object { Convert-DiagnosticStateLine $_ } |
                 Select-Object -Last 60)
             Write-Host "SMOKE INFO: diag stage=$Stage serverPid=$ServerPid edgePid=$EdgePid $prefix newLines=$($new.Count) matched=$($lines.Count)"
             foreach ($line in $lines) {
@@ -1939,19 +2022,19 @@ function Invoke-ModelTriggerLeg([IntPtr]$Hwnd, [uint32]$ServerPid, [uint32]$Owne
     Write-DiagnosticLogSince "model-$Stage" $snap $ServerPid $OwnerPid
     if ($ExpectPrivate) {
         if ($seenSamples -eq 0 -and $postOk -and $lenAfter -le $lenBefore) {
-            Write-Host "SMOKE OK: model stage=$Stage private-expected field + $Trigger hold showed no voice prompt at any sample and no stale commit with model installed (no recording started)"
+            Write-Host "SMOKE OK: model stage=$Stage private-expected field + $Trigger hold showed no voice prompt at any sample and no stale commit with model installed (UI/text observation only; absence of audio capture NOT established)"
         } else {
             Write-Host "SMOKE UNVERIFIED: model stage=$Stage VOICE PROMPT IN PRIVATE-EXPECTED FIELD, stale commit, or preconditions lost (seenSamples=$seenSamples postOk=$postOk len $lenBefore -> $lenAfter); investigate before trusting B01"
         }
     } elseif ($sustained -and $cleared -and $postOk) {
-        Write-Host "SMOKE OK: model stage=$Stage ordinary field + $Trigger hold kept voice prompt up for the whole ${HoldMs}ms hold and cleared after release with model installed (real recording started and stopped; speech commit only if value grew)"
+        Write-Host "SMOKE OK: model stage=$Stage ordinary field + $Trigger hold prompt was still visible at release and cleared afterward with model installed (UI only; actual stream start/sample/release require recorder events)"
     } elseif ($seenSamples -gt 0) {
-        Write-Host "SMOKE UNVERIFIED: model stage=$Stage prompt appeared but did not sustain the hold (firstSeenMs=$firstSeenMs lastSeenMs=$lastSeenMs sustained=$sustained cleared=$cleared); recording start/stop NOT verified (capture device may be absent on runner)"
+        Write-Host "SMOKE UNVERIFIED: model stage=$Stage prompt appeared but did not sustain the hold (firstSeenMs=$firstSeenMs lastSeenMs=$lastSeenMs sustained=$sustained cleared=$cleared); recording start/stop NOT verified (inspect recorder events; endpoint availability unknown)"
     } else {
         Write-Host "SMOKE UNVERIFIED: model stage=$Stage no voice prompt during $Trigger hold with model installed; ordinary grading/recording NOT verified for this leg"
     }
     if ($lenBefore -ge 0 -and $lenAfter -gt $lenBefore) {
-        Write-Host "SMOKE OK: model stage=$Stage field value grew after release (len $lenBefore -> $lenAfter; voice commit landed in the field)"
+        Write-Host "SMOKE OK: model stage=$Stage field value grew after release (len $lenBefore -> $lenAfter; field changed; exact controlled-speech commit still requires transcript comparison)"
     } else {
         Write-Host "SMOKE INFO: model stage=$Stage no field value growth after release (len $lenBefore -> $lenAfter); controlled-speech commit NOT verified by this leg"
     }
@@ -2302,16 +2385,20 @@ try {
                         & $closeEdge $edgeHwnd $edgeProc
                         $edgeHwnd = [IntPtr]::Zero; $edgeProc = $null
                         $captureDevices = @()
+                        $captureQueryOk = $false
                         try {
                             $captureDevices = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction Stop |
                                 Where-Object { $_.FriendlyName -match 'Microphone|Mic|Input|Capture' } |
                                 ForEach-Object { $_.FriendlyName })
+                            $captureQueryOk = $true
                         } catch {
                             Write-Host "SMOKE INFO: model capture-device enumeration failed: $(Format-ProbeError $_)"
                         }
-                        Write-Host "SMOKE INFO: model capture endpoints found=$($captureDevices.Count) names='$($captureDevices -join '; ')'"
-                        if ($captureDevices.Count -eq 0) {
-                            Write-Host 'SMOKE UNVERIFIED: model runner has no capture endpoint; real mic recording and controlled-speech commit NOT verified here (alternative: same-SHA model-download workflow controlled-wav voice session e2e, plus real-machine mic check)'
+                        if (-not $captureQueryOk) {
+                            Write-Host 'SMOKE UNVERIFIED: capture endpoint inventory unknown (PnP query failed); do not infer endpoint absence; inspect real WASAPI recorder events'
+                        } else {
+                            Write-Host "SMOKE INFO: PnP capture-name matches=$($captureDevices.Count) (heuristic, not default WASAPI endpoint proof)"
+                            if ($captureDevices.Count -eq 0) { Write-Host 'SMOKE UNVERIFIED: PnP name filter found no capture matches; default WASAPI capture availability remains unverified' }
                         }
                         $modelOk = Install-PinnedModel
                         $srvPidModel = [uint32]0
@@ -2561,14 +2648,14 @@ try {
                                             $npLenAfter = if ($npReadOk2 -and $null -ne $npAfter) { $npAfter.Length } else { -1 }
                                             Write-Host "SMOKE INFO: model stage=notepad-$npTrigger samples=$npSamples seenSamples=$npSeen sustainedAtRelease=$npSustained cleared=$npCleared lenBefore=$npLenBefore lenAfter=$npLenAfter"
                                             if ($npSustained -and $npCleared) {
-                                                Write-Host "SMOKE OK: model stage=notepad-$npTrigger hold kept voice prompt up for the whole 4500ms hold and cleared after release with model installed (real recording started and stopped; speech commit only if value grew)"
+                                                Write-Host "SMOKE OK: model stage=notepad-$npTrigger prompt was still visible at release and cleared afterward with model installed (UI only; actual stream start/sample/release require recorder events)"
                                             } elseif ($npSeen -gt 0) {
-                                                Write-Host "SMOKE UNVERIFIED: model stage=notepad-$npTrigger prompt appeared but did not sustain the hold; recording start/stop NOT verified (capture device may be absent on runner)"
+                                                Write-Host "SMOKE UNVERIFIED: model stage=notepad-$npTrigger prompt appeared but did not sustain the hold; recording start/stop NOT verified (inspect recorder events; endpoint availability unknown)"
                                             } else {
                                                 Write-Host "SMOKE UNVERIFIED: model stage=notepad-$npTrigger no voice prompt during hold with model installed; Notepad grades Unknown or trigger missed, ordinary grading/recording NOT verified"
                                             }
                                             if ($npLenBefore -ge 0 -and $npLenAfter -gt $npLenBefore) {
-                                                Write-Host "SMOKE OK: model stage=notepad-$npTrigger field value grew after release (len $npLenBefore -> $npLenAfter; voice commit landed)"
+                                                Write-Host "SMOKE OK: model stage=notepad-$npTrigger field value grew after release (len $npLenBefore -> $npLenAfter; field changed; exact controlled-speech commit still requires transcript comparison)"
                                                 $npLenBefore = $npLenAfter
                                             }
                                         }
@@ -2591,7 +2678,7 @@ try {
                                 Where-Object { Test-Path $_ } | Select-Object -First 1
                             Write-Host "SMOKE INFO: model electron host present=$([bool]$electronHost) path='$electronHost'"
                             Write-Host 'SMOKE UNVERIFIED: model Electron ordinary-vs-password dual-trigger NOT verified (no controlled Electron fixture app on runner; host presence alone is not a fixture field; alternative: dedicated Electron fixture or real machine)'
-                            Write-Host 'SMOKE INFO: model phase done; controlled-speech commit is verified only where a leg above logged field value growth, otherwise NOT verified (see capture-endpoint line)'
+                            Write-Host 'SMOKE INFO: model phase done; field growth is observational, not controlled-speech correctness; physical recording needs explicit stream start, sample, stop and device release'
                         }
                     } catch {
                         Write-Host "SMOKE UNVERIFIED: model phase failed: $(Format-ProbeError $_)"
@@ -2647,7 +2734,7 @@ Write-Host 'SMOKE INFO: Electron/Chrome model runnability is recorded in the mod
 Write-Host 'SMOKE UNVERIFIED: physical Ctrl+Shift+Space hotkey + physical right-button long-press (all probe input above is synthetic/injected, which is not physical-input evidence)'
 Write-Host 'SMOKE INFO: missing-model voice notice prompt is checked only by the 5f Edge ordinary-field evidence line above, before the model phase installs the pinned model'
 if ($script:modelPhaseRan) {
-    Write-Host 'SMOKE INFO: model phase ran; real recording / speech commit are verified only on its SMOKE OK lines above, capture-endpoint absence stays UNVERIFIED there'
+    Write-Host 'SMOKE INFO: model phase ran; real recording and speech commit need affirmative lifecycle/controlled-content evidence; UI observations alone do not establish either'
 } else {
     Write-Host 'SMOKE UNVERIFIED: model phase did not run; real mic recording + model recognition NOT verified'
 }
