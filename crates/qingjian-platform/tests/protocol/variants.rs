@@ -75,6 +75,8 @@ fn client_messages() -> Vec<ClientMessage> {
                 bottom: 38,
             }),
             anchor_only: false,
+            grade: Some(qingjian_platform::protocol::FieldGrade::Ordinary),
+            generation: Some(4),
         },
         // 量到光标后补发的锚点更新：anchor_only 真值也要往返得回来
         ClientMessage::VoiceKey {
@@ -87,6 +89,8 @@ fn client_messages() -> Vec<ClientMessage> {
                 bottom: 58,
             }),
             anchor_only: true,
+            grade: None,
+            generation: None,
         },
         // 老 DLL 不带 rect / anchor_only，字段都有 `#[serde(default)]`
         ClientMessage::VoiceKey {
@@ -94,6 +98,8 @@ fn client_messages() -> Vec<ClientMessage> {
             down: false,
             rect: None,
             anchor_only: false,
+            grade: None,
+            generation: None,
         },
         ClientMessage::Key {
             session,
@@ -306,6 +312,31 @@ fn an_old_dll_voice_key_without_rect_still_parses() {
             down: true,
             rect: None,
             anchor_only: false,
+            grade: None,
+            generation: None,
+        })
+    );
+}
+
+#[test]
+fn a_voice_key_with_atomic_grade_and_generation_parses() {
+    // v15 原子触发：按下同条消息带等级 / 代次；老 Server
+    // 忽略未知字段退回原行为，新 Server 靠 Option 区分
+    // 「新 DLL 明确报 Unknown」与「老 DLL 没带字段」。
+    let body = br#"{"VoiceKey":{"session":9,"down":true,"grade":"Ordinary","generation":4}}"#;
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(body);
+    let mut cursor = Cursor::new(bytes);
+    let got: Option<ClientMessage> = read_message(&mut cursor).expect("原子等级应读得出来");
+    assert_eq!(
+        got,
+        Some(ClientMessage::VoiceKey {
+            session: SessionId(9),
+            down: true,
+            rect: None,
+            anchor_only: false,
+            grade: Some(qingjian_platform::protocol::FieldGrade::Ordinary),
+            generation: Some(4),
         })
     );
 }

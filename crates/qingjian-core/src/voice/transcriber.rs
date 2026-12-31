@@ -9,6 +9,9 @@ pub trait Transcriber: Send {
     /// 现在能不能用（模型装好了、云端配好了）；`false` 时壳不开录音，入口提示还不能用。
     fn available(&self) -> bool;
 
+    /// 空闲时自愈（worker 线程死了重建等）；默认无操作。
+    fn recover(&mut self) {}
+
     /// 开始新的一段，`sample_rate` 是之后喂进来的单声道 16 位 PCM 的采样率。上一段没收尾的直接作废。
     fn start(&mut self, sample_rate: u32);
 

@@ -1,0 +1,145 @@
+# 个人自用测试安装包（非公开发布）：只在专用测试分支 push 时构建 Windows x64 安装包，
+# 产物只传到未发布的 draft Release（仅仓库维护者可见），不建正式版本标签、不发布、
+# 不更新官网、不合并 main。基线为 main 5e3eb4c 之上的测试分支；构建后必须过静默安装烟测才传 draft，draft tag 按构建 commit SHA 唯一生成、已存在则拒绝覆盖。
+name: personal-test-installer
+
+on:
+  push:
+    branches: [hotfix/pipe-overlapped-20261227, test/b18-b02-b11-20261228]
+    # Relevant speech/installer changes share the same source SHA. No dummy source comments.
+    paths:
+      - '.github/workflows/personal-test-installer.yml'
+      - '.github/workflows/model-download.yml'
+      - 'apps/windows/installer/**'
+      - 'apps/windows/server/src/voice/**'
+      - 'apps/windows/server/src/dispatch/voice.rs'
+      - 'apps/windows/server/src/dispatch/message.rs'
+      - 'apps/windows/tsf/src/com/**'
+      - 'apps/settings/src/jobs/voice_model.rs'
+      - 'crates/qingjian-download/src/**'
+      - 'crates/qingjian-voice-offline/src/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: personal-test-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      QINGJIAN_UIACCESS: '0'
+      PYTHON: python
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify hotfix is based on main 5e3eb4c
+        run: |
+          git merge-base --is-ancestor 5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96 HEAD
+          echo "HEAD=$GITHUB_SHA based on 5e3eb4c"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.0
+          targets: i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sherpa-archives
+          key: sherpa-sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2-e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        env:
+          SHERPA_ONNX_ARCHIVE_DIR: ${{ github.workspace }}/.sherpa-archives
+        run: bash .github/scripts/sherpa-archive.sh sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib.tar.bz2 e20324f24f74efd6977b7b17bd21f0304e019c49f57f03fc81b40302c29a2be3
+
+      - name: Fetch product data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tools/release/data-fetch.sh --platform windows
+          ls -la data/generated
+
+      - name: Install Inno Setup 7.1.0 (pinned hash, same as release.yml)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe'
+          $expected = '0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f'
+          $exe = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe
+          $actual = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Inno Setup SHA-256 mismatch: $actual" }
+          Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -Wait
+          & "${env:ProgramFiles}\Inno Setup 7\ISCC.exe" --version
+
+      - name: Build installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File apps\windows\installer\build.ps1
+
+      - name: Installer smoke test (silent install, registration, IPC, uninstall)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem target\installer\*.exe | Select-Object -First 1
+          if (-not $exe) { throw 'installer exe not found' }
+          powershell -NoProfile -ExecutionPolicy Bypass -File apps\windows\installer\smoke-test.ps1 -SetupExe $exe.FullName
+          if ($LASTEXITCODE -ne 0) { throw "installer smoke test failed ($LASTEXITCODE)" }
+
+      - name: Package notes and checksums
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem target\installer\*.exe | Select-Object -First 1
+          if (-not $exe) { throw 'installer exe not found' }
+          $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)" | Out-File -Encoding ascii target\installer\SHA256SUMS.txt
+          @"
+          Qingyan personal test installer (development build, unsigned, NOT a public release)
+          Source baseline: main 5e3eb4c2bb2f1b688e92fcf6a2caf0cf7d2e1f96 + test branch $env:GITHUB_REF_NAME (installer smoke-tested on the runner)
+          Build commit: $env:GITHUB_SHA
+          File: $($exe.Name)
+          SHA256: $hash
+          Size bytes: $($exe.Length)
+          Actions run: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+
+          WARNINGS
+          - Shares AppId {A7E3C1F2-5B94-4D6A-9C0E-2F8B1D3A6E70}, install dir Program Files\Qingjian and TSF registration with upstream Qingjian: installing overwrites/replaces an existing Qingjian or Qingyan install. Do not install side-by-side with upstream Qingjian. Back up first.
+          - User data in %APPDATA%\Qingjian is kept by install/uninstall, but back it up before installing anyway.
+          - Unsigned: SmartScreen may warn; choose More info -> Run anyway only if the SHA256 above matches. Do not disable system protection.
+          - uiAccess is off (unsigned build): candidate window may be covered in taskbar search / Settings.
+          - Voice privacy fail-closed handling is not closed yet (old input_log default migration / unknown-field handling): do not use voice input in sensitive/confidential fields during this private test.
+          - Offline voice model is not bundled, but can be downloaded from Settings; or reuse the existing SenseVoice model under %LOCALAPPDATA%\Qingjian\downloads\models\sensevoice (or the configured model_dir). No model = voice unavailable, typing still works.
+          - After install, log out/in (or restart apps) so the new TSF DLL loads everywhere.
+          - Uninstall: Windows Settings -> Apps -> Qingjian. User data %APPDATA%\Qingjian remains. Rollback: reinstall the previous installer/build; there is no automatic rollback.
+          "@ | Out-File -Encoding utf8 target\installer\INSTALL-NOTES.txt
+          Get-Content target\installer\SHA256SUMS.txt
+          Get-Content target\installer\INSTALL-NOTES.txt
+
+      - name: Upload to unpublished draft (maintainers only, never publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          short_sha="${GITHUB_SHA::7}"; tag="qingyan-personal-test-$short_sha"
+          title="Qingyan personal test installer $short_sha (draft, do not publish)"
+          notes="Personal-use development test build $short_sha: main 5e3eb4c + test branch $GITHUB_REF_NAME ($GITHUB_SHA), silent-install smoke test passed on the Windows runner (registration/IPC/pinyin/settings/uninstall). Unsigned, not a public release, do not publish. See INSTALL-NOTES.txt. Actions run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Draft release $tag already exists; refusing to overwrite." >&2; exit 1
+          else
+            gh release create "$tag" target/installer/*.exe target/installer/SHA256SUMS.txt target/installer/INSTALL-NOTES.txt --draft --target "$GITHUB_SHA" --title "$title" --notes "$notes"
+          fi
+          gh release view "$tag" --json isDraft,tagName,assets --jq '{isDraft,tagName,assets:[.assets[]|{name,size}]}'

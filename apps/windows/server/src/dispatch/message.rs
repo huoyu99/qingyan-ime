@@ -69,23 +69,27 @@ impl Router {
                 generation,
             } => {
                 // 录音中只走 Poll：等级 / 代次随这一拍更新，代次变化
-                // （切到另一个字段）或转私密立即作废，同 SyncMode 逻辑；
-                // 必须在 handle_poll 取待上屏文本之前，迟到文本才不会
-                // 赶在作废前被这一拍交付出去。
-                let (prev_grade, prev_gen) = self
+                // （切到另一个字段）或非确知普通（私密 / 未知）立即
+                // 作废，同 SyncMode 逻辑；必须在 handle_poll 取待上屏
+                // 文本之前，迟到文本才不会赶在作废前被这一拍交付出去。
+                let prev_generation = self
                     .sessions
                     .get(&session)
-                    .map(|i| (i.grade, i.generation))
-                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
-                if let Some(info) = self.sessions.get_mut(&session) {
-                    info.grade = grade;
-                    info.generation = generation;
-                }
-                if (prev_gen != 0 && generation != prev_gen)
-                    || (grade == qingjian_platform::protocol::FieldGrade::Private
-                        && prev_grade != grade)
+                    .map_or(0, |info| info.generation);
+                self.note_field_report(session, grade, generation);
+                // Poll 期不发 SyncMode：同代次确知普通这一拍本身
+                // 就是可编辑真值（DLL 侧 grade==Ordinary 只在前台
+                // 且探针 700 ms 内确知非私密时成立），刷新新鲜期。
+                // 否则长录音后 editable 停在开录前，交付后立刻再
+                // 长按赶在 SyncMode 恢复前会被判过期丢弃（B18）。
+                // 跨代次（换字段）的 Ordinary 不刷新：新字段证据
+                // 不能给旧字段延寿、也不能凭一拍 Poll 立刻放行，
+                // 等 SyncMode 同代次确认。Unknown/Private 不刷新。
+                if grade == qingjian_platform::protocol::FieldGrade::Ordinary
+                    && prev_generation != 0
+                    && prev_generation == generation
                 {
-                    self.cancel_voice_focus_lost(session);
+                    self.note_editable(session, true);
                 }
                 self.note_ime_activity();
                 Some(self.handle_poll(session))
@@ -163,23 +167,9 @@ impl Router {
                 generation,
             } => {
                 // 三级上报落会话：代次变化 = 字段已换，录音立即作废；
-                // 私密等级同样立即作废。未知只靠迟滞/新鲜期收门控，
-                // 单拍探针抖动不掐段（双触发共用）。
-                let (prev_grade, prev_gen) = self
-                    .sessions
-                    .get(&session)
-                    .map(|i| (i.grade, i.generation))
-                    .unwrap_or((qingjian_platform::protocol::FieldGrade::Unknown, 0));
-                if let Some(info) = self.sessions.get_mut(&session) {
-                    info.grade = grade;
-                    info.generation = generation;
-                }
-                if (prev_gen != 0 && generation != prev_gen)
-                    || (grade == qingjian_platform::protocol::FieldGrade::Private
-                        && prev_grade != grade)
-                {
-                    self.cancel_voice_focus_lost(session);
-                }
+                // 非确知普通（私密 / 未知）同样立即作废，不靠迟滞拖延
+                // （双触发共用，见 note_field_report）。
+                self.note_field_report(session, grade, generation);
                 // 迟滞后的有效值：单次假值不作废录音、不关门控，
                 // 连续两次假才算真离开输入框（见 note_editable）。
                 let editable = self.note_editable(session, editable);
@@ -234,6 +224,8 @@ impl Router {
                 down,
                 rect,
                 anchor_only,
+                grade,
+                generation,
             } => {
                 self.note_ime_activity();
                 // 混版拦截：anchor_only 只认协议 >= 13 的会话。
@@ -243,6 +235,39 @@ impl Router {
                 if anchor_only && protocol < 13 {
                     tracing::warn!(?session, protocol, "旧协议会话发 anchor_only，丢弃");
                     return None;
+                }
+                // 原子触发（v15）：按下同条携带的等级 / 代次
+                // 先有序落报再判开录（B18 冷点击落后拒绝）。
+                // 只认协议 >= 15 的会话：老 DLL 不带字段走
+                // 原已存值门控，旧协议伪造字段不落报、不
+                // 绕过拒绝。锚点补发 / 松开不落报，绝不凭
+                // 补发改字段状态或重开录音。
+                if down && !anchor_only {
+                    // v15 安全回归：真实 v15 非锚点按下必须
+                    // 同条带完整有效等级 / 代次且落报成功，
+                    // 否则禁止本次触发——绝不能忽略落报
+                    // 失败、沿已存新鲜 Ordinary 开录。旧
+                    // 协议带任何字段（伪造 / 半缺失）同样
+                    // 禁止；旧协议无字段才走已存值门控
+                    // （老 DLL 兼容）。松开 / 锚点不走这里，
+                    // 不误收也不掐正在收尾的一段。
+                    let accepted = match (grade, generation) {
+                        (Some(grade), Some(generation)) if protocol >= 15 => {
+                            self.note_atomic_voice_field(session, grade, generation)
+                        }
+                        (None, None) if protocol < 15 => true,
+                        _ => false,
+                    };
+                    if !accepted {
+                        tracing::warn!(
+                            ?session,
+                            protocol,
+                            ?grade,
+                            ?generation,
+                            "voice trigger down rejected: atomic field report missing or invalid"
+                        );
+                        return None;
+                    }
                 }
                 self.handle_voice_key(
                     session,

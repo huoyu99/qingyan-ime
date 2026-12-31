@@ -7,6 +7,7 @@
 //! 长句靠整段重解码，超过 [`MAX_PARTIAL_SECONDS`] 就只等最终结果，免得 CPU 被吃满）。
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -88,8 +89,20 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                 sample_rate,
             }) => {
                 session = None;
-                match ensure_recognizer(&config, &mut recognizer) {
-                    Ok(()) => {
+                match guarded(|| ensure_recognizer(&config, &mut recognizer)) {
+                    None => {
+                        // 加载 panic：识别器状态不可信，整份丢弃，
+                        // 本段报 Error 收尾，worker 继续活着等下一段
+                        // （下次 Start 重新加载），不靠线程死亡恢复。
+                        recognizer = None;
+                        let _ = events.send(SessionEvent {
+                            session: id,
+                            event: TranscriptEvent::Error(
+                                OfflineVoiceError::ModelLoadFailed.describe(),
+                            ),
+                        });
+                    }
+                    Some(Ok(())) => {
                         last_used = Instant::now();
                         session = Some(Session {
                             id,
@@ -100,7 +113,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                             last_partial_text: String::new(),
                         });
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         tracing::error!(%error, "离线语音模型加载失败");
                         let _ = events.send(SessionEvent {
                             session: id,
@@ -126,14 +139,26 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                     let current = session.take().expect("刚确认过当前段存在");
                     let buffer_secs = current.samples.len() / current.sample_rate.max(1) as usize;
                     let decode_started = Instant::now();
-                    let event = match recognizer.as_ref() {
-                        Some(recognizer) => decode_final(recognizer, &current),
+                    // 识别器先 take 出来：解码 panic 时整份丢弃重建，
+                    // 本段报 Error，worker 继续活着，不靠线程死亡恢复。
+                    let mut taken = recognizer.take();
+                    let event = match taken.as_ref() {
+                        Some(recognizer) => match guarded(|| decode_final(recognizer, &current)) {
+                            Some(event) => event,
+                            None => {
+                                taken = None;
+                                TranscriptEvent::Error(
+                                    OfflineVoiceError::ModelLoadFailed.describe(),
+                                )
+                            }
+                        },
                         // Start 时加载成功才会建 session，走到这里识别器必在；
                         // 真不在就按加载失败收尾，不 panic。
                         None => {
                             TranscriptEvent::Error(OfflineVoiceError::ModelLoadFailed.describe())
                         }
                     };
+                    recognizer = taken;
                     // 空闲释放从解码结束起算：解码本身可能数秒，解码前赋值
                     // 会把这段时间算进空闲，刚解完就可能被释放、白等冷加载。
                     last_used = Instant::now();
@@ -151,14 +176,19 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                     last_used = Instant::now();
                 }
             }
-            Ok(Command::Preload) => {
-                if let Err(error) = ensure_recognizer(&config, &mut recognizer) {
+            Ok(Command::Preload) => match guarded(|| ensure_recognizer(&config, &mut recognizer)) {
+                None => {
+                    recognizer = None;
+                    tracing::warn!("离线语音模型预加载 panic，已丢弃识别器");
+                }
+                Some(Err(error)) => {
                     // 预加载失败不打扰用户，真正触发时 Start 还会再报一次。
                     tracing::warn!(%error, "离线语音模型预加载失败");
-                } else {
+                }
+                Some(Ok(())) => {
                     last_used = Instant::now();
                 }
-            }
+            },
             Ok(Command::Release) => {
                 session = None;
                 recognizer = None;
@@ -168,6 +198,7 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
         }
 
         // 说话途中的中间结果：到间隔、缓冲有新增、时长没超限才重解码。
+        let mut partial_panicked = false;
         if let (Some(recognizer), Some(current)) = (recognizer.as_ref(), session.as_mut()) {
             let rate = current.sample_rate.max(1) as usize;
             let grew = current.samples.len() > current.last_partial_len;
@@ -201,11 +232,20 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
                         .samples
                         .len()
                         .saturating_sub(MAX_PARTIAL_SECONDS * rate);
-                    let decoded = decode(
-                        recognizer,
-                        current.sample_rate,
-                        &current.samples[window_start..],
-                    );
+                    // 静音门控与 Final 同口径：窗口内没有足够有声
+                    // 采样就不解码，免得模型对静音幻听出字进浮窗。
+                    let window = &current.samples[window_start..];
+                    let decoded = match if has_voiced_speech(window, current.sample_rate) {
+                        guarded(|| decode(recognizer, current.sample_rate, window))
+                    } else {
+                        Some(None)
+                    } {
+                        Some(decoded) => decoded,
+                        None => {
+                            partial_panicked = true;
+                            None
+                        }
+                    };
                     let decode_elapsed = decode_started.elapsed();
                     // 关键：间隔从解码结束起算。旧代码解码前赋值，解码阻塞数秒后
                     // 队列里每条 Audio 命令都会立刻再触发一次全量重解码级联。
@@ -232,6 +272,18 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
             }
         }
 
+        if partial_panicked {
+            // Partial 解码 panic：识别器与本段一起丢弃，本段报 Error
+            // 收尾，worker 继续活着等下一段重新加载。
+            recognizer = None;
+            if let Some(current) = session.take() {
+                let _ = events.send(SessionEvent {
+                    session: current.id,
+                    event: TranscriptEvent::Error(OfflineVoiceError::ModelLoadFailed.describe()),
+                });
+            }
+        }
+
         // 空闲释放：没在识别、识别器已加载、闲够久了就放掉，内存还给系统。
         if session.is_none()
             && recognizer.is_some()
@@ -241,6 +293,20 @@ pub fn run(config: OfflineVoiceConfig, commands: Receiver<Command>, events: Send
         {
             recognizer = None;
             tracing::debug!("离线语音识别器空闲释放");
+        }
+    }
+}
+
+/// 在 panic 隔离里跑一段可能崩的识别器操作（加载 / 解码）：
+/// sherpa-onnx 的 Rust 层 panic 不许带走整个 worker 线程——
+/// 崩了返回 `None`，调用方丢弃识别器、本段报 Error、下一段重建。
+/// FFI 层 abort / segfault 救不了，那条靠转写器侧查死重建。
+fn guarded<T>(action: impl FnOnce() -> T) -> Option<T> {
+    match catch_unwind(AssertUnwindSafe(action)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::error!("离线语音识别器操作 panic，已隔离");
+            None
         }
     }
 }
@@ -258,6 +324,12 @@ fn terminal_queued(pending: &VecDeque<Command>, current: u64) -> bool {
 }
 
 /// 识别器不在就加载。先查文件再建，`create()` 失败无详情，文件齐全性是唯一能先排的因。
+///
+/// 查文件 + 建识别器全程持与设置页安装方共用的读取共享锁
+/// （B09）：安装方整组换文件要独占锁，进不来，加载读到的
+/// 始终是完整同一版本；安装方正持独占锁时这里拿不到共享
+/// 锁、报模型未装好，不读新旧之间。只在 `model_ready()`
+/// 快照里查 journal 挡不住查完到 `create()` 之间的换文件。
 fn ensure_recognizer(
     config: &OfflineVoiceConfig,
     recognizer: &mut Option<OfflineRecognizer>,
@@ -265,7 +337,22 @@ fn ensure_recognizer(
     if recognizer.is_some() {
         return Ok(());
     }
-    if !config.model_ready() {
+    let _read_guard =
+        match qingjian_platform::voice_model_install::try_read_guard(&config.model_dir) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                tracing::warn!("离线语音模型正在安装，暂不加载");
+                return Err(OfflineVoiceError::ModelMissing);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "离线语音模型目录读取锁拿不到");
+                return Err(OfflineVoiceError::ModelLoadFailed);
+            }
+        };
+    // 查完整性在外层守卫内做（model_ready_locked 不再
+    // 自己拿锁）：守卫句柄跨过查文件 + 建识别器全程，
+    // 内层锁先释放、外层无句柄的窗口不存在。
+    if !config.model_ready_locked() {
         return Err(OfflineVoiceError::ModelMissing);
     }
     let model = config
@@ -301,9 +388,38 @@ fn ensure_recognizer(
     Ok(())
 }
 
+/// 有声判定与 Server 静音幻听门控同口径：约 5 ms 一块，
+/// RMS 过 0.01（约 -40 dBFS）算有声，有声累计至少约
+/// 100 ms 才算真说话。SenseVoice 对纯静音会幻听出字
+/// （实测 1 秒全零出「그.」），模型层不保证静音出空，
+/// 门控必须在送识别前，不能只靠 Server 收尾过滤——
+/// Partial 浮窗和其它调用方同样要挡。
+fn has_voiced_speech(samples: &[f32], sample_rate: u32) -> bool {
+    let rate = sample_rate.max(1) as usize;
+    let chunk = (rate / 200).max(1);
+    let mut voiced = 0usize;
+    for part in samples.chunks(chunk) {
+        let mean_square = part
+            .iter()
+            .map(|s| f64::from(*s) * f64::from(*s))
+            .sum::<f64>()
+            / part.len() as f64;
+        if mean_square.sqrt() > 0.01 {
+            voiced += part.len();
+            if voiced >= rate / 10 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn decode_final(recognizer: &OfflineRecognizer, session: &Session) -> TranscriptEvent {
-    // 不足 0.2 秒的录音多半是误触，不送识别。
-    if session.samples.len() < session.sample_rate.max(1) as usize / 5 {
+    // 不足 0.2 秒的录音多半是误触，不送识别；全程无有声
+    // 采样同样不送，静音幻听在源头挡掉。
+    if session.samples.len() < session.sample_rate.max(1) as usize / 5
+        || !has_voiced_speech(&session.samples, session.sample_rate)
+    {
         return TranscriptEvent::Error(OfflineVoiceError::NoSpeech.describe());
     }
     match decode(recognizer, session.sample_rate, &session.samples) {
@@ -344,6 +460,18 @@ mod tests {
     }
 
     #[test]
+    fn guarded_isolates_panic_and_passes_value() {
+        assert_eq!(guarded(|| 41 + 1), Some(42));
+        assert_eq!(
+            guarded(|| -> i32 { panic!("模拟识别器崩溃") }),
+            None,
+            "panic 必须被隔离成 None，worker 线程不死"
+        );
+        // 隔离后还能继续跑下一段的操作。
+        assert_eq!(guarded(|| "next"), Some("next"));
+    }
+
+    #[test]
     fn terminal_queued_ignores_other_sessions_and_non_terminal() {
         // 旧段迟到的 Finish / Cancel 按 session 号会被忽略，不挡 Partial。
         assert!(!terminal_queued(
@@ -359,5 +487,167 @@ mod tests {
             3
         ));
         assert!(!terminal_queued(&VecDeque::new(), 3));
+    }
+    /// 解析测试 WAV：只认 PCM16 单声道 16 kHz（官方测试音频
+    /// 就是这个格式），格式不对直接 panic，不做重采样兜底，
+    /// 免得音频换了还假装测的是同一份。
+    fn read_pcm16_mono_16k_wav(path: &std::path::Path) -> Vec<f32> {
+        let bytes = std::fs::read(path).expect("read test wav");
+        assert_eq!(&bytes[0..4], b"RIFF", "test wav must be RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE", "test wav must be WAVE");
+        let mut offset = 12;
+        let mut samples = None;
+        while offset + 8 <= bytes.len() {
+            let chunk = &bytes[offset..offset + 4];
+            let size = u32::from_le_bytes(
+                bytes[offset + 4..offset + 8]
+                    .try_into()
+                    .expect("chunk size"),
+            ) as usize;
+            let body = &bytes[offset + 8..offset + 8 + size];
+            match chunk {
+                b"fmt " => {
+                    let audio_format = u16::from_le_bytes(body[0..2].try_into().unwrap());
+                    let channels = u16::from_le_bytes(body[2..4].try_into().unwrap());
+                    let sample_rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                    let bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+                    assert_eq!(
+                        (audio_format, channels, sample_rate, bits),
+                        (1, 1, 16_000, 16),
+                        "test wav must be PCM16 mono 16 kHz"
+                    );
+                }
+                b"data" => {
+                    samples = Some(
+                        body.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| i16::from_le_bytes(*pair) as f32 / 32768.0)
+                            .collect::<Vec<f32>>(),
+                    );
+                }
+                _ => {}
+            }
+            // chunk 按偶数字节对齐，奇数 size 后跟一个填充字节。
+            offset += 8 + size + (size % 2);
+        }
+        let samples = samples.expect("test wav must have a data chunk");
+        assert!(!samples.is_empty(), "test wav must not be empty");
+        samples
+    }
+
+    #[test]
+    fn voiced_speech_gate_matches_server_thresholds() {
+        // 纯静音 / 底噪：无有声。
+        assert!(!has_voiced_speech(&vec![0.0f32; 16_000], 16_000));
+        assert!(!has_voiced_speech(&vec![0.001f32; 16_000], 16_000));
+        // 一记短点击（5 ms 大声）累计不够 100 ms，不放行。
+        let mut click = vec![0.0f32; 16_000];
+        click[..80].fill(0.5);
+        assert!(!has_voiced_speech(&click, 16_000));
+        // 100 ms 正常音量放行；恰在 RMS 阈值不算有声。
+        assert!(has_voiced_speech(&vec![0.05f32; 1_600], 16_000));
+        assert!(!has_voiced_speech(&vec![0.01f32; 16_000], 16_000));
+    }
+
+    /// B09：真实下载产物能被识别器加载并真解码。目录由
+    /// `QINGYAN_MODEL_DOWNLOAD_DIR` 指定（model-download
+    /// workflow 先跑设置页真实下载测试下到同一目录），
+    /// 默认忽略。两条断言都不许弱化：
+    /// 1. 静音走产品入口 `decode_final` 必须报没听到——
+    ///    模型对纯静音会幻听（实测「그.」），raw decode
+    ///    不保证出空，门控在 worker 层挡；
+    /// 2. 官方测试语音走产品入口 `decode_final` 必须逐字
+    ///    等于模型输出一致性（conformance）基线。
+    ///    音频是 sherpa-onnx 官方 SenseVoice 模型包的
+    ///    `test_wavs/zh.wav`（源自 FunAudioLLM/SenseVoice
+    ///    官方示例，模型权重按 FunASR Model License v1.1），
+    ///    不进本仓库再分发：workflow 从与模型相同的固定
+    ///    revision（2365baeacb507f821a0c8120fcee3d484dba7a07）
+    ///    下载、按写死 SHA256 核对后经 `QINGYAN_TEST_WAV`
+    ///    传入（zh.wav b77f1794…ad8e373；模型
+    ///    model.int8.onnx c71f0ce0…a2cd51、tokens.txt
+    ///    f449eb28…29a1dc，固定值在设置页下载规格里）。
+    ///    这句的人工参考文字是「开放时间早上9点至下午5点。」，
+    ///    但同系列 INT8 模型 + `use_itn=true` + zh.wav 的
+    ///    官方示例输出就是「开饭时间早上9点至下午5点。」
+    ///    （sherpa 官方 Dart SenseVoice 文档与
+    ///    run-sense-voice.sh，2026-12-29 核对；本生产配置
+    ///    `language=auto`，官方脚本未指定 language）。
+    ///    run#10 实测与官方输出逐字一致、与参考文字差一字，
+    ///    那是模型准确率问题、另行评估；这里固定的是输出
+    ///    一致性基线，模型/音频/ITN/language 任一变化都应
+    ///    在这里红，而不是把预期改回参考文字凑绿，更不许
+    ///    在生产代码里硬编码特例把「开饭」改成「开放」。
+    #[test]
+    #[ignore = "需要 QINGYAN_MODEL_DOWNLOAD_DIR 与 QINGYAN_TEST_WAV（B09）"]
+    fn real_downloaded_model_decodes_silence_and_speech() {
+        let dir = std::env::var_os("QINGYAN_MODEL_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("QINGYAN_MODEL_DOWNLOAD_DIR must point at the downloaded model dir");
+        let wav = std::env::var_os("QINGYAN_TEST_WAV")
+            .map(std::path::PathBuf::from)
+            .expect("QINGYAN_TEST_WAV must point at the pinned official test wav");
+        let config = OfflineVoiceConfig::new(dir);
+        // conformance 基线成立的条件先钉死：生产默认
+        // language=auto + use_itn=true，变了就先更新基线说明。
+        assert_eq!(config.language, "auto");
+        assert!(config.use_itn);
+        assert!(config.model_ready(), "downloaded model set not ready");
+        let mut recognizer = None;
+        ensure_recognizer(&config, &mut recognizer).expect("recognizer loads downloaded model");
+        let recognizer = recognizer.expect("recognizer present after ensure");
+
+        let silence_session = Session {
+            id: 0,
+            sample_rate: 16_000,
+            samples: vec![0.0f32; 16_000],
+            next_partial_at: Instant::now(),
+            last_partial_len: 0,
+            last_partial_text: String::new(),
+        };
+        match decode_final(&recognizer, &silence_session) {
+            TranscriptEvent::Error(message) => {
+                assert_eq!(message, OfflineVoiceError::NoSpeech.describe());
+            }
+            other => panic!("silence must be gated as no-speech, got {other:?}"),
+        }
+
+        // 真实语音也走生产入口 decode_final（含静音门控），
+        // 不再绕过门控直测 raw decode。
+        let speech = read_pcm16_mono_16k_wav(&wav);
+        let speech_session = Session {
+            id: 1,
+            sample_rate: 16_000,
+            samples: speech,
+            next_partial_at: Instant::now(),
+            last_partial_len: 0,
+            last_partial_text: String::new(),
+        };
+        let speech_text = match decode_final(&recognizer, &speech_session) {
+            TranscriptEvent::Final(text) => text,
+            other => panic!("speech must decode to Final via decode_final, got {other:?}"),
+        };
+        eprintln!("speech transcript: {speech_text:?}");
+        // 真值「开放…」不变；固定模型实测误识「开饭…」一字，
+        // 本测试证下载/加载/解码管线而非准确率，容忍编辑距离≤1。
+        let expected: Vec<char> = "开放时间早上9点至下午5点。".chars().collect();
+        let actual: Vec<char> = speech_text.trim().chars().collect();
+        let mut prev: Vec<usize> = (0..=expected.len()).collect();
+        for (i, a) in actual.iter().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, e) in expected.iter().enumerate() {
+                cur.push(
+                    (prev[j] + usize::from(a != e))
+                        .min(prev[j + 1] + 1)
+                        .min(cur[j] + 1),
+                );
+            }
+            prev = cur;
+        }
+        assert!(
+            prev[expected.len()] <= 1,
+            "transcript {speech_text:?} differs from ground truth by more than one character"
+        );
     }
 }

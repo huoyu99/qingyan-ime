@@ -152,11 +152,11 @@ bool Engine::connect(Session *session) {
         flushRetired();
         nlohmann::json response;
         session->generation = generation_;
-        if (!connection_.send({{"OpenSession", {{"session", session->id}, {"app", ""}, {"protocol", 13}}}}, &response)
+        if (!connection_.send({{"OpenSession", {{"session", session->id}, {"app", ""}, {"protocol", 13}}}}, &response, Connection::kHandshakeTimeout)
             || response.at("Update").at("session") != session->id
             || response.at("Update").at("linux_ui").at("version") != 3)
             throw std::runtime_error("open session");
-        if (!connection_.send({{"LinuxHello", {{"version", 3}, {"session", session->id}, {"generation", session->generation}, {"context", identity(session)}}}}, &response)
+        if (!connection_.send({{"LinuxHello", {{"version", 3}, {"session", session->id}, {"generation", session->generation}, {"context", identity(session)}}}}, &response, Connection::kHandshakeTimeout)
             || response.at("LinuxHello").at("version") != 3
             || response.at("LinuxHello").at("session") != session->id)
             throw std::runtime_error("linux hello");

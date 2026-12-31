@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <atomic>
 #include <chrono>
+#include <optional>
 namespace qingjian {
 class Connection {
 public:
@@ -13,7 +14,11 @@ public:
     Connection &operator=(const Connection &) = delete;
     ~Connection();
     bool open();
-    bool send(const nlohmann::json &message, nlohmann::json *response = nullptr);
+    /// 握手不在按键热路径上：Server 主线程串行处理，CI/高负载下 200ms 偶发不够，
+    /// 与 Windows DLL 的 2 秒总期限对齐；按键与轮询仍用构造时的 200ms。
+    static constexpr std::chrono::milliseconds kHandshakeTimeout{2000};
+    bool send(const nlohmann::json &message, nlohmann::json *response = nullptr,
+              std::optional<std::chrono::milliseconds> budget = std::nullopt);
     bool connected() const { return fd_ >= 0; }
     /// 只供事件循环观察断线；收发仍统一通过 send。
     int fd() const { return fd_; }

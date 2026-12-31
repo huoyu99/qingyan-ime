@@ -13,10 +13,10 @@
 //! 可证的上限。真实设备释放与系统麦克风图标时序靠停机日志
 //! 和集中真机测，不凭图标推断根因。
 //!
-//! 停机时序日志（量化松键后麦克风残留多久）：`stop` 请求、最后采样
-//! 交回、`stop_stream` 返回、录音线程退出（设备对象已释放）、join
-//! 结果，各记相对毫秒。只记时间与状态（采样个数、退出原因），
-//! 不记任何音频内容。
+//! 时序日志（量化麦克风开 / 关残留多久）：`start` 请求、设备流
+//! 启动、首块采样交回；`stop` 请求、最后采样交回、`stop_stream`
+//! 返回、录音线程退出（设备对象已释放）、join 结果，各记相对
+//! 毫秒。只记时间与状态（采样个数、退出原因），不记音频内容。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +49,16 @@ const STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 /// 不存音频内容。
 #[derive(Default)]
 struct StopTiming {
+    /// `start` 请求时刻（Router 线程记）：启动残留从这一刻起算。
+    start_requested: Option<Instant>,
+
+    /// 设备流真正启动的时刻（录音线程记）：与首块采样一起
+    /// 量化「按下到麦克风真开 / 真收到声音」的延迟。
+    stream_started: Option<Instant>,
+
+    /// 首块采样成功交回状态机的时刻。
+    first_sample: Option<Instant>,
+
     /// `stop` 首次被调用的时刻（重复 `stop` 不覆盖）。
     requested: Option<Instant>,
 
@@ -86,8 +96,29 @@ fn note_stop_requested(timing: &SharedStopTiming) -> (Option<Instant>, Option<In
 
 fn note_sample_sent(timing: &SharedStopTiming, count: usize) {
     with_timing(timing, |timing| {
-        timing.last_sample = Some(Instant::now());
+        let now = Instant::now();
+        if timing.first_sample.is_none() {
+            timing.first_sample = Some(now);
+            tracing::info!(
+                start_request_to_first_sample_ms = ?elapsed_ms(timing.start_requested),
+                stream_start_to_first_sample_ms = ?elapsed_ms(timing.stream_started),
+                sample_count = count,
+                "麦克风首块采样交回"
+            );
+        }
+        timing.last_sample = Some(now);
         timing.last_sample_count = count;
+    });
+}
+
+/// 记下设备流启动时刻并记启动延迟日志（只记时间，不记内容）。
+fn note_stream_started(timing: &SharedStopTiming) {
+    with_timing(timing, |timing| {
+        timing.stream_started = Some(Instant::now());
+        tracing::info!(
+            start_request_to_stream_start_ms = ?elapsed_ms(timing.start_requested),
+            "麦克风设备流已启动"
+        );
     });
 }
 
@@ -154,7 +185,10 @@ impl Recorder for WasapiRecorder {
         self.stop();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let timing: SharedStopTiming = Arc::default();
+        let timing: SharedStopTiming = Arc::new(Mutex::new(StopTiming {
+            start_requested: Some(Instant::now()),
+            ..StopTiming::default()
+        }));
         let thread_timing = Arc::clone(&timing);
         let thread = thread::Builder::new()
             .name("qingjian-voice-record".to_owned())
@@ -348,6 +382,7 @@ fn capture_loop(
         }
         Some(result) => result.map_err(|error| format!("麦克风启动失败：{error}"))?,
     }
+    note_stream_started(timing);
 
     let bytes_per_sample = usize::from(bits / 8);
     let frame_bytes = channels * bytes_per_sample;
@@ -498,7 +533,10 @@ mod tests {
 
     #[test]
     fn stop_timing_first_request_wins_and_tracks_last_sample() {
-        let timing: SharedStopTiming = Arc::default();
+        let timing: SharedStopTiming = Arc::new(Mutex::new(StopTiming {
+            start_requested: Some(Instant::now()),
+            ..StopTiming::default()
+        }));
         // 还没停过、没交过采样：快照全空，日志照实报缺失
         assert_eq!(timing_snapshot(&timing), (None, None, 0));
         note_sample_sent(&timing, 80);
@@ -512,6 +550,23 @@ mod tests {
         // 尾巴采样更新最后采样个数
         note_sample_sent(&timing, 16);
         assert_eq!(timing_snapshot(&timing).2, 16);
+    }
+
+    #[test]
+    fn start_timing_tracks_stream_and_first_sample() {
+        let timing: SharedStopTiming = Arc::new(Mutex::new(StopTiming {
+            start_requested: Some(Instant::now()),
+            ..StopTiming::default()
+        }));
+        note_stream_started(&timing);
+        note_sample_sent(&timing, 160);
+        note_sample_sent(&timing, 160);
+        with_timing(&timing, |timing| {
+            assert!(timing.stream_started.is_some());
+            let first = timing.first_sample.expect("首块采样应记时刻");
+            // 第二块不覆盖首块时刻，last_sample 照常更新。
+            assert!(timing.last_sample.is_some_and(|last| last >= first));
+        });
     }
 
     #[test]

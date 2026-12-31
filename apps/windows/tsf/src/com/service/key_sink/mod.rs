@@ -30,6 +30,80 @@ use crate::com::key::inject::{
 use crate::com::key::preserved;
 use crate::com::log::{key_label, log};
 
+/// 按下快照发送前复核（B18 / v15 安全回归）：判定拿到
+/// 普通等级 / 代次后还要发探针请求、可能重连，这期间
+/// 字段可能已切走、私密置真、纪元失效。发送前任一
+/// 条件不成立就整记放弃，绝不拿旧快照在失效字段开录
+/// 或把文本提交过去。只判状态，不阻塞宿主：复核都是
+/// 本地读 + 一次新鲜定级，不等待异步结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoicePressReject {
+    NoContext,
+    SharedPrivate,
+    KeyboardDisabled,
+    KeyboardStateUnknown,
+    EpochChanged,
+    ContextChanged,
+    NotFocused,
+    GradeChanged,
+}
+
+impl VoicePressReject {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::NoContext => "no-context",
+            Self::SharedPrivate => "shared-private",
+            Self::KeyboardDisabled => "keyboard-disabled",
+            Self::KeyboardStateUnknown => "keyboard-state-unknown",
+            Self::EpochChanged => "epoch-changed",
+            Self::ContextChanged => "context-changed",
+            Self::NotFocused => "not-focused",
+            Self::GradeChanged => "grade-or-generation-changed",
+        }
+    }
+}
+
+/// 复核输入全是调用方刚读到的当前状态；`snapshot` 是
+/// 判定那一刻的 `(等级, 代次)`，`current` 是发送前
+/// 重读的新鲜定级。两者必须完全一致且为确知普通。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn voice_press_reject(
+    snapshot: (qingjian_platform::protocol::FieldGrade, u64),
+    current: (qingjian_platform::protocol::FieldGrade, u64),
+    has_context: bool,
+    shared_private: bool,
+    keyboard_disabled: Option<bool>,
+    epoch_unchanged: bool,
+    context_unchanged: bool,
+    focused: bool,
+) -> Option<VoicePressReject> {
+    use qingjian_platform::protocol::FieldGrade;
+    if !has_context {
+        return Some(VoicePressReject::NoContext);
+    }
+    if shared_private {
+        return Some(VoicePressReject::SharedPrivate);
+    }
+    match keyboard_disabled {
+        Some(true) => return Some(VoicePressReject::KeyboardDisabled),
+        None => return Some(VoicePressReject::KeyboardStateUnknown),
+        Some(false) => {}
+    }
+    if !epoch_unchanged {
+        return Some(VoicePressReject::EpochChanged);
+    }
+    if !context_unchanged {
+        return Some(VoicePressReject::ContextChanged);
+    }
+    if !focused {
+        return Some(VoicePressReject::NotFocused);
+    }
+    if snapshot.0 != FieldGrade::Ordinary || snapshot.1 == 0 || current != snapshot {
+        return Some(VoicePressReject::GradeChanged);
+    }
+    None
+}
+
 impl ITfKeyEventSink_Impl for TextService_Impl {
     /// 失焦：把敲了一半的拼音原样落定（对应 macOS 的 `commitComposition`）。切窗口时这条回调不触发，
     /// 靠的是 [`crate::com::focus`]；两条路都汇到 [`TextService_Impl::set_focus`]，落定只有一份。
@@ -48,17 +122,19 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if self.keyboard_disabled(&pic) {
             return Ok(FALSE);
         }
-        if self.voice_suppress_vk.get() == Some(vk) {
+        if self.voice_suppressed(vk, is_extended(lparam)) {
             return Ok(TRUE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
         // 语音触发键（缺省 Ctrl + Shift + 空格）按住说话：吃下，OnKeyDown 报 Server 开录音。
         // 私密框不吃（Server 还会再判一次）；带 Alt / Win 的组合 Server 已滤掉不下发。
-        if !self.shared.is_private()
-            && self.editable_focus()
-            && self
-                .voice_hotkey()
-                .is_some_and(|hotkey| hotkey.matches(&event))
+        // 扩展键标志区分小键盘键与专用导航键（Ctrl+小键盘1 与 Ctrl+End 同报
+        // VK_END，只有后者带标志），见 VoiceHotkey::is_main_key。
+        // 热键命中先记下击键上下文再定级：pic 是这一刻的权威字段，
+        // 记下的旧上下文（同文档上一个字段）探针缓存不能判它。
+        if self
+            .voice_hotkey_decision(&pic, &event, is_extended(lparam), "test")
+            .is_some()
         {
             return Ok(TRUE);
         }
@@ -70,6 +146,18 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(eat.into());
         }
         let eat = self.would_eat(&event);
+        // Explorer 改名框无法输入定位（真机 P0）：只记宿主与判定，
+        // 不记键内容。eat=true 后无组句/无上屏看 composition 日志，
+        // eat=false 说明键原生交回应用、问题在应用侧焦点。
+        if crate::com::host_app_name().is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+        {
+            log(&format!(
+                "explorer key test: eat={eat} composing={} english={} private={}",
+                self.shared.composing(),
+                self.mode_state.english(),
+                self.shared.is_private()
+            ));
+        }
         // 不吃的键交给应用：用户的动作已经离开这段组句了，
         // 「刚删空」到此作废（issue #932）。不清的话它会一直留着，
         // 下一轮在组句外长按退格时第一记被吃、系统的自动重复被截断，
@@ -86,15 +174,16 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         if self.keyboard_disabled(&pic) {
             return Ok(FALSE);
         }
-        if self.voice_suppress_vk.get() == Some(vk) {
+        if self.voice_suppressed(vk, is_extended(lparam)) {
             return Ok(TRUE);
         }
         let event = self.key_event(vk, is_repeat(lparam));
-        if !self.shared.is_private()
-            && self.editable_focus()
-            && let Some(hotkey) = self.voice_hotkey().filter(|hotkey| hotkey.matches(&event))
+        if let Some(hotkey) = self.voice_hotkey()
+            && hotkey.matches(&event, is_extended(lparam))
+            && let Some((grade, generation)) =
+                self.voice_hotkey_decision(&pic, &event, is_extended(lparam), "down")
         {
-            self.press_voice_key(&pic, hotkey);
+            self.press_voice_key(&pic, hotkey, grade, generation);
             return Ok(TRUE);
         }
         if let Some(next) = self.pending_preflight.borrow_mut().take() {
@@ -103,29 +192,34 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         Ok(self.handle_key(pic, event).into())
     }
 
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
-        if self.voice_suppress_vk.get() == Some(wparam.0 as u32) {
+        if self.voice_suppressed(wparam.0 as u32, is_extended(lparam)) {
             return Ok(TRUE);
         }
         // 语音触发键松开（主键或任一修饰键先抬起都算）：吃下，OnKeyUp 报 Server 收尾。
-        Ok(self.voice_release_key(wparam.0 as u32).into())
+        Ok(self
+            .voice_release_key(wparam.0 as u32, is_extended(lparam))
+            .into())
     }
 
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         self.last_passthrough_key.set(None);
         self.note_key_up(wparam.0 as u32);
-        if self.voice_suppress_vk.get() == Some(wparam.0 as u32) {
-            self.voice_suppress_vk.set(None);
+        let extended = is_extended(lparam);
+        if self.voice_suppressed(wparam.0 as u32, extended) {
+            self.voice_suppress.set(None);
             return Ok(TRUE);
         }
-        if self.voice_release_key(wparam.0 as u32) {
-            // 修饰键先抬起、主键还按着：抑制主键重复直到它抬起。
+        if self.voice_release_key(wparam.0 as u32, extended) {
+            // 修饰键先抬起、主键还按着：抑制主键的重复与抬起直到它物理
+            // 抬起。抑制认触发键的全部物理报法（小键盘数字键 / 导航键
+            // 报法随 NumLock 与修饰键状态变），专用导航键不在内。
             if let Some(hotkey) = self.voice_hotkey_snapshot.get()
-                && hotkey.virtual_key() != wparam.0 as u32
+                && !hotkey.is_main_key(wparam.0 as u32, extended)
             {
-                self.voice_suppress_vk.set(Some(hotkey.virtual_key()));
+                self.voice_suppress.set(Some(hotkey));
             }
             self.release_voice_key();
             return Ok(TRUE);
@@ -277,6 +371,54 @@ impl TextService_Impl {
         disabled
     }
 
+    /// 语音热键这一记吃不吃，并记脱敏诊断事件（B18 链路定位）：
+    /// 热键命中时记 grade / generation / 探针结果与原因；缺省组合
+    /// 到达但 Server 没下发触发键时也记一条，分清 synthetic 键
+    /// 没到 TSF、设置没下发、字段 Unknown 三种断点。不记键内容
+    /// 之外的任何用户数据（组合本身是配置，不是输入内容）。
+    fn voice_hotkey_decision(
+        &self,
+        pic: &Ref<ITfContext>,
+        event: &KeyEvent,
+        extended: bool,
+        stage: &str,
+    ) -> Option<(qingjian_platform::protocol::FieldGrade, u64)> {
+        let Some(hotkey) = self.voice_hotkey() else {
+            if is_default_voice_combo(event) {
+                log(&format!(
+                    "voice hotkey {stage}: default combo reached TSF but no hotkey issued by server (settings not delivered or voice disabled)"
+                ));
+            }
+            return None;
+        };
+        if !hotkey.matches(event, extended) {
+            return None;
+        }
+        if self.shared.is_private() {
+            log(&format!(
+                "voice hotkey {stage}: matched but shared private flag set, not eaten"
+            ));
+            return None;
+        }
+        let Ok(context) = pic.ok() else {
+            log(&format!(
+                "voice hotkey {stage}: matched but no context, not eaten"
+            ));
+            return None;
+        };
+        self.note_key_context(context);
+        let (grade, generation) = self.field_grade();
+        let eat = grade == qingjian_platform::protocol::FieldGrade::Ordinary;
+        log(&format!(
+            "voice hotkey {stage}: matched grade={grade:?} generation={generation} eat={eat} {}",
+            crate::com::edit::privacy_probe_diagnostic(context)
+        ));
+        // 吃下时把定级这一刻的等级 / 代次交给按下原子
+        // 携带（v15）：Server 判开录用同一份证据，不靠
+        // 上一拍 SyncMode 的已存值（B18 冷点击落后拒绝）。
+        eat.then_some((grade, generation))
+    }
+
     /// Server 下发的语音触发键；语音关 / 没配时为 `None`，DLL 不吃这个组合。
     fn voice_hotkey(&self) -> Option<VoiceHotkey> {
         self.input_settings
@@ -287,12 +429,21 @@ impl TextService_Impl {
     /// 触发键按下：先报 Server 开录音（浮窗锚点先用退路，保证录音即时），
     /// 再起只读编辑会话量光标矩形补发锚点让浮窗贴光标，并开轮询等最终文本。
     /// 自动重复不重报；连不上 Server 就不进语音态，键已吃下这一记（免得空格漏进应用）。
-    fn press_voice_key(&self, pic: &Ref<ITfContext>, hotkey: VoiceHotkey) {
+    fn press_voice_key(
+        &self,
+        pic: &Ref<ITfContext>,
+        hotkey: VoiceHotkey,
+        grade: qingjian_platform::protocol::FieldGrade,
+        generation: u64,
+    ) {
         if self.voice_key_down.replace(true) {
             return;
         }
         // 快照按下这一刻的触发键：松开只认它，录音中改配置不影响收尾。
         self.voice_hotkey_snapshot.set(Some(hotkey));
+        // 快照失效纪元：探针请求 / 重连期间切字段、失焦
+        // 都会让纪元变化，发送前复核据此整记放弃。
+        let epoch_before = crate::com::field::current_epoch();
         let context = pic.ok().ok().cloned();
         if let Some(context) = &context {
             // 最终文本经轮询交回时要写进这个文档，先记下上下文。
@@ -315,6 +466,39 @@ impl TextService_Impl {
             log("voice key: server not connected, not recording");
             return;
         }
+        // 发送前复核（v15 安全回归）：判定后发过探针
+        // 请求、可能重连过，期间字段可能已失效 / 切走 /
+        // 私密置真。重读当前焦点上下文、共享私密、禁
+        // 键盘三态、纪元与新鲜定级，任一与按下快照对
+        // 不上就放弃这一记，绝不拿旧 grade/generation
+        // 在失效字段开录。复核不等待异步探针，不阻塞
+        // 宿主；放弃后松开判定靠 voice_key_down 已清，
+        // 不会误发收尾。诊断只记原因分类与等级代次。
+        let reject = match &context {
+            None => Some(VoicePressReject::NoContext),
+            Some(context) => voice_press_reject(
+                (grade, generation),
+                self.field_grade(),
+                true,
+                self.shared.is_private(),
+                crate::com::context::keyboard_disabled_state(context),
+                crate::com::field::epoch_current(epoch_before),
+                self.focus_document_context().is_some_and(|current| {
+                    crate::com::canonical_id(&current) == crate::com::canonical_id(context)
+                }),
+                self.context_is_focused(context),
+            ),
+        };
+        if let Some(reject) = reject {
+            self.voice_key_down.set(false);
+            self.voice_hotkey_snapshot.set(None);
+            log(&format!(
+                "voice key down aborted before send: reason={} grade={grade:?} generation={generation} epoch={}",
+                reject.label(),
+                crate::com::field::current_epoch()
+            ));
+            return;
+        }
         // 提示浮窗的退路锚点：组句时量到的候选锚点最准；没组句时 anchor 已被清、
         // Server 的 last_rect 也随候选窗收起而清，都靠不住，退到鼠标位置，
         // 保证浮窗先有地方摆；随后编辑会话量到的光标矩形会补发过来贴准。
@@ -327,7 +511,7 @@ impl TextService_Impl {
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.voice_key(true, rect));
+            .map(|client| client.voice_key(true, rect, Some(grade), Some(generation)));
         match sent {
             Some(Ok(())) => {
                 self.shared.set_voice_active(true);
@@ -355,14 +539,23 @@ impl TextService_Impl {
     }
 
     /// 抬起的这个键算不算松开语音触发键（正按着才算）。
-    fn voice_release_key(&self, vk: u32) -> bool {
+    fn voice_release_key(&self, vk: u32, extended: bool) -> bool {
         // 只认按下时的快照：录音中触发键被热加载改掉，松开判定
         // 拿新键会认不出这记抬起，录音一直开着收不了尾。
         self.voice_key_down.get()
             && self
                 .voice_hotkey_snapshot
                 .get()
-                .is_some_and(|hotkey| hotkey.is_release_key(vk))
+                .is_some_and(|hotkey| hotkey.is_release_key(vk, extended))
+    }
+
+    /// 修饰键先松开后主键还按着：这一记是不是要抑制的主键重复 / 抬起。
+    /// 按触发键的物理报法认（见 [`VoiceHotkey::is_main_key`]），
+    /// 小键盘键抬起能清掉抑制，专用导航键不会被误吃。
+    fn voice_suppressed(&self, vk: u32, extended: bool) -> bool {
+        self.voice_suppress
+            .get()
+            .is_some_and(|hotkey| hotkey.is_main_key(vk, extended))
     }
 
     /// 触发键松开 / 失焦：报 Server 收尾识别。轮询保持开着，最终文本交回后
@@ -376,7 +569,7 @@ impl TextService_Impl {
             .engine
             .borrow_mut()
             .as_mut()
-            .map(|client| client.voice_key(false, None));
+            .map(|client| client.voice_key(false, None, None, None));
         match sent {
             Some(Ok(())) => log("voice key up: finishing"),
             _ => {
@@ -714,8 +907,9 @@ impl TextService_Impl {
                 if !self.shared.is_private() {
                     let m = event.modifiers;
                     log(&format!(
-                        "key {} ctrl={} alt={} shift={} caps={} en={} candidates={} preedit_len={} commit_len={} consumed={consumed}",
+                        "key {} host={} ctrl={} alt={} shift={} caps={} en={} candidates={} preedit_len={} commit_len={} consumed={consumed}",
                         key_label(event.virtual_key, event.character),
+                        crate::com::host_app_name().unwrap_or_default(),
                         m.ctrl,
                         m.alt,
                         m.shift,
@@ -810,6 +1004,13 @@ impl TextService_Impl {
     }
 }
 
+/// 缺省语音组合 Ctrl+Shift+Space（只用于诊断日志：组合到达
+/// TSF 但 Server 没下发触发键时定位设置下发断点）。
+fn is_default_voice_combo(event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    event.virtual_key == VK_SPACE.0 as u32 && m.ctrl && m.shift && !m.alt && !m.win
+}
+
 fn is_shift(vk: u32) -> bool {
     [VK_SHIFT, VK_LSHIFT, VK_RSHIFT]
         .iter()
@@ -852,6 +1053,15 @@ fn guard_backspace(event: &KeyEvent, emptied: bool) -> bool {
 /// 见 issue #932。手动连按每一记都不带这个位，隔多近都照删。
 fn is_repeat(lparam: LPARAM) -> bool {
     (lparam.0 >> 30) & 1 != 0
+}
+
+/// 这一记是不是扩展键：`lParam` 的 bit 24（`KF_EXTENDED`）。专用导航区的
+/// Insert / Delete / Home / End / PageUp / PageDown / 方向键与右 Ctrl / Alt
+/// 带这个标志，小键盘数字键不带——Ctrl+小键盘1 与 Ctrl+End 同报 `VK_END`，
+/// 靠它区分（B05）。小键盘回车 / 除号是带标志的例外，但它们不是语音
+/// 触发键的主键，不影响判定。
+fn is_extended(lparam: LPARAM) -> bool {
+    (lparam.0 >> 24) & 1 != 0
 }
 
 /// Server 回的数字结果能否在 Test 阶段直接放行（不吃、不 InsertText）。

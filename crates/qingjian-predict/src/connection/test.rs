@@ -1,6 +1,8 @@
 //! 云服务连通性测试：偏好设置「云服务」页的「测试连接」按钮用。
 //! 起一个线程用当前配置发一条最小的聊天请求，结果经通道回来；调用方在主线程轮询 [`ConnectionTest::poll`]。
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Instant;
@@ -24,6 +26,9 @@ const MAX_TOKENS: u32 = 32;
 pub struct ConnectionTest {
     /// 测试线程送回的结果；线程只发一次。
     result: mpsc::Receiver<Result<ConnectionReport, PredictError>>,
+
+    /// 结果（或线程已死的结论）是否已被取走，取走后 `poll` 永远返回 `None`。
+    finished: Cell<bool>,
 }
 
 impl ConnectionTest {
@@ -46,7 +51,14 @@ impl ConnectionTest {
         std::thread::Builder::new()
             .name("qingjian-connection-test".to_owned())
             .spawn(move || {
-                let outcome = run(&client, model);
+                // 线程里 panic（例如 TLS provider 没装好）也必须送回一个错误：
+                // 直接 unwind 会让发送端被 drop，调用方只能干等到自己的超时。
+                let outcome = catch_unwind(AssertUnwindSafe(|| run(&client, model)))
+                    .unwrap_or_else(|_| {
+                        Err(PredictError::Runtime(std::io::Error::other(
+                            "connection test thread panicked",
+                        )))
+                    });
                 match &outcome {
                     Ok(report) => tracing::info!(
                         model = %report.model,
@@ -59,7 +71,10 @@ impl ConnectionTest {
                 // 收的一方不在了（窗口关了、又点了一次）就算了
                 let _ = sender.send(outcome);
             })?;
-        Ok(Self { result })
+        Ok(Self {
+            result,
+            finished: Cell::new(false),
+        })
     }
 
     /// 一直等到结果（在自己的线程里等，等到了再去叫醒界面）。请求有超时，不会永远等下去。
@@ -72,8 +87,25 @@ impl ConnectionTest {
     }
 
     /// 结果到了就取走；没到返回 `None`。取走之后再调永远是 `None`。
+    /// 线程已死却没送回结果时返回错误，不能和「还没到」混为一谈，
+    /// 否则调用方会一直轮询到自己的超时（探活活锁）。
     pub fn poll(&self) -> Option<Result<ConnectionReport, PredictError>> {
-        self.result.try_recv().ok()
+        if self.finished.get() {
+            return None;
+        }
+        match self.result.try_recv() {
+            Ok(outcome) => {
+                self.finished.set(true);
+                Some(outcome)
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.finished.set(true);
+                Some(Err(PredictError::Runtime(std::io::Error::other(
+                    "connection test thread exited without a result",
+                ))))
+            }
+        }
     }
 }
 
@@ -98,4 +130,34 @@ fn run(client: &ChatClient, model: String) -> Result<ConnectionReport, PredictEr
         elapsed: started.elapsed(),
         reply: reply.trim().to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：探活线程 panic/退出却没送回结果时，`poll` 必须当场报错，
+    /// 不能返回 `None` 让调用方轮询到超时；报错只给一次，之后永远 `None`。
+    #[test]
+    fn poll_surfaces_thread_death_instead_of_polling_forever() {
+        let (sender, result) = mpsc::channel();
+        drop(sender);
+        let test = ConnectionTest {
+            result,
+            finished: Cell::new(false),
+        };
+        assert!(matches!(test.poll(), Some(Err(PredictError::Runtime(_)))));
+        assert!(test.poll().is_none());
+    }
+
+    #[test]
+    fn poll_is_none_while_thread_is_still_running() {
+        let (_sender, result) = mpsc::channel();
+        let test = ConnectionTest {
+            result,
+            finished: Cell::new(false),
+        };
+        assert!(test.poll().is_none());
+        assert!(test.poll().is_none());
+    }
 }

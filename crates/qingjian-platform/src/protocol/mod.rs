@@ -26,7 +26,14 @@ mod session;
 /// `InputSettings.server_protocol` 自报 >= 13 时才发锚点补发，老 Server
 /// （忽略未知字段、会把补发误读成普通按下重开录音）收不到补发；
 /// Server 侧也只认协议 >= 13 的会话发的 `anchor_only`。
-pub const PROTOCOL_VERSION: u32 = 14;
+/// v15：`VoiceKey` 原子携带按下这一刻的字段等级 / 代次
+/// （`grade` / `generation`，`Option` 区分新旧 DLL）——
+/// 只靠 `SyncMode` / `Poll` 上报时，冷点击的最新等级 /
+/// 代次会落后于 Server 已存值被新鲜期 / 代次拒绝（B18）。
+/// Server 只认协议 >= 15 的会话随按下带来的等级 / 代次，
+/// 老 DLL 不带字段走原已存值门控，不凭缺字段绕过拒绝；
+/// 老 Server 忽略未知字段，退回原行为。
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// 从哪个协议版本起 DLL 会在 `OpenSession` 后阻塞读一条 [`ServerMessage::SessionOpened`]。
 /// 门槛是固定值而不是当前版本：以后版本再升，没重启的应用里那些旧 DLL 仍在等这条回包，

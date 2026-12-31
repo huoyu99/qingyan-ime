@@ -2,6 +2,7 @@
 //! 只放最朴素的一行拼音；富样式的拼音行在候选窗口里另画。所有写操作都在异步读写编辑会话里做（理由见 `edit_session`）。
 
 mod caret;
+mod commit;
 mod control;
 mod shared;
 mod sink;
@@ -10,16 +11,18 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::time::Duration;
 
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::UI::TextServices::{
     INSERT_TEXT_AT_SELECTION_FLAGS, ITfComposition, ITfCompositionSink, ITfContext,
     ITfContextComposition, ITfContextView, ITfInsertAtSelection, ITfRange, TF_AE_END,
     TF_ANCHOR_END, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
-use windows::core::{Interface, Result};
+use windows::core::{Error, Interface, Result};
 
 use qingjian_platform::protocol::{CaretEdit, Frame, PreeditKind};
 
 use self::caret::NextChar;
+use self::commit::{CommitOps, InsertFailure, Readback, commit_once};
 pub(crate) use self::shared::Shared;
 use self::sink::CompositionSink;
 use super::edit::{InputContext, caret_rect, input_context, measured_rect, mouse_screen_rect};
@@ -101,7 +104,12 @@ pub(crate) fn apply(
         update_preedit(shared, context, ec, preedit)
     };
     if let Err(error) = inline {
-        super::log::log(&format!("inline preedit failed, candidates go on: {error}"));
+        super::log::log(&format!(
+            "inline preedit failed, candidates go on: host={} transitory={} preedit_len={} error={error}",
+            crate::com::host_app_name().unwrap_or_default(),
+            transitory(context),
+            preedit.chars().count()
+        ));
     }
     shared.set_preedit(preedit);
     if let Some(InputContext { private, before }) = input {
@@ -223,27 +231,146 @@ fn context_window(context: &ITfContext) -> u64 {
 }
 
 /// 有组句就把组句范围替换成 `text` 再结束组句，否则在选区插入。
+/// 单次提交判定在 [`commit::commit_once`]：只有证明文本还没写进文档
+/// （取不到组句范围，或 `SetText` 报错且读回仍是旧拼音 / 为空，如 Explorer
+/// 改名框拒绝组句范围）才退回选区插入一次；已写入后移光标 / 结束组句失败
+/// 只记日志，绝不再插入、也不清范围；写没写进去无法证明时报错且不二次写入。
+/// 日志只带宿主、状态与长度，不记文本内容。
 fn commit_text(shared: &Shared, context: &ITfContext, ec: u32, text: &str) -> Result<()> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
-    match shared.composition() {
-        Some(composition) => {
-            let range = unsafe { composition.GetRange()? };
-            unsafe { range.SetText(ec, 0, &utf16)? };
-            move_selection_to_end(context, ec, &range)?;
-            unsafe { composition.EndComposition(ec)? };
-            shared.set_composition(None);
+    let preedit_utf16: Vec<u16> = shared.preedit().encode_utf16().collect();
+    let mut ops = TsfCommitOps {
+        shared,
+        context,
+        ec,
+        composition: shared.composition(),
+        range: None,
+    };
+    let report = commit_once(&mut ops, &utf16, &preedit_utf16);
+    for error in &report.nonfatal {
+        super::log::log(&format!(
+            "commit_text nonfatal error: host={} transitory={} commit_len={} state={:?} insert_attempted={} error={error}",
+            crate::com::host_app_name().unwrap_or_default(),
+            transitory(context),
+            text.chars().count(),
+            report.write_state,
+            report.insert_attempted
+        ));
+    }
+    match report.error {
+        Some(error) => {
+            super::log::log(&format!(
+                "commit_text failed: host={} transitory={} commit_len={} state={:?} insert_attempted={} error={error}",
+                crate::com::host_app_name().unwrap_or_default(),
+                transitory(context),
+                text.chars().count(),
+                report.write_state,
+                report.insert_attempted
+            ));
+            Err(error)
         }
-        None => {
-            let insert: ITfInsertAtSelection = context.cast()?;
-            // 标志不能用 NOQUERY：它不回传 range，windows-rs 会把 NULL 当失败。
-            let range = unsafe {
-                insert.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &utf16)?
-            };
-            // 不移光标的话下一次插入又落在原处，字会从右往左堆。
-            move_selection_to_end(context, ec, &range)?;
+        None => Ok(()),
+    }
+}
+
+/// [`commit::CommitOps`] 的 TSF 实现：持有本次组句与当前范围
+/// （组句范围，或选区插入回传的范围），供状态机逐步调用。
+struct TsfCommitOps<'a> {
+    shared: &'a Shared,
+    context: &'a ITfContext,
+    ec: u32,
+    composition: Option<ITfComposition>,
+    range: Option<ITfRange>,
+}
+
+impl CommitOps for TsfCommitOps<'_> {
+    type Error = Error;
+
+    fn composition_range(&mut self) -> Result<bool> {
+        let Some(composition) = &self.composition else {
+            return Ok(false);
+        };
+        self.range = Some(unsafe { composition.GetRange()? });
+        Ok(true)
+    }
+
+    fn set_text(&mut self, text: &[u16]) -> Result<()> {
+        let Some(range) = &self.range else {
+            return Err(Error::from(E_FAIL));
+        };
+        unsafe { range.SetText(self.ec, 0, text) }
+    }
+
+    fn read_range(&mut self, max_units: usize) -> Readback {
+        let Some(range) = &self.range else {
+            return Readback::Unavailable;
+        };
+        // 多留一个单元：读满说明范围比已确认文本和旧拼音都长，对不上预期。
+        // 只读自己组句范围、只做相等核对，内容不记日志、不送 Server。
+        let mut buf = vec![0u16; max_units + 1];
+        let mut fetched = 0u32;
+        match unsafe { range.GetText(self.ec, 0, &mut buf[..], &mut fetched) } {
+            Ok(()) => {
+                let fetched = usize::try_from(fetched).unwrap_or(usize::MAX);
+                if fetched > max_units {
+                    Readback::Longer
+                } else {
+                    buf.truncate(fetched);
+                    Readback::Exact(buf)
+                }
+            }
+            Err(error) => {
+                super::log::log(&format!(
+                    "commit_text readback failed: host={} transitory={} error={error}",
+                    crate::com::host_app_name().unwrap_or_default(),
+                    transitory(self.context)
+                ));
+                Readback::Unavailable
+            }
         }
     }
-    Ok(())
+
+    fn clear_range(&mut self) -> Result<()> {
+        self.set_text(&[])
+    }
+
+    fn end_composition(&mut self) -> Result<()> {
+        // 不清文本：写入后 / 不确定时范围里可能正是已上屏文本。
+        // 成败都清本地句柄，防止旧组句范围之后被复用覆写。
+        let Some(composition) = self.composition.take() else {
+            self.shared.set_composition(None);
+            return Ok(());
+        };
+        let result = unsafe { composition.EndComposition(self.ec) };
+        self.shared.set_composition(None);
+        result
+    }
+
+    fn insert_at_selection(
+        &mut self,
+        text: &[u16],
+    ) -> std::result::Result<(), InsertFailure<Error>> {
+        let insert: ITfInsertAtSelection =
+            self.context.cast().map_err(InsertFailure::BeforeWrite)?;
+        // 标志不能用 NOQUERY：它不回传 range，windows-rs 会把 NULL 当失败。
+        match unsafe {
+            insert.InsertTextAtSelection(self.ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), text)
+        } {
+            Ok(range) => {
+                self.range = Some(range);
+                Ok(())
+            }
+            Err(error) => Err(InsertFailure::Uncertain(error)),
+        }
+    }
+
+    fn move_to_end(&mut self) -> Result<()> {
+        let Some(range) = &self.range else {
+            return Err(Error::from(E_FAIL));
+        };
+        // 不移光标的话下一次插入又落在原处，字会从右往左堆。
+        move_selection_to_end(self.context, self.ec, range)
+    }
 }
 
 fn update_preedit(shared: &Rc<Shared>, context: &ITfContext, ec: u32, preedit: &str) -> Result<()> {

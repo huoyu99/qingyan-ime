@@ -213,6 +213,22 @@ pub enum ClientMessage {
         /// （普通按下），照常服务。
         #[serde(default)]
         anchor_only: bool,
+
+        /// 按下这一刻 DLL 定级的字段等级（v15 原子触发）：
+        /// 与 `down = true` 同一条消息送达，Server 先按
+        /// 同会话 / 同字段有序落报再判开录，不等下一拍
+        /// `SyncMode` / `Poll`（冷点击最新等级落后已存值
+        /// 会被拒，B18）。`Option` 区分新旧 DLL：老 DLL
+        /// 不带读成 `None`，走原已存值门控，缺字段绝不
+        /// 当普通放行；锚点补发 / 松开不带。
+        #[serde(default)]
+        grade: Option<FieldGrade>,
+
+        /// 按下这一刻的字段代次（v15，与 `grade` 成对）：
+        /// Server 落报后开录绑定这一代次，交付复核同
+        /// `SyncMode` 上报。老 DLL 不带读成 `None`。
+        #[serde(default)]
+        generation: Option<u64>,
     },
 
     /// 关闭会话，释放 Server 侧状态。
@@ -250,10 +266,11 @@ impl ClientMessage {
 /// `Ordinary` 放行语音采集与交付）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FieldGrade {
-    /// 无法确认：没上下文 / 探针未回 / 老 DLL 未上报。不放行。
+    /// 无法确认：没上下文 / 探针未回 / 查不到作用域 / 老 DLL 未上报。不放行。
     #[default]
     Unknown,
-    /// 明确普通可编辑：上下文在、键盘未禁、探针未查出私密作用域。
+    /// 确知普通可编辑：上下文在、键盘未禁、探针查明作用域非私密。
+    /// 查不到作用域、组句中都不算确知，报 `Unknown`。
     Ordinary,
     /// 私密：密码 / PIN / 无痕作用域或键盘被禁。禁止采集与交付。
     Private,

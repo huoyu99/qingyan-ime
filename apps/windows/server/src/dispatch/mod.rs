@@ -234,10 +234,23 @@ pub struct Router {
     /// 正在进行的这一段语音是哪条路触发的（键盘 / 右键）；不在语音中为 `None`。
     voice_trigger: Option<voice::VoiceTrigger>,
 
-    /// Finishing 期间又按下并仍按住的触发（会话、来源、锚点）：
-    /// 这一段交付后若还按住，立刻开新一段，不吞掉用户这句话；
-    /// 期间松开就清掉（见 `dispatch::voice`）。
-    voice_retrigger: Option<(SessionId, voice::VoiceTrigger, Option<ScreenRect>)>,
+    /// 正在进行的这一段语音绑定的字段（会话 + 开录时代次）：
+    /// 交付时当前代次与它对不上（字段已换）就整份丢弃，
+    /// 不靠 Poll / SyncMode 的作废时序兜底。段结束 / 作废时清。
+    voice_field: Option<(SessionId, u64)>,
+
+    /// Finishing 期间又按下并仍按住的触发（会话、来源、锚点、
+    /// 绑定字段代次、按下时刻）：这一段交付后若还按住、代次没变
+    /// 且没过期，立刻开新一段，不吞掉用户这句话；期间松开、换
+    /// 字段或过期就清掉，绝不凭旧按下在新字段无条件延寿开录
+    /// （见 `dispatch::voice`）。
+    voice_retrigger: Option<(
+        SessionId,
+        voice::VoiceTrigger,
+        Option<ScreenRect>,
+        u64,
+        Instant,
+    )>,
 
     /// `configure_voice` 上次真正装配的 `[voice]`；与新配置及用户目录
     /// 都没变时早退，不重构造识别方、不作废正在进行的一段。不能拿
@@ -245,13 +258,16 @@ pub struct Router {
     /// `configure_voice`，那样永远相等、热更新恒早退。
     applied_voice: Option<VoiceConfig>,
 
-    /// 鼠标段开录时前台应用的进程号：录音中每拍比对，切走就作废
-    /// （切到没青简会话的应用时没有任何消息报来，只能自己盯）。
+    /// 触发按下时前台应用的进程号：鼠标段录音中与原因提示
+    /// 显示期间每拍比对，切走就作废 / 清提示（切到没青简
+    /// 会话的应用时没有任何消息报来，只能自己盯）。
     voice_mouse_foreground_pid: Option<u32>,
 
-    /// 语音不可用 / 没开始成时浮窗短暂显示的原因（文字、显示到何时）：
-    /// 键盘触发没反馈用户只会以为坏了；右键路靠门控关着出菜单反馈。
-    voice_notice: Option<(String, Instant)>,
+    /// 语音不可用 / 没开始成 / 异步失败时浮窗短暂显示的原因，
+    /// 绑定原会话与字段代次（会话、代次、文字、显示到何时）：
+    /// 切私密 / 未知 / 新代次 / 其他应用、失焦后立刻清除，
+    /// 绝不把旧字段的原因提示摆到新字段上（见 `dispatch::voice`）。
+    voice_notice: Option<(SessionId, u64, String, Instant)>,
 }
 
 impl Router {
@@ -317,6 +333,7 @@ impl Router {
             voice_prompt_anchor_wait: None,
             mouse_hook: crate::voice::MouseHook::new(),
             voice_trigger: None,
+            voice_field: None,
             voice_retrigger: None,
             applied_voice: None,
             voice_mouse_foreground_pid: None,
@@ -399,6 +416,9 @@ impl Router {
     /// 处理一条消息；`None` 表示不用回话。到点顺带把学习数据落盘。
     pub fn handle(&mut self, message: ClientMessage) -> Option<ServerMessage> {
         let response = self.traced(message);
+        // 这条消息可能刚把字段切到私密 / 未知 / 新代次 / 其他
+        // 应用：绑定原会话代次的原因提示当场清，不等下一拍。
+        self.prune_voice_notice();
         // 会话 / 私密 / 模式状态可能刚变，右键长按门控跟着同步。
         self.sync_mouse_gate();
         if self.last_flush.elapsed() >= LEARNING_FLUSH_INTERVAL {

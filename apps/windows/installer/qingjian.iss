@@ -322,10 +322,38 @@ begin
   end;
 end;
 
+{ regsvr32 在 [Run] 里静默跑、返回码拿不到：装完回读注册表，InprocServer32
+  没指向本次装的 DLL 就明说失败，别让用户装完才发现拼音/设置/语音全不通
+  （2026-12-27 实装事故的教训：构建成功不等于安装可用）。 }
+procedure VerifyRegistration;
+var
+  Value: String;
+begin
+  if (not RegQueryStringValue(HKLM64,
+        'SOFTWARE\Classes\CLSID\{4FDCA82D-E923-49BF-9E75-BB906B93B8BB}\InprocServer32',
+        '', Value)) or (CompareText(Value, ExpandConstant('{app}\{#TsfDll}')) <> 0) then
+  begin
+    Log('64 位 TSF 注册校验失败: ' + Value);
+    if not WizardSilent then
+      MsgBox('输入法注册失败（64 位），请重新运行安装程序；仍失败请附安装日志反馈。',
+        mbError, MB_OK);
+  end;
+  if (not RegQueryStringValue(HKLM32,
+        'SOFTWARE\Classes\CLSID\{4FDCA82D-E923-49BF-9E75-BB906B93B8BB}\InprocServer32',
+        '', Value)) or (CompareText(Value, ExpandConstant('{app}\{#TsfDll32}')) <> 0) then
+  begin
+    Log('32 位 TSF 注册校验失败: ' + Value);
+    if not WizardSilent then
+      MsgBox('输入法注册失败（32 位），请重新运行安装程序；仍失败请附安装日志反馈。',
+        mbError, MB_OK);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    VerifyRegistration;
     DeleteLegacyLogonTask;
     DeleteStaleDlls;
     DeleteRetiredServers;
@@ -348,7 +376,17 @@ var
 begin
   Result := True;
   if (CurPageID = wpFinished) and (not WizardSilent) then
+  begin
     ShellExecAsOriginalUser(
       '', ExpandConstant('{app}\qingjian-server.exe'), '', '',
       SW_SHOWNORMAL, ewNoWait, ErrorCode);
+    if ErrorCode <> 0 then
+    begin
+      Log('装完启动 Server 失败, ErrorCode=' + IntToStr(ErrorCode));
+      MsgBox('Server 未能自动启动，请注销后重新登录，或从开始菜单启动青简。',
+        mbError, MB_OK);
+    end;
+  end;
 end;
+
+// installer fix same-SHA three-evidence trigger

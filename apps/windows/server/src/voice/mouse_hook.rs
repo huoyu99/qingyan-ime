@@ -54,6 +54,41 @@ const INSTALL_WARN_INTERVAL_MS: u64 = 60_000;
 #[cfg(windows)]
 const REINJECT_MAGIC: usize = 0x5149_4E47; // "QING"，32 位 usize 也放得下
 
+/// 待判定最长留多久：轮询每 50 ms 醒一次，正常 350 ms 就触发；
+/// 超过它还没触发说明钩子线程卡过 / 松开丢了，这记按下已过期，
+/// 绝不迟到开录音（真机报左键双击实际触发语音：过期 Pending
+/// 被后续操作「点火」是必须堵死的路径），恢复原样放行。
+const PENDING_MAX_MS: u64 = 1_500;
+
+/// 低级鼠标钩子接管的消息（逻辑右键按下 / 松开 + 移动）。
+/// 值与 Win32 `WM_*` 一致，纯函数供非 Windows 单测。
+/// 非 Windows 的 lib 目标没人调用（windows_imp 被 cfg 掉），只在 test 编入，免 dead_code 报红。
+#[cfg(any(windows, test))]
+fn hook_message_relevant(message: u32) -> bool {
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    matches!(message, WM_MOUSEMOVE | WM_RBUTTONDOWN | WM_RBUTTONUP)
+}
+
+/// 右键以外的按钮按下（左 / 中 / 侧键，含左键双击的第二记）：
+/// 本身完全透传，但只要状态机里有一记右键待判定 / 已触发，
+/// 就说明这不是「只按住右键说话」——组合键或过期残留——
+/// 立即取消那一段（见 `PressMachine::on_other_button_down`），
+/// 左键单击 / 双击 / 拖选 / 长按永远不产生语音事件。
+/// 调用方在 windows_imp（cfg(windows)），非 Windows lib 只在 test 编入，免 dead_code。
+#[cfg(any(windows, test))]
+fn other_button_down(message: u32) -> bool {
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_XBUTTONDOWN: u32 = 0x020B;
+    matches!(
+        message,
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+    )
+}
+
 /// 钩子报给 Router 的语音触发事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseVoice {
@@ -252,7 +287,14 @@ impl PressMachine {
                 since_ms,
             } => {
                 self.state = PressState::Idle;
-                if now_ms.saturating_sub(since_ms) >= LONG_PRESS_MS {
+                let held_ms = now_ms.saturating_sub(since_ms);
+                if held_ms >= PENDING_MAX_MS {
+                    // 过期残留（钩子线程卡过 / 轮询与移动都没先到）：
+                    // 与 on_poll / on_move 同一口径，绝不迟到开录音；
+                    // 补注入按下 + 松开恢复菜单，执行时光标异地会
+                    // 转吞松开（见 execute_at），不弹异地菜单。
+                    HookAction::ReinjectDownUp { pos }
+                } else if held_ms >= LONG_PRESS_MS {
                     HookAction::VoiceDownUp {
                         session,
                         pos,
@@ -278,6 +320,24 @@ impl PressMachine {
         }
     }
 
+    /// 右键以外的按钮按下：待判定的一记取消判定、注入右键按下恢复
+    /// 原样（组合键照常进应用，左键本身透传）；已触发的一段立刻
+    /// 发 `Up` 收尾并吞掉那记右键松开。空闲 / 已恢复原样时什么
+    /// 都不做——左键单击、双击、拖选、长按零语音事件。
+    fn on_other_button_down(&mut self, now_ms: u64) -> HookAction {
+        match self.state {
+            PressState::Pending { pos, .. } => {
+                self.state = PressState::Passthrough { since_ms: now_ms };
+                HookAction::ReinjectDown { pos }
+            }
+            PressState::Triggered { session, .. } => {
+                self.state = PressState::SwallowUp { since_ms: now_ms };
+                HookAction::VoiceUp { session }
+            }
+            _ => HookAction::Pass,
+        }
+    }
+
     /// 鼠标移动：待判定期间吞掉（应用什么都不该看到）；移出阈值判拖拽，
     /// 注入按下恢复原样、当前移动放行；已过长按阈值则先触发语音。
     fn on_move(&mut self, pos: (i32, i32), now_ms: u64) -> HookAction {
@@ -289,6 +349,11 @@ impl PressMachine {
         else {
             return HookAction::Pass;
         };
+        if now_ms.saturating_sub(since_ms) >= PENDING_MAX_MS {
+            // 过期残留：不迟到触发，注入按下恢复原样、移动放行。
+            self.state = PressState::Passthrough { since_ms: now_ms };
+            return HookAction::ReinjectDown { pos: start };
+        }
         if now_ms.saturating_sub(since_ms) >= LONG_PRESS_MS {
             self.state = PressState::Triggered {
                 session,
@@ -335,7 +400,9 @@ impl PressMachine {
                 pos,
                 since_ms,
             } => {
-                if gate != Some(session) {
+                if gate != Some(session) || now_ms.saturating_sub(since_ms) >= PENDING_MAX_MS {
+                    // 门控关了，或这记按下已过期（钩子线程卡过 / 松开
+                    // 丢了）：恢复原样，绝不迟到开录音。
                     self.state = PressState::Passthrough { since_ms: now_ms };
                     Some(HookAction::ReinjectDown { pos })
                 } else if now_ms.saturating_sub(since_ms) >= LONG_PRESS_MS {
@@ -832,13 +899,15 @@ mod windows_imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetWindowThreadProcessId, HHOOK, LLMHF_INJECTED, MSG,
-        MSLLHOOKSTRUCT, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-        QS_ALLINPUT, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_MOUSEMOVE,
-        WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
+        CallNextHookEx, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, HHOOK,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
+        PostThreadMessageW, QS_ALLINPUT, SM_SWAPBUTTON, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_MOUSE_LL, WM_APP, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
     };
 
-    use super::{HEARTBEAT_STALE_MS, HookShared, INSTALL_WARN_INTERVAL_MS, WATCHDOG_INTERVAL_MS};
+    use super::{
+        HEARTBEAT_STALE_MS, HookAction, HookShared, INSTALL_WARN_INTERVAL_MS, WATCHDOG_INTERVAL_MS,
+    };
     use std::sync::atomic::Ordering;
 
     /// 停机消息（投给钩子线程的消息队列）。
@@ -1095,14 +1164,13 @@ mod windows_imp {
     /// 低级鼠标钩子回调：只读原子门控与状态机，不做 IPC；注入恢复在锁外做。
     /// panic 不能越过 FFI，兜住后放行这一记。
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        // 先过滤消息类型再取 CURRENT：低级钩子在全系统鼠标路径上，左键 /
-        // 滚轮等无关消息不该为我们抢一次全局锁 + 克隆 Arc。心跳也只在
-        // 关心的消息上更新（配合拉长到 5 分钟的过期判定）。
+        // 先过滤消息类型再取 CURRENT：低级钩子在全系统鼠标路径上，滚轮等
+        // 无关消息不该为我们抢一次全局锁 + 克隆 Arc。心跳也只在关心的
+        // 消息上更新（配合拉长到 5 分钟的过期判定）。其它按钮按下只在
+        // 状态机活跃时才进判定（取消待判定 / 已触发段，本身透传）。
         if code < 0
-            || !matches!(
-                wparam.0 as u32,
-                WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE
-            )
+            || !(super::hook_message_relevant(wparam.0 as u32)
+                || super::other_button_down(wparam.0 as u32))
         {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
@@ -1177,7 +1245,32 @@ mod windows_imp {
 
     /// 处理一个鼠标事件，返回要不要吞掉。自己注入的与别人注入的一律放行。
     fn handle_event(shared: &Arc<HookShared>, message: u32, lparam: LPARAM) -> bool {
-        if !matches!(message, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEMOVE) {
+        if super::other_button_down(message) {
+            // 左 / 中 / 侧键按下本身透传；状态机活跃时取消那一段
+            // （组合键或过期残留），空闲时零动作、零语音事件。
+            if !shared.active.load(Ordering::Relaxed) {
+                return false;
+            }
+            let info = lparam.0 as *const MSLLHOOKSTRUCT;
+            if info.is_null() {
+                return false;
+            }
+            let info = unsafe { &*info };
+            if info.flags & LLMHF_INJECTED != 0 || info.dwExtraInfo == super::REINJECT_MAGIC {
+                return false;
+            }
+            let now_ms = shared.now_ms();
+            let action = shared.with_machine(|machine| machine.on_other_button_down(now_ms));
+            if action != HookAction::Pass {
+                tracing::info!(
+                    message = format_args!("{message:#x}"),
+                    "other mouse button pressed: cancelling right-button voice press"
+                );
+            }
+            shared.execute(action);
+            return false;
+        }
+        if !super::hook_message_relevant(message) {
             return false;
         }
         let info = lparam.0 as *const MSLLHOOKSTRUCT;
@@ -1207,6 +1300,16 @@ mod windows_imp {
             return false;
         }
         let now_ms = shared.now_ms();
+        if message == WM_RBUTTONDOWN {
+            // 定位左键误触发报告：记逻辑右键按下被接管的时刻与主按钮
+            // 交换状态（交换时物理左键报逻辑右键）。不记坐标外的内容。
+            tracing::debug!(
+                now_ms,
+                swap_button = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0,
+                gate = shared.gate.current(),
+                "右键长按：逻辑右键按下进判定"
+            );
+        }
         let action = shared.with_machine(|machine| match message {
             WM_RBUTTONDOWN => machine.on_right_down(shared.gate.current(), pos, now_ms),
             WM_RBUTTONUP => machine.on_right_up(now_ms),
@@ -1232,6 +1335,97 @@ mod tests {
             HookAction::Swallow
         );
         machine
+    }
+
+    #[test]
+    fn left_button_messages_never_enter_voice_machine() {
+        // WM_LBUTTONDOWN / UP / DBLCLK 与滚轮：完全透传，不产生语音事件。
+        for message in [0x0201, 0x0202, 0x0203, 0x020A] {
+            assert!(!hook_message_relevant(message), "{message:#x}");
+        }
+        // 逻辑右键按下 / 松开 / 移动才进判定。
+        for message in [0x0200, 0x0204, 0x0205] {
+            assert!(hook_message_relevant(message), "{message:#x}");
+        }
+    }
+
+    #[test]
+    fn other_button_down_cancels_pending_and_triggered() {
+        // 左键按下（双击第一记）时有右键待判定：取消判定、恢复
+        // 右键原样，之后轮询到点绝不触发语音。
+        let mut machine = pending();
+        assert_eq!(
+            machine.on_other_button_down(1_100),
+            HookAction::ReinjectDown { pos: POS }
+        );
+        assert_eq!(machine.on_poll(Some(SESSION), 1_000 + LONG_PRESS_MS), None);
+        assert_eq!(machine.on_right_up(1_500), HookAction::Pass);
+        assert!(machine.is_idle());
+
+        // 已触发录音中左键按下：立刻收尾，右键松开吞掉不出菜单。
+        let mut machine = pending();
+        assert!(matches!(
+            machine.on_poll(Some(SESSION), 1_000 + LONG_PRESS_MS),
+            Some(HookAction::VoiceDown { .. })
+        ));
+        assert_eq!(
+            machine.on_other_button_down(1_500),
+            HookAction::VoiceUp { session: SESSION }
+        );
+        assert_eq!(machine.on_right_up(1_600), HookAction::Swallow);
+        assert!(machine.is_idle());
+
+        // 空闲时左键单击 / 双击：零动作。
+        let mut machine = PressMachine::new();
+        assert_eq!(machine.on_other_button_down(0), HookAction::Pass);
+        assert_eq!(machine.on_other_button_down(200), HookAction::Pass);
+        assert!(machine.is_idle());
+        for message in [0x0201, 0x0203, 0x0207, 0x020B] {
+            assert!(other_button_down(message), "{message:#x}");
+            assert!(!hook_message_relevant(message), "{message:#x}");
+        }
+    }
+
+    #[test]
+    fn stale_pending_never_triggers_voice_late() {
+        // 钩子线程卡过 / 松开丢了：过期 Pending 轮询与移动都不
+        // 迟到开录音，恢复原样放行。
+        let mut machine = pending();
+        assert_eq!(
+            machine.on_poll(Some(SESSION), 1_000 + PENDING_MAX_MS),
+            Some(HookAction::ReinjectDown { pos: POS })
+        );
+        assert_eq!(machine.on_right_up(3_000), HookAction::Pass);
+
+        let mut machine = pending();
+        assert_eq!(
+            machine.on_move(POS, 1_000 + PENDING_MAX_MS),
+            HookAction::ReinjectDown { pos: POS }
+        );
+    }
+
+    #[test]
+    fn stale_pending_release_never_triggers_voice_late() {
+        // 钩子线程卡 > PENDING_MAX_MS 后才松开、轮询与移动都没
+        // 先处理：松开路径同样不迟到开录音，补注入按下 + 松开
+        // 恢复菜单（异地拦截在执行层），状态回空闲。
+        let mut machine = pending();
+        let action = machine.on_right_up(1_000 + PENDING_MAX_MS);
+        assert_eq!(action, HookAction::ReinjectDownUp { pos: POS });
+        assert!(action.swallow());
+        assert!(machine.is_idle());
+
+        // 过期前一毫秒仍是正常长按收尾，不被过期分支误伤。
+        let mut machine = pending();
+        assert_eq!(
+            machine.on_right_up(1_000 + PENDING_MAX_MS - 1),
+            HookAction::VoiceDownUp {
+                session: SESSION,
+                pos: POS,
+                since_ms: 1_000
+            }
+        );
+        assert!(machine.is_idle());
     }
 
     #[test]

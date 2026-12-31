@@ -16,6 +16,7 @@ pub(crate) mod context;
 pub(crate) mod display_attribute;
 pub(crate) mod edit;
 pub(crate) mod factory;
+pub(crate) mod field;
 pub(crate) mod focus;
 pub(crate) mod key;
 pub(crate) mod log;
@@ -37,7 +38,7 @@ use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface};
+use windows::core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, Interface};
 
 use qingjian_platform::protocol::SessionId;
 
@@ -84,6 +85,22 @@ pub(crate) fn module_path() -> windows::core::Result<HSTRING> {
         return Err(E_FAIL.into());
     }
     Ok(HSTRING::from_wide(&buf[..len]))
+}
+
+/// COM 对象的规范身份：`IUnknown` 指针。同一对象的不同
+/// 接口指针（tear-off）裸指针可以不同，只有 `IUnknown`
+/// 按 COM 身份规则保证同一对象恒同、不同对象恒异。
+/// 字段身份 / 上下文同一性一律比它：比 `ITfContext` 裸
+/// 指针会把同上下文的另一份接口指针误判成换字段，
+/// 当场失效清探针，真实普通 scope 在当前 key/context
+/// 消失变 `Unknown`（B18）。转不过去（不该发生）退回
+/// 裸指针，仍只作相等比较不解引用。
+pub(crate) fn canonical_id<T: Interface>(object: &T) -> isize {
+    object
+        .cast::<IUnknown>()
+        .map_or(object.as_raw() as isize, |unknown| {
+            unknown.as_raw() as isize
+        })
 }
 
 /// 本线程的会话号：线程 id，全系统唯一（TSF 的 client id 各进程都是同样那几个值，会撞号）。

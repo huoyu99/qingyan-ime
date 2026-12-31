@@ -25,6 +25,10 @@ pub(crate) fn set_enabled(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 pub(crate) fn log(message: &str) {
     if !ENABLED.load(Ordering::Relaxed) {
         return;

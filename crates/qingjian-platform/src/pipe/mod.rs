@@ -33,9 +33,10 @@ pub fn legacy_pipe_sddl(user: &UserSid) -> io::Result<String> {
 
 /// DLL 打开管道要的权限：读 + 写数据 + 写属性。不要 `GENERIC_WRITE`，那里面的
 /// `FILE_APPEND_DATA` 对管道就是「建实例」，安全描述符不给 AppContainer，
-/// 要了会被拒。`FILE_WRITE_ATTRIBUTES` 不能省：DLL 连上后调
-/// `SetNamedPipeHandleState` 切非阻塞模式，句柄没这个权限该调用就失败、
-/// `connect_default` 直接报错。[`pipe_sddl`] 的 AppContainer ACE 直接用这个
+/// 要了会被拒。双工管道上 `SetNamedPipeHandleState` 按微软文档要求
+/// `GENERIC_WRITE`，光有 `FILE_WRITE_ATTRIBUTES` 不够，所以 DLL 不靠它切
+/// 非阻塞，改用重叠 I/O（见 tsf 的 `client::pipe`）；写属性位保留给老 DLL
+/// 与既有 SDDL，不在这里扩权。[`pipe_sddl`] 的 AppContainer ACE 直接用这个
 /// 常量拼，授权随之跟上；老管道 SDDL 的 `FRFW` 里 `FW` 已含写属性。
 pub const CLIENT_ACCESS: u32 = FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0;
 

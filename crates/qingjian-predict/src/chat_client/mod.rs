@@ -359,6 +359,10 @@ fn thinking_error(message: &str) -> async_openai::error::OpenAIError {
 /// 按接口地址决定 HTTP 客户端：OpenCode 带上它要求的会话头，其他服务用默认客户端。
 /// 头装不上（理论上不会）就退回默认客户端，请求照发，让服务端的报错说明问题。
 fn http_client(base_url: &str) -> reqwest::Client {
+    // 不依赖调用方先建过 ChatClient：直接建客户端（或 build 失败退回
+    // `Client::default()`）时，rustls 缺省 provider 没装就会 panic。
+    // install_default 幂等，装过再装的 Err 忽略。
+    install_crypto_provider();
     let builder = client_builder();
     let builder = match HeaderValue::from_str(&SESSION_ID) {
         Ok(value) if is_opencode(base_url) => {
