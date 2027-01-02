@@ -11,6 +11,12 @@ repository.workspace = true
 name = "qingjian-server"
 path = "src/main.rs"
 
+# 独立语音原型（spike/standalone-voice）：不装 TSF、不连原 Server IPC，
+# 自有受控测试窗 + F9/右键长按，复用 voice 状态机与离线装配。
+[[bin]]
+name = "qingjian-voice-standalone"
+path = "src/bin/qingjian-voice-standalone.rs"
+
 # 嵌 uiAccess manifest（见 build.rs）
 [build-dependencies]
 embed-manifest.workspace = true
