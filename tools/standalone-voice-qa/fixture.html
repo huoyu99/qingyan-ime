@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Standalone voice QA - synthetic inputs only</title>
+<style>
+body{font:16px system-ui,sans-serif;margin:28px;max-width:780px;color:#182333;background:#f5f7fa}
+main{padding:20px;background:white;border:1px solid #c8d2df;border-radius:12px}label{display:block;margin:18px 0 5px;font-weight:600}
+input,textarea,[contenteditable]{box-sizing:border-box;width:100%;font:inherit;padding:10px;border:1px solid #7d8ea1;border-radius:5px;min-height:42px}
+textarea{min-height:78px} :focus{outline:3px solid #2a74cf;outline-offset:2px} #nonedit{padding:12px;border:1px dashed #8898aa}
+#status{margin-top:18px;white-space:pre-wrap;font:13px monospace} button{font:inherit;padding:8px}
+</style></head>
+<body><main>
+<h1>独立语音验收测试页</h1>
+<p>仅供隔离测试。只输入预先约定的合成文本，不填真实密码或私人信息。本页不调用麦克风、网络、剪贴板，不记录按键或输入文本。</p>
+<label for="ordinary-a">普通 A：单行输入框</label><input id="ordinary-a" type="text" autocomplete="off">
+<label for="ordinary-b">普通 B：多行输入框</label><textarea id="ordinary-b" autocomplete="off"></textarea>
+<label id="editable-label">普通 C：contenteditable</label><div id="ordinary-c" role="textbox" aria-labelledby="editable-label" contenteditable="true"></div>
+<label for="private">密码测试框（必须保持空白）</label><input id="private" type="password" autocomplete="new-password">
+<p id="nonedit" tabindex="0">非编辑目标（可聚焦，不应录音或提交）</p>
+<button id="reset" type="button">清空测试页</button>
+<p id="status" aria-live="polite"></p>
+</main><script>
+(() => {
+  "use strict";
+  const ids=["ordinary-a","ordinary-b","ordinary-c","private","nonedit"];
+  const counts=Object.fromEntries(ids.map(id=>[id,0]));
+  let focusChanges=0, previousFocus=null;
+  const by=id=>document.getElementById(id);
+  const value=id=>id==="ordinary-c"?by(id).textContent:(id==="nonedit"?"":by(id).value);
+  function focused() {
+    const id=document.activeElement?.id;
+    return ids.includes(id)?id:null;
+  }
+  function snapshot(expected="语音测试") {
+    // Exact compare happens locally. Only boolean/length/count fields are returned.
+    // A password is never compared to any expected text.
+    return {focused:focused(), focusChanges, fields:Object.fromEntries(ids.map(id=>
+      [id,{length:value(id).length,inputEvents:counts[id],expectedMatch:id.startsWith("ordinary-")&&value(id)===expected}]
+    ))};
+  }
+  function render(){by("status").textContent=JSON.stringify(snapshot(),null,2)}
+  function focusUpdate(){
+    const current=focused();
+    if(current!==previousFocus){focusChanges++;previousFocus=current;render()}
+  }
+  for(const id of ids) by(id).addEventListener("input",()=>{counts[id]++;render()});
+  document.addEventListener("focusin",focusUpdate);
+  document.addEventListener("focusout",()=>queueMicrotask(focusUpdate));
+  function reset(){
+    for(const id of ids){
+      if(id==="ordinary-c") by(id).textContent="";
+      else if(id!=="nonedit") by(id).value="";
+      counts[id]=0;
+    }
+    focusChanges=0;previousFocus=focused();render();
+    return snapshot();
+  }
+  by("reset").addEventListener("click",reset);
+  window.voiceQa=Object.freeze({snapshot,reset});
+  render();
+})();
+</script></body></html>
